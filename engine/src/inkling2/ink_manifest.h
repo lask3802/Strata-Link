@@ -536,6 +536,55 @@ struct InkModelFile {
         return rd.read_expert_body(dir_index, out, err);
     }
 
+    // O(1)-I/O deterministic 64-bit model fingerprint for remote-stage handshake verification.
+    uint64_t pack_hash() const noexcept {
+        uint64_t h = 14695981039346656037ull;
+        auto mix = [&](const void* data, size_t n) {
+            const auto* p = static_cast<const uint8_t*>(data);
+            for (size_t i = 0; i < n; ++i) {
+                h ^= p[i];
+                h *= 1099511628211ull;
+            }
+        };
+        auto mix_u64 = [&](uint64_t v) { mix(&v, sizeof(v)); };
+        mix_u64(static_cast<uint64_t>(kind));
+        mix(m.arch.data(), m.arch.size());
+        mix(m.build.data(), m.build.size());
+        mix_u64(static_cast<uint64_t>(m.c.n_phys));
+        mix_u64(static_cast<uint64_t>(m.c.n_visits));
+        mix_u64(static_cast<uint64_t>(m.c.hidden));
+        mix_u64(static_cast<uint64_t>(m.c.inter));
+        mix_u64(static_cast<uint64_t>(m.c.vocab_unpadded));
+        mix_u64(static_cast<uint64_t>(m.c.n_experts));
+        if (kind == ModelSourceKind::Strata) {
+            const auto& hdr = rd.header();
+            for (int sid = 0; sid < strata::artifact::STRATA_NUM_SECTIONS; ++sid) {
+                mix_u64(hdr.sections[sid].byte_length);
+                mix(hdr.sections[sid].sha256, 32);
+            }
+        } else {
+            const auto& dir = expert_directory();
+            mix_u64(dir.size());
+            for (const auto& e : dir) {
+                mix_u64(e.expert_id);
+                mix_u64(e.gu_code_id);
+                mix_u64(e.dn_code_id);
+                mix_u64(e.body_bytes);
+            }
+            std::vector<std::string> names;
+            names.reserve(m.trunk.size());
+            for (const auto& kv : m.trunk) names.push_back(kv.first);
+            std::sort(names.begin(), names.end());
+            for (const auto& nm : names) {
+                const auto& ti = m.trunk.at(nm);
+                mix(nm.data(), nm.size());
+                mix_u64(static_cast<uint64_t>(ti.fmt));
+                mix_u64(ti.bytes);
+            }
+        }
+        return h == 0 ? 1ull : h;
+    }
+
     bool verify_sections(std::string& err, bool verify_section4 = true) const {
         if (kind != ModelSourceKind::Strata) return true;  // safetensors/GGUF verified via header/bounds at open
         std::vector<uint8_t> chunk(8 * 1024 * 1024);

@@ -55,6 +55,13 @@ struct BackendOpts {
     std::string vision_path;
     std::string vision_reader = "auto";  // --vision-reader auto|gpu|cpu: which reader pictures use (ink_vision_policy.h); auto = the 24 GB rule on the card's real memory
     int vision_idle_s = -1;      // --vision-idle-s N: seconds without a picture before the NVIDIA GPU reader gives its memory back (< 0 = 120, 0 = never)
+    // Strata Link remote stage (multi-node pipeline split enclosing looped core [6, 18)):
+    std::string remote_stage;    // --remote-stage HOST:PORT (main process connects to remote worker)
+    int stage_worker_port = 0;   // --stage-worker PORT (worker serves layers [stage_begin, stage_end))
+    std::string stage_bind;      // --stage-bind ADDR (listen interface for --stage-worker)
+    std::string stage_tls_dir;   // --stage-tls-dir DIR (overrides STRATA_STAGE_TLS)
+    int stage_begin = 6;         // --stage-begin B (0 <= B <= 6; default 6 = start of looped core)
+    int stage_end = 18;          // --stage-end E (18 <= E <= 24; default 18 = end of looped core)
 };
 
 struct BackendStats {
@@ -240,6 +247,12 @@ public:
 
     // Verify Section 5 selfcheck / golden ops parity on this backend
     virtual bool selfcheck(std::string& err) = 0;
+
+    // Strata Link remote-stage worker loop (blocks serving main connections until stopped or error).
+    virtual int serve_remote_worker(std::string& err) {
+        err = "remote-stage worker is not supported on this backend";
+        return 1;
+    }
 
     // Optional opt-in hooks (all default off/no-op unless a backend explicitly opts in):
     // (Batched multi-slot speculative verify is the one hook above, supports_batched_dspark / dspark_spec_step_batched_greedy; the HIP R9700 and Strix backends implement that one.)
