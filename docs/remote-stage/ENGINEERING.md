@@ -3,11 +3,11 @@
 How the layer split across PCs works inside, how it got to its present speed, every number measured on it, and what
 is still open. Using it: [../REMOTE_STAGE.md](../REMOTE_STAGE.md). Raw numbers:
 [lask3802/Strata, branch remote-stage-data](https://github.com/lask3802/Strata/blob/remote-stage-data/bench/results/2026-10-10-remote-stage/README.md). Code:
-`include/strata/net/stage_link.hpp` (the protocol), `src/net/stage_link.cpp` (the sockets, POSIX and Winsock), the
-`remote_main` / `stage_worker` / `stage_relay` parts of `src/program/generate.cpp`, `Verifier::set_remote` /
-`set_no_head` (`src/core/verify.cpp`), `Prefill::remote_send` / `remote_recv` (`src/prefill/prefill.cpp`),
-`ArenaExpertSource::set_layer_range` (`src/core/expert_source.cpp`), and `tools/stage_node.py`,
-`tools/stage_tune.py`, `tools/stage_ship.py` (tests: `tools/test_stage_node.py`, and `src/net/stage_link_test.cpp`
+`engine/include/strata/net/stage_link.hpp` (the protocol), `engine/src/net/stage_link.cpp` (the sockets, POSIX and Winsock), the
+`remote_main` / `stage_worker` / `stage_relay` parts of `engine/src/program/generate.cpp`, `Verifier::set_remote` /
+`set_no_head` (`engine/src/core/verify.cpp`), `Prefill::remote_send` / `remote_recv` (`engine/src/prefill/prefill.cpp`),
+`ArenaExpertSource::set_layer_range` (`engine/src/core/expert_source.cpp`), and `terminal/tools/stage_node.py`,
+`terminal/tools/stage_tune.py`, `terminal/tools/stage_ship.py` (tests: `terminal/tools/test_stage_node.py`, and `engine/src/net/stage_link_test.cpp`
 for the link over loopback).
 
 ## Design
@@ -129,7 +129,7 @@ then waits for READY and reads INFO lines as settings. A worker
 down for longer is still found: the engine ends with the error, and the server's next request starts it again,
 which tries anew. A link lost in the middle of a request still ends the main engine; the server answers an
 `ERR remote stage: ...`, and the worker's own `ERR remote stage (worker): ...`, with 503 `server_error` and
-`Retry-After: 30` (`RemoteStageLost` in `serve/server.py`; an error event once a stream has started), not a 400. A
+`Retry-After: 30` (`RemoteStageLost` in `terminal/serve/server.py`; an error event once a stream has started), not a 400. A
 Commit's error that the next Reset drops is written on the worker's stderr first. `stage_link_test` covers the
 take-over over loopback with `STRATA_REMOTE_TAKEOVER_S=1` (a second main not served while the first sends a message
 every 0.5 s, served once the first is silent past 1 s, served at once when the first closes; a certificate the
@@ -141,7 +141,7 @@ while the first is silent for 2.5 s), which errors count as a lost link, and `al
 as lost, after a take-over, after the worker stopped and after bytes no message asked for; no check over 100 ms).
 The main process's reconnect, its `INFO remote_stage_wait` lines and the agent's restarts were run on GPUs later, by
 injecting faults ([The recovery's open points](#the-recoverys-open-points-2026-10-13)). The node agent
-(`tools/stage_node.py`) starts a
+(`terminal/tools/stage_node.py`) starts a
 worker that ended by itself again (5 s, doubling to 300 s; node.json `"restart": false` turns it off), keeping the
 log of its last run that listened as `stage-worker-PORT.prev.log` (a restart that fails before it listens
 overwrites only the current log); a refused `/start` leaves its port's worker and supervision as they were.
@@ -238,7 +238,7 @@ pending commit error (it belongs to the request before; the worker writes it on 
 the request the Reset begins, which must not run on the old table. A later table replaces an earlier one's failure:
 the main process sent no Reset for a request it then refused (a prompt longer than the context, say).
 `STRATA_STAGE_POSITIONS=0` on the main process (a test switch) sends no table, to show what the positions change.
-`src/net/stage_link_test.cpp` checks the table's fill, the hello, the table arriving whole, and the errors' order
+`engine/src/net/stage_link_test.cpp` checks the table's fill, the hello, the table arriving whole, and the errors' order
 over loopback.
 
 ### Windows
@@ -346,7 +346,7 @@ The price: a host's FIPS provider or policy does not reach the link. Each direct
 16 GiB sealed (2^20 full records, far inside TLS 1.3's limit for AES-GCM); a 90K-token prompt is 3.7 GB out, so a
 long session updates now and then.
 
-**How it fits the link.** `TlsSession` (`src/net/stage_tls.cpp`) is OpenSSL over memory BIOs and does no I/O:
+**How it fits the link.** `TlsSession` (`engine/src/net/stage_tls.cpp`) is OpenSSL over memory BIOs and does no I/O:
 `seal` turns plaintext into records in a buffer, `feed` + `open` turn received bytes into plaintext. The socket code
 in `stage_link.cpp` keeps its timeouts, polls, stop flags and the 10 s hello deadline as they were, and the handshake
 runs inside the connect's (and a waiting connection's hello's) deadline. A message is sealed a piece at a time and
@@ -423,7 +423,7 @@ and a certificate refused by either side are refusals. A worker that refuses a m
 answers nothing in plain text: the client sees TLS 1.3's alert on its first read, after its own side of the handshake
 finished, and the main process reads it there.
 
-**The agent.** `tools/stage_node.py` serves HTTPS with the same folder (Python's `ssl`: `TLSv1_3` minimum,
+**The agent.** `terminal/tools/stage_node.py` serves HTTPS with the same folder (Python's `ssl`: `TLSv1_3` minimum,
 `CERT_REQUIRED` both ways, the same PARTIAL_CHAIN and NO_CHECK_TIME flags, no tickets, security level 2 set before the
 key is loaded: Python reads `openssl.cnf`, and under the level-4 policy above 18 of the agent's tests failed with
 `ee key too small` without it and none with it; Python has no verify callback,
@@ -437,7 +437,7 @@ server, with `STRATA_STAGE_TLS` set (and `STRATA_STAGE_TOKEN` removed from their
 
 **Builds.** OpenSSL 1.1.1 or later, linked statically on Windows and in a release build (`STRATA_PORTABLE`), so the
 engine imports no OpenSSL file the PC may lack: an engine that imports a missing DLL or `libssl.so` does not start at
-all, a remote stage or not (`packaging/binary_deps.py` refuses such a package). On Windows a DLL's import library
+all, a remote stage or not (`tools/packaging/binary_deps.py` refuses such a package). On Windows a DLL's import library
 (vcpkg's `x64-windows`, found by its `__IMPORT_DESCRIPTOR_` symbol) is not taken; neither is a `libssl.so` that a
 release build's cache kept from an earlier configure. Without static libraries a local build builds without TLS and says
 so, and a release build stops (`-DSTRATA_STAGE_TLS=OFF` builds it without TLS on purpose): a release without the remote
@@ -466,7 +466,7 @@ Windows folder of another user (the test cannot make one without a privilege), a
 which need a second user racing the keygen (so neither is that the held folder stays held until the key is
 written). Run on
 Windows (MSVC 2022, OpenSSL 3.3.1 static), Linux (GCC 14 and OpenSSL 3.5.7; Ubuntu 20.04, GCC 10 and OpenSSL 1.1.1f;
-Ubuntu 24.04's CMake build, static and shared OpenSSL 3.0.13). `tools/test_stage_node.py` checks the agent's side:
+Ubuntu 24.04's CMake build, static and shared OpenSSL 3.0.13). `terminal/tools/test_stage_node.py` checks the agent's side:
 a client it accepts, an unknown one, one with no certificate, plain HTTP, a client that refuses an unknown agent,
 a client whose certificate a CA in the agent's `peers/` signed (refused), a silent connection that does not hold
 the agent, and its key loaded under a host policy at security level 4.
@@ -536,7 +536,7 @@ ping 0.13-0.56 ms; a 10 GbE pair (ConnectX-3) between A and B, 390-400 MB/s meas
 in a slot that negotiates PCIe 2.5 GT/s x2; PC C on 1 GbE, 114 MB/s from PC B.
 
 Models and settings: RVN-Qwen3.8-Flash-Next IQ3_S (8 GGUF shards) and Huihui-Qwen3.8-Flash-Next UD-Q4_K_XL (4
-shards), each with a native pack from `tools/iq_pack.py` reading the experts from the GGUF; `--expert-cache auto
+shards), each with a native pack from `terminal/tools/iq_pack.py` reading the experts from the GGUF; `--expert-cache auto
 --spec 4 --spec-min-p 0.5` with the stock draft layer, `--max-context 131072 --kv int8 --kv-resident 32768`, no
 conversation cache. Requests greedy, reasoning off. "Short decode": the mean of nine short prompts (code, prose,
 Chinese; 200-256-token answers). The long prompts: 7,521 / 30,167 / 57,383 / 90,921 tokens of English text with a
@@ -661,7 +661,7 @@ largest expert blob, filled with this worker's smaller blobs, and capped by free
 
 ### The tuner on three PCs (UD-Q4_K_XL, 2026-10-10)
 
-`tools/stage_tune.py tune` with the three PCs (two nodes: B a relay, C last), both `"ship": true`; C's agent ran
+`terminal/tools/stage_tune.py tune` with the three PCs (two nodes: B a relay, C last), both `"ship": true`; C's agent ran
 as administrator with `gpu_clocks`, so every start of C's worker locked its clocks. Goal: 32,000-token prompts, a
 500-token answer, the profile 30% 8K / 50% 32K / 20% 100K, max context 131072; chunk 5888 only, at most 8 searched
 runs, `init_splits` [24, 40]; C with `--expert-cache 1000` (1,248 slots, ~5.3 GB of VRAM used) and at most 14 layers,
@@ -693,7 +693,7 @@ its start.
 
 ### The tuner's first run (RVN IQ3_S, two PCs, 2026-10-09)
 
-`tools/stage_tune.py tune`, one node (B), goal: a 32,000-token prompt (29,802 tokens as tokenized) and a 500-token
+`terminal/tools/stage_tune.py tune`, one node (B), goal: a 32,000-token prompt (29,802 tokens as tokenized) and a 500-token
 answer, chunks 4096 / 5888 / 8192, at most 9 runs:
 
 | stages | chunk | prefill | decode | short decode | request s | per stage: chunk ms / window ms | other CPU % |
@@ -901,24 +901,24 @@ Upstream v0.2.0-beta (e88ee39d, engine 0.1.45.3, 789 commits after 477ac13c) was
 branch `merge-020`; the fork merges upstream, it does not rebase). The conflicts were resolved as on the PR branches
 ported onto the same base (`r02/remote-stage-ckpt`, `r02/verify-defer-heavy`). What changed for a remote stage:
 - **The expert arena**: 0.2 keeps a pinned-memory reserve while the arena pins (`pin_reserve_take`); a worker's or a
-  remote main's layer range is set inside it, just before `open` (`src/program/generate.cpp:5811`).
+  remote main's layer range is set inside it, just before `open` (`engine/src/program/generate.cpp:5811`).
 - **The prompt path's loan** (`lend`, moved up for the worker): 0.2's host-aware prompt chunk (`planned_chunk` with
-  `pf_plan_chunk`, #2824) went into the moved copy (`src/program/generate.cpp:11292`) and the worker's `lend_whole`
-  (`src/program/generate.cpp:11559`). The plan is made for the mapped file tier only
-  (`src/program/generate.cpp:7636`, `srcp != &src`); a remote stage's PCs run the expert arena, so their chunks do not
-  move. 0.2's pinned reserve is handed back before that block (`src/program/generate.cpp:11206`), so a worker, which
+  `pf_plan_chunk`, #2824) went into the moved copy (`engine/src/program/generate.cpp:11292`) and the worker's `lend_whole`
+  (`engine/src/program/generate.cpp:11559`). The plan is made for the mapped file tier only
+  (`engine/src/program/generate.cpp:7636`, `srcp != &src`); a remote stage's PCs run the expert arena, so their chunks do not
+  move. 0.2's pinned reserve is handed back before that block (`engine/src/program/generate.cpp:11206`), so a worker, which
   serves from inside it and never prints READY, gives it back too.
 - **Expert Deferral and 0.2's cold reads**: `STRATA_COLD_OVERLAP` 1, 2 or 3 computes a layer's CPU experts in batches as
-  their reads land; such a layer is not split into heavy and light rows (`src/core/expert_source.cpp:4755`, `4784`),
+  their reads land; such a layer is not split into heavy and light rows (`engine/src/core/expert_source.cpp:4755`, `4784`),
   it waits for all its CPU rows. 0.2's unset default is 4 on the Linux GGUF read in place
-  (`src/core/expert_source.cpp:4389`), which reads its blobs before the pool starts (nothing pending), and 0
+  (`engine/src/core/expert_source.cpp:4389`), which reads its blobs before the pool starts (nothing pending), and 0
   elsewhere, so the split is kept.
-- **The server**: 0.2's `lifeline.popen` ties the engine to the server (`serve/server.py:90`) in place of `contain`;
-  the stage's last `ERR` is still cleared for each new engine process (`serve/server.py:1044`).
+- **The server**: 0.2's `lifeline.popen` ties the engine to the server (`terminal/serve/server.py:90`) in place of `contain`;
+  the stage's last `ERR` is still cleared for each new engine process (`terminal/serve/server.py:1044`).
 - The stage protocol is unchanged (7).
 
 These rest on the builds (Windows MSVC + CUDA 13.0, CT 580 Linux) and the CPU tests (`stage_link_test`,
-`stage_ckpt_store_test`, the conversation tests, `tools/test_stage_node.py`, the server's tests); no engine has run on
+`stage_ckpt_store_test`, the conversation tests, `terminal/tools/test_stage_node.py`, the server's tests); no engine has run on
 a GPU since the merge.
 
 ### After the merge of 0.1.45 (2026-10-18)
@@ -927,37 +927,37 @@ Upstream v0.1.45 (477ac13c, 264 commits after 296b59d2) was merged into the fork
 upstream, it does not rebase). What changed for a remote stage:
 - **`Verifier::run`** calls `remote_run_` (the worker's rows into `hand_in_`) first, then 0.1.45's lines: a window the
   overlapped split prelaunched is not staged again, and `pre_launch_` and `refresh_ar` run otherwise
-  (`src/core/verify.cpp:2964-2972`). A remote stage is a split on one GPU, and `STRATA_SPLIT_OVERLAP` needs two
-  (`src/program/generate.cpp:8923`), so it is never prelaunched; `pre_launch_` is set on `ver` and the in-process
+  (`engine/src/core/verify.cpp:2964-2972`). A remote stage is a split on one GPU, and `STRATA_SPLIT_OVERLAP` needs two
+  (`engine/src/program/generate.cpp:8923`), so it is never prelaunched; `pre_launch_` is set on `ver` and the in-process
   stages only.
 - **The prompt path's loan** (`lend`, moved up for the worker, as after 0.1.44.1): 0.1.45 changed it at its old place
   (`STRATA_REFILL_PARTS`, an `exact` chunk for a planned segment read on, `seg_lend`). The moved copy took the change
-  (`src/program/generate.cpp:11217-11368`), and the worker's call passes `exact` 0, which leaves its chunk as before
-  (`src/program/generate.cpp:11757`).
+  (`engine/src/program/generate.cpp:11217-11368`), and the worker's call passes `exact` 0, which leaves its chunk as before
+  (`engine/src/program/generate.cpp:11757`).
 - **Checkpoint retention**: 0.1.45's `--prompt-cache-spread` went into `evict_victim`
-  (`src/program/generate.cpp:9683-9709`), so the chain the main process forecasts for the worker's `keep` and the one it
+  (`engine/src/program/generate.cpp:9683-9709`), so the chain the main process forecasts for the worker's `keep` and the one it
   then keeps are picked by the same rule; `STRATA_CKPT_POOL` takes the main process's buffers back as it evicts
-  (`src/program/generate.cpp:9884`).
-- **`STRATA_PCIE_BALANCE=1`** reaches a worker only (one stage, `src/program/generate.cpp:9153`), and there it turns
-  Expert Deferral off at start-up (`src/core/verify.cpp:798-809`, #2690's refusal, with the Strata Link default's own
+  (`engine/src/program/generate.cpp:9884`).
+- **`STRATA_PCIE_BALANCE=1`** reaches a worker only (one stage, `engine/src/program/generate.cpp:9153`), and there it turns
+  Expert Deferral off at start-up (`engine/src/core/verify.cpp:798-809`, #2690's refusal, with the Strata Link default's own
   line).
 - **The prompt hand-off** keeps the in-order sends; 0.1.45's `STRATA_HANDOFF_PIPE` pieces are made for an in-process
-  next stage only (`src/prefill/prefill.cpp:1424`), so a remote send always reads a hand-off the host waited for
-  (`src/prefill/prefill.cpp:4878`).
+  next stage only (`engine/src/prefill/prefill.cpp:1424`), so a remote send always reads a hand-off the host waited for
+  (`engine/src/prefill/prefill.cpp:4878`).
 
 These four rest on reading the code alone: no test covers them, and no engine has run on a GPU since the merge -
 `run`'s order, the worker's `lend` with `exact` 0, `evict_victim`'s spread rule, and the balance refusal.
 
 Open: `STRATA_PRIMARY_DEVICE` other than 0 on a worker is allowed and not checked (whether a worker's own paths assume
 device 0); a checkpoint taken from `STRATA_CKPT_POOL` that the worker did not store is dropped rather than given back
-(`src/program/generate.cpp:9757-9760`); `clear_marks` (`src/program/generate.cpp:1788`) does not clear `remote_id`.
+(`engine/src/program/generate.cpp:9757-9760`); `clear_marks` (`engine/src/program/generate.cpp:1788`) does not clear `remote_id`.
 
 ### After the merge of 0.2.10 (2026-11-03)
 
 Upstream v0.2.10 (ffa80d73, engine 0.1.56) was merged into the fork's line (merge branch `merge-0210`, from
-0.1.55-link.1). Nothing in the stage link, its TLS, `tools/stage_node.py` or the release workflow changed upstream;
+0.1.55-link.1). Nothing in the stage link, its TLS, `terminal/tools/stage_node.py` or the release workflow changed upstream;
 protocol 8 stands. What meets a remote stage:
-- **Auto drafting on a layer split**: 0.2.10's `blocked_by` (`strata_control/drafting.py`) no longer stops DFlash2 on
+- **Auto drafting on a layer split**: 0.2.10's `blocked_by` (`terminal/strata_control/drafting.py`) no longer stops DFlash2 on
   a layer split, so Auto would pick `--draft dflash2 --draft-fallback none`. A remote stage's layers have no DFlash2
   taps in the main process, so that engine would end after the whole load and the server start it again on the MTP.
   `--remote-stage` is in `blocked_by`'s list: Auto keeps the MTP there, as before the merge.
@@ -991,41 +991,41 @@ text turn after them).
 ### After the merge of 0.2.9 (2026-10-31)
 
 Upstream v0.2.9 (c62d5e3a, engine 0.1.55) was merged into the fork's line (merge branch `merge-029`, from the 0.2.8
-merge). Nothing in the stage link, its TLS, `tools/stage_node.py` or the release workflow changed upstream; protocol
+merge). Nothing in the stage link, its TLS, `terminal/tools/stage_node.py` or the release workflow changed upstream; protocol
 8 stands. What meets a remote stage:
 - **The shared expert arena** (`--shared-expert-arena`, for the replicas): one engine reads the experts into a shared
   file and the others skip the read. A layer range is refused with a shared arena file
-  (`src/core/expert_source.cpp:5844`), so the election runs only for a whole arena.
+  (`engine/src/core/expert_source.cpp:5844`), so the election runs only for a whole arena.
 - **The batch work** (the exact parallel stack the server now turns on with `--batch` on Linux CUDA, the grouped GDN
   launch with `STRATA_BATCH_SELF_COMMIT`, the co-reads of `Prefill::run_multi`, the concurrent prompt read): a remote
-  stage refuses `--batch` (`src/program/generate.cpp:3748`), and the multi-prompt read declines it as the layer-major
-  read does (`src/prefill/prefill.cpp:6227`). Because the server sets `STRATA_BATCH_GDN_GROUPS` and
+  stage refuses `--batch` (`engine/src/program/generate.cpp:3748`), and the multi-prompt read declines it as the layer-major
+  read does (`engine/src/prefill/prefill.cpp:6227`). Because the server sets `STRATA_BATCH_GDN_GROUPS` and
   `STRATA_BATCH_SELF_COMMIT` together and an 0.1.54 engine then never commits a one-row batch window's GDN state,
   setup's `LINK_REQUIRED` is 0.1.55-link.1. That bound only limits a download: setup keeps an installed older engine
   when the new one cannot be had (`link_soft()` asks for 0.1.46, `get_prebuilt()` returns the installed one), and a
   source build or a manual engine can be older as well. So the server checks the binary it will start, by the path the
   launch itself resolves (`engine_exe_path`: a relative `exe` is `cfg.cwd`'s; `main()` resolves it once and the check,
-  the launch, the replicas and the split all use that path; `parallel_stack_engine_skips` in `serve/server.py`). The
-  version comes from `read_engine_version` in `strata_control/engine_component.py`, without running the binary: BUILD.json
+  the launch, the replicas and the split all use that path; `parallel_stack_engine_skips` in `terminal/serve/server.py`). The
+  version comes from `read_engine_version` in `terminal/strata_control/engine_component.py`, without running the binary: BUILD.json
   `version`, else `engine-component.json`, else the `engine=X.Y.Z` line compiled into the binary (setup's own helper,
   now shared). BUILD.json is optional: a direct CMake build, a copied binary and a valid component can lack it. Below
   0.1.55 **or when nothing tells the version** the server leaves the two switches off and says so once in the log. The
   other seven switches of the stack stay on; that combination has not been measured. An unknown version does not count
   as new. A build of this checkout
-  still gets the pair with no BUILD.json: `engine=0.1.55` is in the binary (`src/program/generate.cpp:12685`, `CMakeLists.txt`
+  still gets the pair with no BUILD.json: `engine=0.1.55` is in the binary (`engine/src/program/generate.cpp:12685`, `engine/CMakeLists.txt`
   version; read from the Windows CUDA `strata.exe` of this merge). An explicit variable or the config's `env` still wins:
   that is how a binary with no version line gets the pair. Not covered: a BUILD.json that says 0.1.55 beside an older
   binary, since BUILD.json is read first; and a build of an upstream development commit that is versioned 0.1.55 without
-  05cd12e7 (dbdec0bb is one; v0.2.9 and this merge have the fix). The test is `ParallelStackEngineGate` in `serve/test_parallel.py` (it includes
+  05cd12e7 (dbdec0bb is one; v0.2.9 and this merge have the fix). The test is `ParallelStackEngineGate` in `terminal/serve/test_parallel.py` (it includes
   the kept 0.1.54-link.1 case).
 - **The server's GDN prompt switches** (`STRATA_GDN_TC=1`, `STRATA_GDN_CONVL2=2`; Linux, any Qwen3.8 configuration;
-  `serve/server.py` `gdn_stack_env`; the engine takes the tensor-core scan from compute capability 8): they reach the
-  main process only. A worker runs with its agent's environment (`tools/stage_node.py:532`), so its layers keep the
+  `terminal/serve/server.py` `gdn_stack_env`; the engine takes the tensor-core scan from compute capability 8): they reach the
+  main process only. A worker runs with its agent's environment (`terminal/tools/stage_node.py:532`), so its layers keep the
   old kernels unless the agent is started with them. Each side's layers are its own, so this mixes two qualified
   paths; it has not been measured in a split.
-- **The hyper-connection read's exact 5..8-token kernels** (`src/kernels/cuda/fused_gr.cu:1379`, `STRATA_GR_R2`,
+- **The hyper-connection read's exact 5..8-token kernels** (`engine/src/kernels/cuda/fused_gr.cu:1379`, `STRATA_GR_R2`,
   default 2; the same bits by upstream's account) are in the v3 read only, which is on by itself on an sm_120 card of
-  more than 13 GiB (`include/strata/core/sm120_series.hpp:73`) and otherwise with `STRATA_GR_V3=1`: an RTX 30 or 20
+  more than 13 GiB (`engine/include/strata/core/sm120_series.hpp:73`) and otherwise with `STRATA_GR_V3=1`: an RTX 30 or 20
   card does not run them by default. Window sizes did not change, so the deferral's heavy / light split keeps 0.2.8's
   rule.
 
@@ -1037,14 +1037,14 @@ Upstream v0.2.8 (870aedd9, engine 0.1.54) was merged into the fork's line (merge
 merge; the fork merges upstream, it does not rebase), and the remote stage's TLS change from upstream's pull request
 was applied on top as its own commit. What changed for a remote stage:
 - **Windows of up to 16 rows** (`STRATA_WINDOW_MAX_T`: auto is 16 on HIP, 8 on CUDA; `kWindowMaxT` and
-  `kVerifyNarrowT` in `include/strata/kernels/window_limits.hpp`). A speculative window stays at `kVerifyNarrowT` (8)
+  `kVerifyNarrowT` in `engine/include/strata/kernels/window_limits.hpp`). A speculative window stays at `kVerifyNarrowT` (8)
   rows, so a remote last stage's MTP rows are allocated for `kVerifyNarrowT` as the local path's are
-  (`src/program/generate.cpp:10385`). The link's own buffers are sized for the build's widest window, the window a
+  (`engine/src/program/generate.cpp:10385`). The link's own buffers are sized for the build's widest window, the window a
   remote stage sends is the speculative one, and the worker refuses a main process whose window is larger than its
-  own (`src/program/generate.cpp:13088`), so a main and a worker of different window builds cannot overrun a buffer.
+  own (`engine/src/program/generate.cpp:13088`), so a main and a worker of different window builds cannot overrun a buffer.
 - **Expert Deferral's heavy and light jobs** (`STRATA_VERIFY_DEFER_CPU_BELOW`, the fork's): the split names an
   expert's job by its last token only, which holds for windows of up to 8 rows. A window of more than 8 rows is not
-  split (`src/core/expert_source.cpp:5250`): an expert's tokens could take two jobs there, so that layer waits for
+  split (`engine/src/core/expert_source.cpp:5250`): an expert's tokens could take two jobs there, so that layer waits for
   all its CPU rows (said once).
 - **TLS 1.3 with mutual certificates** (the section above): protocol 8 here. `STRATA_STAGE_TOKEN` is gone from the
   engine, the node agent (`tls_dir` in place of `token_file`) and the server's stage page.
@@ -1053,7 +1053,7 @@ was applied on top as its own commit. What changed for a remote stage:
   RAM, the PLE lock given back, the slot-park guard) are each PC's own; a worker takes them as a main process does.
 
 These rest on the builds and the CPU tests (`stage_link_test` over TLS, `stage_ckpt_store_test`,
-`tools/test_stage_node.py`, the server's tests); no engine has run on a GPU since the merge.
+`terminal/tools/test_stage_node.py`, the server's tests); no engine has run on a GPU since the merge.
 
 ### The recovery's open points (2026-10-13)
 
@@ -1246,7 +1246,7 @@ link that is the bottleneck.
   but no picture went through three PCs; the image checks used RVN IQ3_S only.
 - **Running on AMD and Intel:** the branch builds with CUDA 13.0 on Linux (GCC, sm_75 + sm_86) and Windows (MSVC
   2022, sm_86), with HIP (ROCm 7.0, gfx1100) and the SYCL port (oneAPI 2026.1.1, which also compiles the shared
-  `include/strata/prefill/prefill.hpp` this feature changed); the last two in containers, on 2026-10-10 and again
+  `engine/include/strata/prefill/prefill.hpp` this feature changed); the last two in containers, on 2026-10-10 and again
   after the rebase onto 0.1.43. The remote stage ran on NVIDIA cards only. The SYCL port keeps its own copies of `generate.cpp`, `verify.cpp`,
   `expert_source.cpp` and `prefill.cpp`, so the Intel engine has no remote stage.
 - **Correctness check** against the in-process split (`--layer-split K --split-device 0`) with the caches fixed: not

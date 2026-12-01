@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "terminal"))           # setup.py (terminal/ since the 0.2.16 layout)
 sys.path.insert(0, str(ROOT / "tools"))
 import make_release  # noqa: E402
 import setup  # noqa: E402
