@@ -333,7 +333,7 @@ void test_tls_loopback(StageRows want_rows) {
         }
     }
 
-    // Batched decode M=4 (mode=1) with taps
+    // Batched decode M=4 (mode=1) with taps, plus 2-way pipelined step_send/step_recv (2 x M=4)
     {
         constexpr int M = 4;
         const int32_t slots[M] = {0, 2, 5, 7};
@@ -349,6 +349,26 @@ void test_tls_loopback(StageRows want_rows) {
                     const float got = out[(size_t) v * M * H + (size_t) r * H + d];
                     const float tol = (want_rows == StageRows::F32) ? 0.0f : 0.5f;
                     CHECK(std::fabs(got - want) <= tol, "mode=1 batched step mismatch");
+                }
+            }
+        }
+        // 2-way pipelined step_send(0) + step_send(1) + step_recv(0) + step_recv(1)
+        const int32_t slots1[M] = {1, 3, 4, 6};
+        const int32_t pos1[M] = {15, 26, 37, 48};
+        std::vector<float> out0((size_t) OUT_V * M * H, 0.0f), out1((size_t) OUT_V * M * H, 0.0f);
+        CHECK(cli.step_send(M, 1, 0, 0, false, slots, pos, in.data(), IN_V, err), err.c_str());
+        CHECK(cli.step_send(M, 1, 0, 0, false, slots1, pos1, in.data(), IN_V, err), err.c_str());
+        CHECK(cli.step_recv(M, 1, out0.data(), OUT_V, err), err.c_str());
+        CHECK(cli.step_recv(M, 1, out1.data(), OUT_V, err), err.c_str());
+        for (int v = 0; v < OUT_V; ++v) {
+            for (int r = 0; r < M; ++r) {
+                const float b0 = (float) (v * 10 + slots[r] * 3 + (pos[r] & 7));
+                const float b1 = (float) (v * 10 + slots1[r] * 3 + (pos1[r] & 7));
+                const float tol = (want_rows == StageRows::F32) ? 0.0f : 0.5f;
+                for (int d = 0; d < H; ++d) {
+                    const float base = in[(size_t) (v % IN_V) * M * H + (size_t) r * H + d] * 2.0f;
+                    CHECK(std::fabs(out0[(size_t) v * M * H + (size_t) r * H + d] - (base + b0)) <= tol, "pipelined step0 mismatch");
+                    CHECK(std::fabs(out1[(size_t) v * M * H + (size_t) r * H + d] - (base + b1)) <= tol, "pipelined step1 mismatch");
                 }
             }
         }

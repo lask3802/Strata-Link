@@ -250,6 +250,65 @@ struct InkRemoteController {
         return true;
     }
 
+    // Exact 2-way pipelined micro-batched decode for B >= 12 (splits B into B0 = B/2 and B1 = B - B0):
+    // Overlaps Main Prelude(B1) with Worker Core(B0) and Main Coda+Unembed(B0) with Worker Core(B1).
+    // Uses existing InkStageMsg::Step framing (zero protocol change) and reloads per-half slots/pos/blocks
+    // before each Coda so every slot produces bit-identical results.
+    template <typename RunnerT, typename FinishHalfFn>
+    bool run_pipelined_batched(RunnerT& runner, const int32_t* toks, const int32_t* slots, const int32_t* pos,
+                               int B, bool want_taps, FinishHalfFn&& finish_half, std::string& err) {
+        if (B <= 0 || B > buf_cap_m) {
+            err = "ink remote stage: pipelined batched B=" + std::to_string(B) + " exceeds pinned buffer capacity " + std::to_string(buf_cap_m);
+            return false;
+        }
+        const int B0 = B / 2;
+        const int B1 = B - B0;
+        const int expect_out = out_vecs + (want_taps ? tap_vecs : 0);
+
+        auto reload_batched_meta = [&](const int32_t* sl, const int32_t* ps, int cnt) {
+            int mp = 0;
+            for (int i = 0; i < cnt; ++i) mp = std::max(mp, ps[i]);
+            runner.cur_max_pos = mp;
+            int32_t* sbuf = runner.h_meta_pin + (runner.meta_ring_idx++ & 63ull) * runner.meta_ring_stride;
+            std::memcpy(sbuf, sl, (size_t) cnt * 4);
+            std::memcpy(sbuf + cnt, ps, (size_t) cnt * 4);
+            INK_CK(cudaMemcpyAsync(runner.d_slots, sbuf, (size_t) cnt * 4, cudaMemcpyHostToDevice, runner.st));
+            INK_CK(cudaMemcpyAsync(runner.d_pos, sbuf + cnt, (size_t) cnt * 4, cudaMemcpyHostToDevice, runner.st));
+        };
+
+        // 1. Main Prelude(B0) -> send Step(B0)
+        ink_remote_run_prelude_batched(runner, toks, slots, pos, B0, want_taps);
+        ink_remote_pack_in_d2h(runner, B0, h_pf_tx[0]);
+        if (!client.step_send(B0, 1, 0, 0, want_taps, slots, pos, h_pf_tx[0], in_vecs, err)) return false;
+
+        // 2. Main Prelude(B1) overlapped with Worker Core(B0) -> send Step(B1)
+        ink_remote_run_prelude_batched(runner, toks + B0, slots + B0, pos + B0, B1, want_taps);
+        ink_remote_pack_in_d2h(runner, B1, h_pf_tx[1]);
+        if (!client.step_send(B1, 1, 0, 0, want_taps, slots + B0, pos + B0, h_pf_tx[1], in_vecs, err)) return false;
+
+        // 3. Receive StepOk(B0); if recoverable error, drain StepOk(B1) so TLS stream stays synchronized
+        if (!client.step_recv(B0, 1, h_pf_rx[0], expect_out, err)) {
+            if (client.connected()) {
+                std::string drain_err;
+                (void) client.step_recv(B1, 1, h_pf_rx[1], expect_out, drain_err);
+            }
+            return false;
+        }
+        // 4. Main Coda(B0) + Unembed(B0) overlapped with Worker Core(B1)!
+        reload_batched_meta(slots, pos, B0);
+        ink_remote_unpack_out_h2d(runner, B0, want_taps, h_pf_rx[0], h_pf_tx[0]);
+        ink_remote_run_coda_batched(runner, B0, want_taps);
+        finish_half(0, B0);
+
+        // 5. Receive StepOk(B1) -> Main Coda(B1) + Unembed(B1)
+        if (!client.step_recv(B1, 1, h_pf_rx[1], expect_out, err)) return false;
+        reload_batched_meta(slots + B0, pos + B0, B1);
+        ink_remote_unpack_out_h2d(runner, B1, want_taps, h_pf_rx[1], h_pf_tx[1]);
+        ink_remote_run_coda_batched(runner, B1, want_taps);
+        finish_half(B0, B);
+        return true;
+    }
+
     template <typename RunnerT, typename EmitLogitsFn, typename CopyTapsFn>
     bool run_pipelined_chunks(RunnerT& runner, const std::vector<InkRemoteChunk>& chunks,
                               EmitLogitsFn&& emit_logits, CopyTapsFn&& copy_taps, std::string& err) {

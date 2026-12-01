@@ -502,6 +502,7 @@ void InkStageClient::close() {
     tls_.reset();
     broken_.store(false);
     sent_pf_.clear();
+    sent_step_.clear();
 }
 
 void InkStageClient::abort() {
@@ -634,11 +635,9 @@ bool InkStageClient::connect(const std::string& host_port, const InkStageHello& 
     return true;
 }
 
-bool InkStageClient::step(int M, int mode, int slot0, int p0, bool want_taps,
-                          const int32_t* slots_arr, const int32_t* pos_arr,
-                          const float* rows_in, int in_vecs,
-                          float* rows_out, int expected_out_vecs,
-                          std::string& err) {
+bool InkStageClient::step_send(int M, int mode, int slot0, int p0, bool want_taps,
+                               const int32_t* slots_arr, const int32_t* pos_arr,
+                               const float* rows_in, int in_vecs, std::string& err) {
     if (!connected()) {
         err = "ink remote stage: not connected";
         return false;
@@ -656,7 +655,7 @@ bool InkStageClient::step(int M, int mode, int slot0, int p0, bool want_taps,
     h.c = p0;
     h.bytes = meta_bytes + row_bytes;
 
-    double enc_ms = 0.0, dec_ms = 0.0;
+    double enc_ms = 0.0;
     {
         std::lock_guard<std::mutex> lk(send_mu_);
         Sealer out(S(fd_), *tls_, tls_tx_);
@@ -674,7 +673,19 @@ bool InkStageClient::step(int M, int mode, int slot0, int p0, bool want_taps,
         stats_.bytes_out += sizeof h + h.bytes;
         stats_.ms_encode += enc_ms;
     }
+    {
+        std::lock_guard<std::mutex> qlk(q_mu_);
+        sent_step_.push_back(SentStep{t0, M, mode});
+    }
+    return true;
+}
 
+bool InkStageClient::step_recv(int M, int mode, float* rows_out, int expected_out_vecs, std::string& err) {
+    if (!connected()) {
+        err = "ink remote stage: not connected";
+        return false;
+    }
+    double dec_ms = 0.0;
     int64_t worker_us = 0;
     {
         std::lock_guard<std::mutex> lk(recv_mu_);
@@ -690,7 +701,12 @@ bool InkStageClient::step(int M, int mode, int slot0, int p0, bool want_taps,
             if (keep > 0) r_ok = recv_all(S(fd_), *tls_, tls_rx_, msg.data(), keep, err);
             if (r_ok && rh.bytes > keep) r_ok = drain_bytes(S(fd_), *tls_, tls_rx_, rh.bytes - keep, err);
             err = "ink remote stage (worker): " + msg;
-            if (!r_ok || rh.a != 1) break_();
+            if (!r_ok || rh.a != 1) {
+                break_();
+            } else {
+                std::lock_guard<std::mutex> qlk(q_mu_);
+                if (!sent_step_.empty()) sent_step_.pop_front();
+            }
             return false;
         }
         if (rh.type != (uint32_t) InkStageMsg::StepOk) {
@@ -717,7 +733,15 @@ bool InkStageClient::step(int M, int mode, int slot0, int p0, bool want_taps,
         stats_.ms_decode += dec_ms;
     }
 
-    const double tot_ms = ms_since(t0);
+    SentStep ss{};
+    {
+        std::lock_guard<std::mutex> qlk(q_mu_);
+        if (!sent_step_.empty()) {
+            ss = sent_step_.front();
+            sent_step_.pop_front();
+        }
+    }
+    const double tot_ms = (ss.M > 0) ? ms_since(ss.at) : 0.0;
     const double wk_ms = (double) worker_us / 1000.0;
     stats_.steps += 1;
     stats_.ms_step += tot_ms;
@@ -732,6 +756,15 @@ bool InkStageClient::step(int M, int mode, int slot0, int p0, bool want_taps,
                      M, mode, tot_ms, wk_ms, std::max(0.0, tot_ms - wk_ms), stage_rows_name(rows_));
     }
     return true;
+}
+
+bool InkStageClient::step(int M, int mode, int slot0, int p0, bool want_taps,
+                          const int32_t* slots_arr, const int32_t* pos_arr,
+                          const float* rows_in, int in_vecs,
+                          float* rows_out, int expected_out_vecs,
+                          std::string& err) {
+    return step_send(M, mode, slot0, p0, want_taps, slots_arr, pos_arr, rows_in, in_vecs, err) &&
+           step_recv(M, mode, rows_out, expected_out_vecs, err);
 }
 
 bool InkStageClient::prefill_send(int M, int slot0, int p0, int max_pos_hint, bool want_taps,

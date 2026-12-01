@@ -1764,17 +1764,38 @@ public:
             if (!dec_orig.empty()) {
                 const int B = (int)dec_orig.size();
                 runner_->has_img_step = false;
-                if (!remote_.run_sync_batched(*runner_, dec_toks.data(), dec_slots.data(), dec_pos.data(), B, taps_out != nullptr, err)) {
-                    classify_remote_error(err);
-                    return false;
+                const bool use_pipe_dec = (B >= 12) && strata::ink::ink_remote_pipe_dec_enabled();
+                if (use_pipe_dec) {
+                    auto finish_half = [&](int h0, int h1) {
+                        if (taps_out) {
+                            std::vector<int> sub(dec_orig.begin() + h0, dec_orig.begin() + h1);
+                            copy_host_taps(sub);
+                        }
+                        std::vector<int> loc_idx, dst_rows;
+                        for (int k = h0; k < h1; ++k) {
+                            const int oi = dec_orig[k];
+                            if (out_row[oi] >= 0) { loc_idx.push_back(k - h0); dst_rows.push_back(out_row[oi]); }
+                        }
+                        emit_selected_logits(loc_idx, dst_rows);
+                    };
+                    if (!remote_.run_pipelined_batched(*runner_, dec_toks.data(), dec_slots.data(), dec_pos.data(), B,
+                                                       taps_out != nullptr, finish_half, err)) {
+                        classify_remote_error(err);
+                        return false;
+                    }
+                } else {
+                    if (!remote_.run_sync_batched(*runner_, dec_toks.data(), dec_slots.data(), dec_pos.data(), B, taps_out != nullptr, err)) {
+                        classify_remote_error(err);
+                        return false;
+                    }
+                    if (taps_out) copy_host_taps(dec_orig);
+                    std::vector<int> loc_idx, dst_rows;
+                    for (int k = 0; k < B; ++k) {
+                        const int oi = dec_orig[k];
+                        if (out_row[oi] >= 0) { loc_idx.push_back(k); dst_rows.push_back(out_row[oi]); }
+                    }
+                    emit_selected_logits(loc_idx, dst_rows);
                 }
-                if (taps_out) copy_host_taps(dec_orig);
-                std::vector<int> loc_idx, dst_rows;
-                for (int k = 0; k < B; ++k) {
-                    const int oi = dec_orig[k];
-                    if (out_row[oi] >= 0) { loc_idx.push_back(k); dst_rows.push_back(out_row[oi]); }
-                }
-                emit_selected_logits(loc_idx, dst_rows);
             }
             if (!multi_slots.empty()) {
                 std::vector<strata::ink::InkRemoteChunk> chunks;

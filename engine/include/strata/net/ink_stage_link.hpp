@@ -223,6 +223,12 @@ public:
               float* rows_out, int expected_out_vecs,
               std::string& err);
 
+    // Split send/recv of Step for 2-way micro-batched decode pipelining (same wire format, zero protocol change).
+    bool step_send(int M, int mode, int slot0, int p0, bool want_taps,
+                   const int32_t* slots_arr, const int32_t* pos_arr,
+                   const float* rows_in, int in_vecs, std::string& err);
+    bool step_recv(int M, int mode, float* rows_out, int expected_out_vecs, std::string& err);
+
     // Pipelined prefill chunk (mode==0): prefill_send acquires send_mu_, prefill_recv acquires recv_mu_ concurrently.
     bool prefill_send(int M, int slot0, int p0, int max_pos_hint, bool want_taps,
                       const float* rows_in, int in_vecs, std::string& err);
@@ -255,7 +261,13 @@ private:
         int M = 0;
         double encode_ms = 0.0;
     };
+    struct SentStep {
+        std::chrono::steady_clock::time_point at;
+        int M = 0;
+        int mode = 0;
+    };
     std::deque<SentChunk> sent_pf_;
+    std::deque<SentStep> sent_step_;
     std::vector<unsigned char> tx_enc_, rx_dec_;
     InkStageStats stats_;
 };
