@@ -113,6 +113,13 @@ void test_hello_matching() {
     bad = w;
     bad.max_slots = 2;
     CHECK(!ink_hello_matches(m, bad, err), "worker max_slots < main rejected");
+
+    bad = w;
+    bad.max_slots = 257;
+    CHECK(!ink_hello_matches(m, bad, err), "max_slots > 256 rejected");
+    InkStageHello bad_m = m;
+    bad_m.max_slots = 0;
+    CHECK(!ink_hello_matches(bad_m, w, err), "max_slots < 1 rejected");
 }
 
 void copy_file_simple(const std::filesystem::path& src, const std::filesystem::path& dst) {
@@ -181,6 +188,8 @@ void test_tls_loopback(StageRows want_rows) {
     std::atomic<int> reset_count{0};
     std::atomic<int> ckpt_saved_len{0};
     std::atomic<int> pf_order_ok{1};
+    std::atomic<int> disconnect_count{0};
+    std::atomic<int> fail_kv_limit{0};
     int expect_pf_p0 = 0;
 
     InkStageHello wk_hello{};
@@ -201,7 +210,16 @@ void test_tls_loopback(StageRows want_rows) {
     h.step = [&](int M, int mode, int slot0, int p0, bool want_taps,
                  const int32_t* slots_arr, const int32_t* pos_arr,
                  const float* in, int in_vecs,
-                 float* out, int& out_vecs_out, int& n_taps_out, std::string&) {
+                 float* out, int& out_vecs_out, int& n_taps_out, std::string& serr) {
+        const int lim = fail_kv_limit.load();
+        if (lim > 0) {
+            int mp = (mode == 0) ? (p0 + M - 1) : 0;
+            if (mode == 1) for (int r = 0; r < M; ++r) mp = std::max(mp, pos_arr[r]);
+            if (mp + 1 > lim) {
+                serr = "KV_CAP_EXCEEDED:" + std::to_string(lim) + ": mock worker kv cap";
+                return false;
+            }
+        }
         out_vecs_out = OUT_V;
         n_taps_out = want_taps ? TAPS_V : 0;
         const int total_v = out_vecs_out + n_taps_out;
@@ -217,9 +235,14 @@ void test_tls_loopback(StageRows want_rows) {
         }
         return true;
     };
-    h.prefill = [&](int M, int slot0, int p0, int /*max_pos_hint*/, bool want_taps,
+    h.prefill = [&](int M, int slot0, int p0, int max_pos_hint, bool want_taps,
                     const float* in, int in_vecs,
-                    float* out, int& out_vecs_out, int& n_taps_out, std::string&) {
+                    float* out, int& out_vecs_out, int& n_taps_out, std::string& serr) {
+        const int lim = fail_kv_limit.load();
+        if (lim > 0 && std::max(p0 + M, max_pos_hint) > lim) {
+            serr = "KV_CAP_EXCEEDED:" + std::to_string(lim) + ": mock worker prefill kv cap";
+            return false;
+        }
         if (p0 != expect_pf_p0) pf_order_ok.store(0);
         expect_pf_p0 += M;
         out_vecs_out = OUT_V;
@@ -247,6 +270,9 @@ void test_tls_loopback(StageRows want_rows) {
         ok = (ckpt_saved_len.load() == seq_len);
         return true;
     };
+    h.disconnected = [&]() {
+        disconnect_count.fetch_add(1);
+    };
 
     std::atomic<bool> stop{false};
     std::atomic<int> bound_port{0};
@@ -264,6 +290,22 @@ void test_tls_loopback(StageRows want_rows) {
         InkStageHello mh = wk_hello, ph{};
         std::string rerr;
         CHECK(!rogue.connect(hp, mh, ph, rerr, 5), "rogue cert must be refused");
+    }
+
+    // 1b. Trusted cert with mismatched Hello (pack_hash, cut range, max_slots) must be rejected cleanly
+    {
+        InkStageClient bad_cli;
+        bad_cli.set_credentials(cred_m);
+        InkStageHello mh = wk_hello, ph{};
+        std::string rerr;
+        mh.pack_hash ^= 1ull;
+        CHECK(!bad_cli.connect(hp, mh, ph, rerr, 5), "mismatched pack_hash refused over TLS");
+        mh = wk_hello;
+        mh.stage_end = E + 1;
+        CHECK(!bad_cli.connect(hp, mh, ph, rerr, 5), "mismatched stage_end refused over TLS");
+        mh = wk_hello;
+        mh.max_slots = 300;
+        CHECK(!bad_cli.connect(hp, mh, ph, rerr, 5), "max_slots > 256 refused over TLS");
     }
 
     // 2. Trusted main connects & runs Step (mode=0), Step (mode=1 batched + taps), ResetSlot, Ckpt, Pipelined Prefill
@@ -357,25 +399,56 @@ void test_tls_loopback(StageRows want_rows) {
             for (int v = 0; v < OUT_V; ++v) {
                 for (int r = 0; r < M; ++r) {
                     const float bias = (float) (1 + c * M + r + v);
-                    const float want = ins[c][(size_t) (v % IN_V) * M * H + (size_t) r * H] + bias;
-                    const float got = outs[c][(size_t) v * M * H + (size_t) r * H];
                     const float tol = (want_rows == StageRows::F32) ? 0.0f : 2.0f;
-                    CHECK(std::fabs(got - want) <= tol, "pipelined prefill output mismatch");
+                    for (int d = 0; d < H; ++d) {
+                        const float want = ins[c][(size_t) (v % IN_V) * M * H + (size_t) r * H + d] + bias;
+                        const float got = outs[c][(size_t) v * M * H + (size_t) r * H + d];
+                        CHECK(std::fabs(got - want) <= tol, "pipelined prefill output mismatch");
+                    }
                 }
             }
         }
     }
 
-    // 3. Disconnect and reconnect to confirm worker cleanly loops for next client
+    // 2b. Recoverable KV_CAP_EXCEEDED error on both Step and pipelined Prefill must keep connection alive!
+    {
+        fail_kv_limit.store(64);
+        std::vector<float> in((size_t) IN_V * 32 * H, 1.0f), out((size_t) OUT_V * 32 * H, 0.0f);
+        std::string kerr;
+        CHECK(!cli.step(1, 0, 0, 64, false, nullptr, nullptr, in.data(), IN_V, out.data(), OUT_V, kerr),
+              "Step past KV cap must return false");
+        CHECK(kerr.find("KV_CAP_EXCEEDED:64:") != std::string::npos, "Step error reports KV_CAP_EXCEEDED:64");
+        CHECK(cli.connected(), "Step KV_CAP_EXCEEDED must keep TLS connection alive");
+        CHECK(cli.ping(err), "Ping after Step KV_CAP_EXCEEDED succeeds");
+
+        // Pipelined 2-chunk prefill failing KV cap: both chunks drained cleanly, connection stays alive!
+        CHECK(cli.prefill_send(32, 0, 0, 128, false, in.data(), IN_V, err), err.c_str());
+        CHECK(cli.prefill_send(32, 0, 32, 128, false, in.data(), IN_V, err), err.c_str());
+        std::string perr0, perr1;
+        CHECK(!cli.prefill_recv(32, out.data(), OUT_V, perr0), "Prefill chunk 0 past KV cap fails");
+        CHECK(perr0.find("KV_CAP_EXCEEDED:64:") != std::string::npos, "Prefill chunk 0 reports KV_CAP_EXCEEDED");
+        CHECK(cli.connected(), "Prefill chunk 0 KV_CAP_EXCEEDED keeps connection alive");
+        CHECK(!cli.prefill_recv(32, out.data(), OUT_V, perr1), "Prefill chunk 1 past KV cap drains cleanly");
+        CHECK(cli.connected(), "Prefill drain keeps connection alive");
+        fail_kv_limit.store(0);
+        CHECK(cli.ping(err), "Ping after recoverable Prefill KV_CAP_EXCEEDED succeeds");
+        CHECK(cli.step(1, 0, 0, 5, false, nullptr, nullptr, in.data(), IN_V, out.data(), OUT_V, err),
+              "Subsequent Step after KV_CAP_EXCEEDED succeeds");
+    }
+
+    // 3. Disconnect and reconnect to confirm worker fires h.disconnected and cleanly loops for next client
+    const int disc_before = disconnect_count.load();
     cli.close();
     InkStageClient cli2;
     cli2.set_credentials(cred_m);
     CHECK(cli2.connect(hp, mh, ph, err, 5), err.c_str());
+    CHECK(disconnect_count.load() >= disc_before + 1, "h.disconnected invoked after client close");
     CHECK(cli2.ping(err), err.c_str());
     cli2.close();
 
     stop.store(true);
     srv.join();
+    CHECK(disconnect_count.load() >= disc_before + 2, "h.disconnected invoked after second client close");
     fs::remove_all(tmp);
 }
 

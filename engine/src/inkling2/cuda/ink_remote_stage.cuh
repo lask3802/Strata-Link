@@ -59,9 +59,12 @@ inline void ink_remote_pack_trunk(
         return e != nullptr && e[0] == '1';
     }();
     const bool embed_on_host = model.own_embed_head && embed_host_env;
+    // Opt-in (default OFF): quantize Worker's 144 F32 loop controllers to Q8_ROW (-80 MiB VRAM).
     const bool ctrl_q8_on = (model.remote_role == InkRemoteRole::Worker) && (model.sm_cc >= 75) && [] {
+        const char* ex = std::getenv("STRATA_INK_EXACT");
+        if (ex && ex[0] != '\0' && ex[0] != '0') return false;
         const char* e = std::getenv("STRATA_INK_REMOTE_CTRL_Q8");
-        return !(e && e[0] == '0');
+        return e && e[0] == '1';
     }();
     auto is_ctrl_q8_cand = [&](const std::string& nm, const TensorInfo& ti) -> bool {
         if (!ctrl_q8_on || ti.fmt != FMT_F32) return false;
@@ -155,7 +158,7 @@ inline void ink_remote_pack_trunk(
         ti.off = (uint64_t) item.dst_off;
     }
     if (ctrl_q8_count > 0) {
-        std::fprintf(stderr, "[InkCUDA] remote-worker Q8_ROW controllers: %zu tensors packed (saved %.1f MiB VRAM)\n",
+        std::fprintf(stderr, "[InkCUDA] remote-worker trunk pack (opt-in STRATA_INK_REMOTE_CTRL_Q8=1): %zu Q8_ROW controllers (-%.1f MiB)\n",
                      ctrl_q8_count, (double) ctrl_q8_saved / 1048576.0);
     }
 

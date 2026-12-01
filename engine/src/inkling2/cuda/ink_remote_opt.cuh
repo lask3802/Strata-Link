@@ -1,9 +1,13 @@
 // engine/src/inkling2/cuda/ink_remote_opt.cuh
-// Remote-stage CUDA optimization kernels for Inkling-2-Mini (opt-in on remote_role != None):
-//   - Exact-weight INT8 DP4A S6_K GEMV + softcap for M=1..16 unembed (SQ-15 / SQ-10)
-//     Uses exact algebraic identity: (q_u - 31.5) * eff = (2*q_u - 63) * (0.5 * eff), where 2*q_u - 63 in [-63, 63] fits losslessly in int8.
-//   - Per-64-element group activation quantization matching S6_K sub-scale boundaries -> full X[M, 2304] fits in SMEM with ZERO inner __syncthreads()!
-//   - FP32 reference S6_K fallback retained (STRATA_INK_NO_S6K_DP4A=1).
+// Remote-stage CUDA optimization kernels for Inkling-2-Mini (active only on remote_role != None):
+//   - Default ON (exact FP32 / exact-math):
+//       * Direct FP32 S6_K unembed GEMV + softcap for M=1..64 (SQ-15 / SQ-10), bypassing S6_K -> BF16 dequant+GEMM.
+//       * Mixed-format (FMT_Q8ROW / FMT_BF16) 3-input 5-projection fused QKV+R+Gate GEMV for M=1..16.
+//       Both automatically step aside under STRATA_INK_EXACT=1 for bitwise single-GPU parity.
+//   - Opt-in approximate fast paths (default OFF):
+//       * STRATA_INK_REMOTE_S6K_DP4A=1: per-64-elem INT8-activation DP4A S6_K unembed GEMV.
+//       * STRATA_INK_REMOTE_I8_TC=1:    INT8 Tensor Core Q8_ROW prefill GEMM (M % 4 == 0).
+//       * STRATA_INK_REMOTE_CAND=1:     candidate-row top-128 head path on Main.
 #pragma once
 
 #include <cstdint>
@@ -124,8 +128,8 @@ __global__ void __launch_bounds__(256) k_ink_gemv_s6k_dp4a(
 #pragma unroll
         for (int m = 0; m < MAX_M; ++m) {
             if (m < M) {
-                int32_t id = __dp4a(w4_a, s_xq[m][i4 + 0], 0);
-                id         = __dp4a(w4_b, s_xq[m][i4 + 1], id);
+                int32_t id = dp4a_i8(w4_a, s_xq[m][i4 + 0], 0);
+                id         = dp4a_i8(w4_b, s_xq[m][i4 + 1], id);
                 acc[m] = fmaf((float)id, eff_half * s_xsc[m][grp], acc[m]);
             }
         }
@@ -303,28 +307,279 @@ __global__ void __launch_bounds__(256) k_ink_gemv_s6k_batched(
     }
 }
 
+inline bool ink_remote_exact_env() {
+    static const bool ex = [] {
+        const char* e = std::getenv("STRATA_INK_EXACT");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return ex;
+}
+
 inline bool ink_remote_s6k_gemv_enabled() {
     static const bool en = [] {
+        if (ink_remote_exact_env()) return false;
         const char* e = std::getenv("STRATA_INK_NO_S6K_GEMV");
         return !(e && e[0] == '1');
     }();
     return en;
 }
 
+// Opt-in (default OFF): INT8-activation DP4A S6_K unembed GEMV
 inline bool ink_remote_s6k_dp4a_enabled() {
     static const bool en = [] {
-        const char* e = std::getenv("STRATA_INK_NO_S6K_DP4A");
+        if (ink_remote_exact_env()) return false;
+        const char* no = std::getenv("STRATA_INK_NO_S6K_DP4A");
+        if (no && no[0] == '1') return false;
+        const char* e = std::getenv("STRATA_INK_REMOTE_S6K_DP4A");
+        return e && e[0] == '1';
+    }();
+    return en;
+}
+
+// Opt-in (default OFF): INT8 Tensor Core Q8_ROW prefill GEMM (M % 4 == 0)
+inline bool ink_remote_i8_tc_enabled() {
+    static const bool en = [] {
+        if (ink_remote_exact_env()) return false;
+        const char* no = std::getenv("STRATA_INK_NO_I8_TC");
+        if (no && no[0] == '1') return false;
+        const char* e = std::getenv("STRATA_INK_REMOTE_I8_TC");
+        return e && e[0] == '1';
+    }();
+    return en;
+}
+
+// Opt-in (default OFF): candidate-row top-128 head path on remote Main
+inline bool ink_remote_cand_enabled() {
+    static const bool en = [] {
+        if (ink_remote_exact_env()) return false;
+        const char* e = std::getenv("STRATA_INK_REMOTE_CAND");
+        return e && e[0] == '1';
+    }();
+    return en;
+}
+
+// Exact-math mixed-format 5-projection fused QKV+R+Gate GEMV (default ON, bypassed under STRATA_INK_EXACT=1)
+inline bool ink_remote_qkv5_enabled() {
+    static const bool en = [] {
+        if (ink_remote_exact_env()) return false;
+        const char* e = std::getenv("STRATA_INK_NO_REMOTE_QKV5");
         return !(e && e[0] == '1');
     }();
     return en;
 }
 
-inline bool ink_remote_i8_tc_enabled() {
-    static const bool en = [] {
-        const char* e = std::getenv("STRATA_INK_NO_I8_TC");
-        return !(e && e[0] == '1');
-    }();
-    return en;
+// Quantize 1 or 3 input tensors [M, 2304] into consecutive InkQ8_1_G64 buffers [n_in * M, 36] in ONE launch!
+__global__ void __launch_bounds__(256) k_ink_remote_quant_q8_1_3x(
+    const float* __restrict__ x0,
+    const float* __restrict__ x1,
+    const float* __restrict__ x2,
+    InkQ8_1_G64* __restrict__ out,
+    int M,
+    int n_in) {
+    const int warp = (int)((blockIdx.x * 256u + threadIdx.x) >> 5);
+    const int lane = threadIdx.x & 31;
+    constexpr int kNG = kInkHidden >> 6; // 36
+    const int tot = n_in * M * kNG;
+    if (warp >= tot) return;
+    const int in_id = warp / (M * kNG);
+    const int rem   = warp - in_id * (M * kNG);
+    const int m     = rem / kNG;
+    const int g     = rem - m * kNG;
+    const float* src = (in_id == 0) ? x0 : ((in_id == 1) ? x1 : x2);
+    const float* xp  = src + (size_t)m * kInkHidden + g * 64;
+
+    const float v0 = xp[2 * lane];
+    const float v1 = xp[2 * lane + 1];
+    const float am = warp_max(fmaxf(fabsf(v0), fabsf(v1)));
+    const float d   = am * (1.0f / 127.0f);
+    const float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
+    const int q0 = max(-127, min(127, __float2int_rn(v0 * inv)));
+    const int q1 = max(-127, min(127, __float2int_rn(v1 * inv)));
+    const float sv = warp_sum(v0 + v1);
+
+    InkQ8_1_G64& dst = out[warp];
+    dst.qs[2 * lane]     = (int8_t)q0;
+    dst.qs[2 * lane + 1] = (int8_t)q1;
+    if (lane == 0) {
+        dst.d = d;
+        dst.s = sv;
+    }
+}
+
+// Mixed-format (FMT_Q8ROW / FMT_BF16) 3-input 5-projection fused QKV+R+Gate GEMV for M=1..16.
+// Eliminates SQ-15's mixed-format fusion break AND collapses passes 1-2 (Q+R+Gate, K, V) into 1 launch!
+struct InkRemoteQkv5 {
+    const uint8_t* W[5];
+    float* Y[5];
+    int N[5];
+    int cumN[6];
+    uint8_t fmt[5];    // FMT_Q8ROW or FMT_BF16
+    uint8_t in_id[5];  // 0=in_q, 1=in_k, 2=in_v (all 0 when share_qkv)
+};
+
+template <int MAX_M>
+__global__ void __launch_bounds__(128) k_ink_remote_qkv5_fused(
+    InkRemoteQkv5 qkv,
+    const float* __restrict__ x0,
+    const float* __restrict__ x1,
+    const float* __restrict__ x2,
+    const InkQ8_1_G64* __restrict__ xq_all, // [n_in * M, 36] (nullable if no Q8_ROW)
+    int M) {
+    const int tid  = threadIdx.x;
+    const int sub  = tid >> 4;  // 0..7 output rows per CTA
+    const int lg   = tid & 15;  // 0..15 lanes per row (16 * 16B = 256B coalesced)
+    const int grow0 = blockIdx.x * 8;
+
+    // All N[i] are multiples of 128 -> all 8 rows in this CTA share the exact same projection index `p`!
+    int p = -1;
+#pragma unroll
+    for (int i = 0; i < 5; ++i) {
+        if (grow0 >= qkv.cumN[i] && grow0 < qkv.cumN[i + 1]) { p = i; break; }
+    }
+    if (p < 0) return;
+
+    const int lrow  = (grow0 - qkv.cumN[p]) + sub;
+    const int Np    = qkv.N[p];
+    const bool valid = (lrow < Np);
+    const uint8_t* Wp = qkv.W[p];
+    float* Yp         = qkv.Y[p];
+    const int iid     = (int)qkv.in_id[p];
+    const uint8_t fm  = qkv.fmt[p];
+
+    constexpr int GT = (MAX_M <= 8) ? 36 : 18;
+    constexpr int KT = (MAX_M == 1) ? 2304 : ((MAX_M <= 8) ? 512 : 256);
+    __shared__ union {
+        alignas(16) InkQ8_1_G64 xq[MAX_M][GT];
+        alignas(16) float       xf[MAX_M][KT];
+    } smem;
+
+    float acc[MAX_M];
+#pragma unroll
+    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+    if (fm == FMT_Q8ROW) {
+        constexpr int kNG = kInkHidden >> 6; // 36
+        const InkQ8_1_G64* Xq = xq_all + (size_t)iid * M * kNG;
+        const float sc = valid ? reinterpret_cast<const float*>(Wp)[lrow] : 0.0f;
+        const uint4* w16 = valid ? reinterpret_cast<const uint4*>(
+            reinterpret_cast<const int8_t*>(Wp + (size_t)Np * 4u) + (size_t)lrow * kInkHidden) : nullptr;
+
+        for (int g0 = 0; g0 < kNG; g0 += GT) {
+            const int ng = min(GT, kNG - g0);
+            const int n4 = ng * 5; // sizeof(InkQ8_1_G64) == 80 == 5 * 16B
+            for (int m = 0; m < M; ++m) {
+                const uint4* sx = reinterpret_cast<const uint4*>(Xq + (size_t)m * kNG + g0);
+                uint4* dx = reinterpret_cast<uint4*>(smem.xq[m]);
+                for (int i = tid; i < n4; i += 128) dx[i] = sx[i];
+            }
+            __syncthreads();
+            if (valid) {
+                const int n16 = ng * 4;
+                const uint4* wt = w16 + g0 * 4;
+                for (int k16 = lg; k16 < n16; k16 += 16) {
+                    const uint4 wv = wt[k16];
+                    const int g    = k16 >> 2;
+                    const int sub4 = (k16 & 3) * 16;
+#pragma unroll
+                    for (int m = 0; m < MAX_M; ++m) {
+                        if (m < M) {
+                            const uint4 xv = *reinterpret_cast<const uint4*>(smem.xq[m][g].qs + sub4);
+                            int32_t s = dp4a_i8(wv.x, xv.x, 0);
+                            s = dp4a_i8(wv.y, xv.y, s);
+                            s = dp4a_i8(wv.z, xv.z, s);
+                            s = dp4a_i8(wv.w, xv.w, s);
+                            acc[m] = fmaf((float)s, smem.xq[m][g].d, acc[m]);
+                        }
+                    }
+                }
+            }
+            if (g0 + GT < kNG) __syncthreads();
+        }
+        if (!valid) return;
+#pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < M) {
+                float v = acc[m];
+#pragma unroll
+                for (int o = 8; o >= 1; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
+                if (lg == 0) Yp[(size_t)m * Np + lrow] = v * sc;
+            }
+        }
+    } else {
+        const float* X = (iid == 0) ? x0 : ((iid == 1) ? x1 : x2);
+        const uint4* wr = valid ? reinterpret_cast<const uint4*>(
+            reinterpret_cast<const uint16_t*>(Wp) + (size_t)lrow * kInkHidden) : nullptr;
+        for (int k0 = 0; k0 < kInkHidden; k0 += KT) {
+            const int kl  = min(KT, kInkHidden - k0);
+            const int kl4 = kl >> 2;
+            for (int m = 0; m < M; ++m) {
+                const float4* sx = reinterpret_cast<const float4*>(X + (size_t)m * kInkHidden + k0);
+                float4* dx = reinterpret_cast<float4*>(smem.xf[m]);
+                for (int i = tid; i < kl4; i += 128) dx[i] = sx[i];
+            }
+            __syncthreads();
+            if (valid) {
+                const int kl8 = kl >> 3;
+                const uint4* wrt = wr + (k0 >> 3);
+                for (int k8 = lg; k8 < kl8; k8 += 16) {
+                    const uint4 wv = wrt[k8];
+                    const float2 w0 = bf16x2_to_f32x2(wv.x);
+                    const float2 w1 = bf16x2_to_f32x2(wv.y);
+                    const float2 w2 = bf16x2_to_f32x2(wv.z);
+                    const float2 w3 = bf16x2_to_f32x2(wv.w);
+#pragma unroll
+                    for (int m = 0; m < MAX_M; ++m) {
+                        if (m < M) {
+                            const float4 x_0 = reinterpret_cast<const float4*>(smem.xf[m])[k8 * 2];
+                            const float4 x_1 = reinterpret_cast<const float4*>(smem.xf[m])[k8 * 2 + 1];
+                            acc[m] = fmaf(w0.x, x_0.x, acc[m]); acc[m] = fmaf(w0.y, x_0.y, acc[m]);
+                            acc[m] = fmaf(w1.x, x_0.z, acc[m]); acc[m] = fmaf(w1.y, x_0.w, acc[m]);
+                            acc[m] = fmaf(w2.x, x_1.x, acc[m]); acc[m] = fmaf(w2.y, x_1.y, acc[m]);
+                            acc[m] = fmaf(w3.x, x_1.z, acc[m]); acc[m] = fmaf(w3.y, x_1.w, acc[m]);
+                        }
+                    }
+                }
+            }
+            if (k0 + KT < kInkHidden) __syncthreads();
+        }
+        if (!valid) return;
+#pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < M) {
+                float v = acc[m];
+#pragma unroll
+                for (int o = 8; o >= 1; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
+                if (lg == 0) Yp[(size_t)m * Np + lrow] = v;
+            }
+        }
+    }
+}
+
+inline bool ink_remote_launch_qkv5(
+    const InkRemoteQkv5& qkv,
+    const float* in_q, const float* in_k, const float* in_v,
+    bool share_qkv,
+    InkQ8_1_G64* xq_scratch,
+    int M,
+    cudaStream_t st) {
+    bool any_q8 = false;
+    for (int i = 0; i < 5; ++i) {
+        if (qkv.fmt[i] != FMT_Q8ROW && qkv.fmt[i] != FMT_BF16) return false;
+        if ((qkv.N[i] & 7) != 0) return false;
+        if (qkv.fmt[i] == FMT_Q8ROW) any_q8 = true;
+    }
+    if (any_q8) {
+        if (!xq_scratch) return false;
+        const int n_in = share_qkv ? 1 : 3;
+        const int tot_blk = n_in * M * (kInkHidden >> 6);
+        k_ink_remote_quant_q8_1_3x<<<(tot_blk + 7) / 8, 256, 0, st>>>(in_q, in_k, in_v, xq_scratch, M, n_in);
+    }
+    const int grid = (qkv.cumN[5] + 7) / 8;
+    if (M == 1)      k_ink_remote_qkv5_fused<1><<<grid, 128, 0, st>>>(qkv, in_q, in_k, in_v, xq_scratch, M);
+    else if (M <= 4) k_ink_remote_qkv5_fused<4><<<grid, 128, 0, st>>>(qkv, in_q, in_k, in_v, xq_scratch, M);
+    else if (M <= 8) k_ink_remote_qkv5_fused<8><<<grid, 128, 0, st>>>(qkv, in_q, in_k, in_v, xq_scratch, M);
+    else             k_ink_remote_qkv5_fused<16><<<grid, 128, 0, st>>>(qkv, in_q, in_k, in_v, xq_scratch, M);
+    return true;
 }
 
 inline void ink_remote_unembed_s6k(

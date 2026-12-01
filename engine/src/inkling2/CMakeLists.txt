@@ -111,9 +111,6 @@ endif()
 # Core Inkling-2-Mini + .strata v1.1 + Official HF safetensors + Community GGUF static library
 add_library(strata_inkling_core STATIC
   ${_ink_engine_root}/src/artifact/strata_reader.cpp
-  ${_ink_engine_root}/src/net/stage_tls.cpp
-  ${_ink_engine_root}/src/net/stage_link.cpp
-  ${_ink_engine_root}/src/net/ink_stage_link.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/inkling2_loop.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/ink_cpu_backend.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx2.cpp
@@ -126,21 +123,8 @@ target_include_directories(strata_inkling_core PUBLIC
   ${_ink_engine_root}/third_party/stb
 )
 target_link_libraries(strata_inkling_core PUBLIC strata_zstd_dec strata_quant)
-if(COMMAND strata_stage_tls)
-  strata_stage_tls(strata_inkling_core)
-else()
-  find_package(OpenSSL 1.1.1 QUIET)
-  if(OPENSSL_FOUND)
-    target_compile_definitions(strata_inkling_core PRIVATE STRATA_HAVE_OPENSSL=1)
-    target_link_libraries(strata_inkling_core PRIVATE OpenSSL::SSL OpenSSL::Crypto)
-    if(WIN32)
-      target_link_libraries(strata_inkling_core PRIVATE crypt32 user32 advapi32 ws2_32)
-    endif()
-  endif()
-endif()
 if(WIN32)
   target_compile_definitions(strata_inkling_core PUBLIC _CRT_SECURE_NO_WARNINGS)
-  target_link_libraries(strata_inkling_core PUBLIC ws2_32)
 endif()
 
 find_package(Threads REQUIRED)

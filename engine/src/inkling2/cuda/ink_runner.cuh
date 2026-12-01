@@ -3350,7 +3350,7 @@ struct InkCudaRunner {
         moe_ws.sm120_dev = m.primary_gpu;
         moe_ws.alloc(max_batch, m.all_sf4_vram && moe_ws.sm120_tc_smallm);
         // Opt-in RTX 5090 pre-packed fused BF16 QKV+R+Gate & BF16 Loop Controllers (OFF by default!)
-        if (rtx5090::pf_attn_on() && !m.ls_active) {
+        if (rtx5090::pf_attn_on() && !m.ls_active && m.remote_role == InkRemoteRole::None) {
             constexpr size_t kRelElems = (size_t)kInkRelExtent * (kInkDRel / 2); // 1024 * 8 half2
             d_rtx_rel_proj_pool = dalloc<__half2>((size_t)m.man.c.n_phys * kRelElems);
             for (int ip = 0; ip < m.man.c.n_phys; ++ip) {
@@ -3361,7 +3361,7 @@ struct InkCudaRunner {
             }
             INK_CK(cudaStreamSynchronize(st));
         }
-        if (rtx5090::fp8_trunk_on() && !m.ls_active) {
+        if (rtx5090::fp8_trunk_on() && !m.ls_active && m.remote_role == InkRemoteRole::None) {
             // the FP8 copy is built only when what comes after it still fits: DFlash 2's weights, rings and scratch (the drafter is built after the runner) and a 256 MiB crash margin
             size_t fp8_later = 0;
             if (m.man.has_dspark && df2_replaces_dspark(m.path)) {
@@ -3374,7 +3374,7 @@ struct InkCudaRunner {
         if (rtx5090::moe_opt_on() && !rtx5090::exact_mode_on() && !m.ls_active && !m.ep2_active && !m.hybrid.active) {
             rtx5090::transcode_mx8_to_sf4_inplace(m, st);
         }
-        if (rtx5090::dense_opt_on() && !fp8_eng.cache_ready && !m.ls_active) {
+        if (rtx5090::dense_opt_on() && !fp8_eng.cache_ready && !m.ls_active && m.remote_role == InkRemoteRole::None) {
             size_t vf = 0, vt = 0;
             INK_CK(ink_cuda_mem_info(&vf, &vt, m.primary_gpu));
             constexpr size_t kRDim = (size_t)(kInkHeads * kInkDRel);
@@ -4709,7 +4709,7 @@ struct InkCudaRunner {
                                      M_pad32 <= max_batch && M_pad32 <= fp8_eng.max_m && !dbg_hash_on);
         bool sink_sconv_done = false;
         auto run_sink_sconv_fused = [&]() {
-            if (!rtx5090::dense_opt_on() || M > 64 || m.ls_active) return;
+            if (!(rtx5090::dense_opt_on() || (m.remote_role != InkRemoteRole::None && ink_remote_qkv5_enabled())) || M > 64 || m.ls_active) return;
             const auto& ti_s = m.tinfo(p + ".attn.attn_sink_proj.weight");
             if (ti_s.fmt != FMT_F32) return;
             const float* w_s = (const float*)m.trunk_ptr_stage(cur_stage, p + ".attn.attn_sink_proj.weight");
@@ -4885,6 +4885,38 @@ struct InkCudaRunner {
         }
         if (qkv_fp8_done) {
             // handled via RTX 5090 FP8 engine
+        } else if (m.remote_role != InkRemoteRole::None && M <= 16 && !q8f_dense && !exact_x && !m.ls_active &&
+                   !m.trunk_attn_fp16 && ink_remote_qkv5_enabled() && cur_moe_ws && cur_moe_ws->cap_M >= 3 * M &&
+                   (m.sm_cc == 61 || m.sm_cc >= 75)) {
+            const std::string qnames[5] = {
+                p + ".attn.wq_du.weight", p + ".attn.wr_du.weight", p + ".attn.gate_attn.weight",
+                p + ".attn.wk_dv.weight", p + ".attn.wv_dv.weight"
+            };
+            float* qys[5] = { d_q, d_r, d_gate_attn, d_k_raw, d_v_raw };
+            const uint8_t qids[5] = { 0, 0, 0, (uint8_t)(share_qkv ? 0 : 1), (uint8_t)(share_qkv ? 0 : 2) };
+            InkRemoteQkv5 qkv{};
+            qkv.cumN[0] = 0;
+            for (int i = 0; i < 5; ++i) {
+                const auto& ti = m.tinfo(qnames[i]);
+                qkv.W[i] = m.trunk_ptr_stage(cur_stage, qnames[i]);
+                qkv.Y[i] = qys[i];
+                qkv.N[i] = (int)ti.rows();
+                qkv.cumN[i + 1] = qkv.cumN[i] + qkv.N[i];
+                qkv.fmt[i] = (uint8_t)ti.fmt;
+                qkv.in_id[i] = qids[i];
+            }
+            if (ink_remote_launch_qkv5(qkv, in_q, in_k, in_v, share_qkv, cur_moe_ws->xq_sk, M, st)) {
+                run_sink_sconv_fused();
+                if (!sink_sconv_done) linear(p + ".attn.attn_sink_proj.weight", in_q, d_sinks, M, 0, false, exact_x);
+            } else if (share_qkv) {
+                linear_multi(qnames, qys, 5, in_q, M, exact_x);
+                linear(p + ".attn.attn_sink_proj.weight", in_q, d_sinks, M, 0, false, exact_x);
+            } else {
+                linear_multi(qnames, qys, 3, in_q, M, exact_x);
+                linear(p + ".attn.attn_sink_proj.weight", in_q, d_sinks, M, 0, false, exact_x);
+                linear(qnames[3], in_k, d_k_raw, M, 0, false, exact_x);
+                linear(qnames[4], in_v, d_v_raw, M, 0, false, exact_x);
+            }
         } else if ((M <= 16 || q8f_dense) && share_qkv) {
             const std::string names[5] = {
                 p + ".attn.wq_du.weight", p + ".attn.wr_du.weight", p + ".attn.gate_attn.weight",

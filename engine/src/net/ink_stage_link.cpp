@@ -477,6 +477,11 @@ bool ink_hello_matches(const InkStageHello& m, const InkStageHello& w, std::stri
         err = buf;
         return false;
     }
+    if (m.max_slots < 1 || m.max_slots > 256 || w.max_slots < 1 || w.max_slots > 256) {
+        err = "ink stage max_slots out of wire range [1, 256] (main " + std::to_string(m.max_slots) +
+              ", worker " + std::to_string(w.max_slots) + ")";
+        return false;
+    }
     if (w.max_slots < m.max_slots) {
         err = "ink stage worker max_slots (" + std::to_string(w.max_slots) +
               ") < main max_slots (" + std::to_string(m.max_slots) + ")";
@@ -679,10 +684,13 @@ bool InkStageClient::step(int M, int mode, int slot0, int p0, bool want_taps,
             return false;
         }
         if (rh.type == (uint32_t) InkStageMsg::Error) {
-            std::string msg((size_t) std::min<uint64_t>(rh.bytes, 4096), '\0');
-            if (!msg.empty()) (void) recv_all(S(fd_), *tls_, tls_rx_, msg.data(), msg.size(), err);
+            const size_t keep = (size_t) std::min<uint64_t>(rh.bytes, 4096);
+            std::string msg(keep, '\0');
+            bool r_ok = true;
+            if (keep > 0) r_ok = recv_all(S(fd_), *tls_, tls_rx_, msg.data(), keep, err);
+            if (r_ok && rh.bytes > keep) r_ok = drain_bytes(S(fd_), *tls_, tls_rx_, rh.bytes - keep, err);
             err = "ink remote stage (worker): " + msg;
-            break_();
+            if (!r_ok || rh.a != 1) break_();
             return false;
         }
         if (rh.type != (uint32_t) InkStageMsg::StepOk) {
@@ -779,10 +787,18 @@ bool InkStageClient::prefill_recv(int M, float* rows_out, int expected_out_vecs,
             return false;
         }
         if (rh.type == (uint32_t) InkStageMsg::Error) {
-            std::string msg((size_t) std::min<uint64_t>(rh.bytes, 4096), '\0');
-            if (!msg.empty()) (void) recv_all(S(fd_), *tls_, tls_rx_, msg.data(), msg.size(), err);
+            const size_t keep = (size_t) std::min<uint64_t>(rh.bytes, 4096);
+            std::string msg(keep, '\0');
+            bool r_ok = true;
+            if (keep > 0) r_ok = recv_all(S(fd_), *tls_, tls_rx_, msg.data(), keep, err);
+            if (r_ok && rh.bytes > keep) r_ok = drain_bytes(S(fd_), *tls_, tls_rx_, rh.bytes - keep, err);
             err = "ink remote stage (worker): " + msg;
-            break_();
+            if (!r_ok || rh.a != 1) {
+                break_();
+            } else {
+                std::lock_guard<std::mutex> qlk(q_mu_);
+                if (!sent_pf_.empty()) sent_pf_.pop_front();
+            }
             return false;
         }
         if (rh.type != (uint32_t) InkStageMsg::PrefillOk) {
@@ -849,10 +865,13 @@ bool InkStageClient::reset_slot(int slot, std::string& err) {
             return false;
         }
         if (rh.type == (uint32_t) InkStageMsg::Error) {
-            std::string msg((size_t) std::min<uint64_t>(rh.bytes, 4096), '\0');
-            if (!msg.empty()) (void) recv_all(S(fd_), *tls_, tls_rx_, msg.data(), msg.size(), err);
+            const size_t keep = (size_t) std::min<uint64_t>(rh.bytes, 4096);
+            std::string msg(keep, '\0');
+            bool r_ok = true;
+            if (keep > 0) r_ok = recv_all(S(fd_), *tls_, tls_rx_, msg.data(), keep, err);
+            if (r_ok && rh.bytes > keep) r_ok = drain_bytes(S(fd_), *tls_, tls_rx_, rh.bytes - keep, err);
             err = "ink remote stage (worker): " + msg;
-            break_();
+            if (!r_ok || rh.a != 1) break_();
             return false;
         }
         if (rh.type != (uint32_t) InkStageMsg::ResetSlotOk || rh.bytes != 0) {
@@ -886,10 +905,13 @@ bool InkStageClient::save_ckpt(int slot, int seq_len, bool shared, bool& ok_out,
             return false;
         }
         if (rh.type == (uint32_t) InkStageMsg::Error) {
-            std::string msg((size_t) std::min<uint64_t>(rh.bytes, 4096), '\0');
-            if (!msg.empty()) (void) recv_all(S(fd_), *tls_, tls_rx_, msg.data(), msg.size(), err);
+            const size_t keep = (size_t) std::min<uint64_t>(rh.bytes, 4096);
+            std::string msg(keep, '\0');
+            bool r_ok = true;
+            if (keep > 0) r_ok = recv_all(S(fd_), *tls_, tls_rx_, msg.data(), keep, err);
+            if (r_ok && rh.bytes > keep) r_ok = drain_bytes(S(fd_), *tls_, tls_rx_, rh.bytes - keep, err);
             err = "ink remote stage (worker): " + msg;
-            break_();
+            if (!r_ok || rh.a != 1) break_();
             return false;
         }
         if (rh.type != (uint32_t) InkStageMsg::SaveCkptOk || rh.bytes != 0) {
@@ -924,10 +946,13 @@ bool InkStageClient::restore_ckpt(int slot, int seq_len, bool shared, bool& ok_o
             return false;
         }
         if (rh.type == (uint32_t) InkStageMsg::Error) {
-            std::string msg((size_t) std::min<uint64_t>(rh.bytes, 4096), '\0');
-            if (!msg.empty()) (void) recv_all(S(fd_), *tls_, tls_rx_, msg.data(), msg.size(), err);
+            const size_t keep = (size_t) std::min<uint64_t>(rh.bytes, 4096);
+            std::string msg(keep, '\0');
+            bool r_ok = true;
+            if (keep > 0) r_ok = recv_all(S(fd_), *tls_, tls_rx_, msg.data(), keep, err);
+            if (r_ok && rh.bytes > keep) r_ok = drain_bytes(S(fd_), *tls_, tls_rx_, rh.bytes - keep, err);
             err = "ink remote stage (worker): " + msg;
-            break_();
+            if (!r_ok || rh.a != 1) break_();
             return false;
         }
         if (rh.type != (uint32_t) InkStageMsg::RestoreCkptOk || rh.bytes != 0) {
@@ -1241,8 +1266,18 @@ bool serve_one_connection(sock_t fd, const std::string& peer_str, std::shared_pt
 
     auto drain_async_replies = [&]() -> bool {
         std::unique_lock<std::mutex> lk(out_mu);
-        out_cv.wait(lk, [&] { return out_q.empty() && !pf_out_busy[0] && !pf_out_busy[1]; });
+        out_cv.wait(lk, [&] { return reply_failed || (out_q.empty() && !pf_out_busy[0] && !pf_out_busy[1]); });
         return !reply_failed;
+    };
+    auto is_recoverable_err = [](const std::string& s) -> bool {
+        return s.rfind("KV_CAP_EXCEEDED:", 0) == 0;
+    };
+    auto abort_conn = [&]() {
+        {
+            std::lock_guard<std::mutex> ilk(in_mu);
+            conn_abort.store(true);
+        }
+        in_cv.notify_all();
     };
 
     // Serving thread (CUDA context thread)
@@ -1292,10 +1327,13 @@ bool serve_one_connection(sock_t fd, const std::string& peer_str, std::shared_pt
                     pf_out_busy[out_s] = false;
                 }
                 out_cv.notify_all();
-                (void) drain_async_replies();
+                const bool drained = drain_async_replies();
+                const bool recov = drained && is_recoverable_err(serr);
                 std::string te;
-                (void) send_simple(fd, tls, tx, InkStageMsg::Error, 0, 0, 0, serr.data(), serr.size(), te);
-                conn_abort.store(true);
+                const bool sent_err = send_simple(fd, tls, tx, InkStageMsg::Error, recov ? 1 : 0, 0, 0,
+                                                  serr.data(), serr.size(), te);
+                if (recov && sent_err) continue;
+                abort_conn();
                 break;
             }
             stats.prefills += 1;
@@ -1340,9 +1378,12 @@ bool serve_one_connection(sock_t fd, const std::string& peer_str, std::shared_pt
             in_cv.notify_all();
 
             if (!ok) {
+                const bool recov = is_recoverable_err(serr);
                 std::string te;
-                (void) send_simple(fd, tls, tx, InkStageMsg::Error, 0, 0, 0, serr.data(), serr.size(), te);
-                conn_abort.store(true);
+                const bool sent_err = send_simple(fd, tls, tx, InkStageMsg::Error, recov ? 1 : 0, 0, 0,
+                                                  serr.data(), serr.size(), te);
+                if (recov && sent_err) continue;
+                abort_conn();
                 break;
             }
             const size_t n_rows = (size_t) (out_vecs + n_taps) * (size_t) msg.M;
@@ -1359,7 +1400,7 @@ bool serve_one_connection(sock_t fd, const std::string& peer_str, std::shared_pt
             if (!out.put(&rh, sizeof rh, te) ||
                 !send_rows(out, rows_fmt, buf.step_out, n_rows, (size_t) hidden, direct_enc, enc_ms, te) ||
                 !out.end(te)) {
-                conn_abort.store(true);
+                abort_conn();
                 break;
             }
             stats.steps += 1;
@@ -1375,11 +1416,11 @@ bool serve_one_connection(sock_t fd, const std::string& peer_str, std::shared_pt
             const bool ok = !h.reset_slot || h.reset_slot((int) msg.a, serr);
             if (!ok) {
                 (void) send_simple(fd, tls, tx, InkStageMsg::Error, 0, 0, 0, serr.data(), serr.size(), te);
-                conn_abort.store(true);
+                abort_conn();
                 break;
             }
             if (!send_simple(fd, tls, tx, InkStageMsg::ResetSlotOk, 0, 0, 0, nullptr, 0, te)) {
-                conn_abort.store(true);
+                abort_conn();
                 break;
             }
             stats.resets += 1;
@@ -1389,11 +1430,11 @@ bool serve_one_connection(sock_t fd, const std::string& peer_str, std::shared_pt
             const bool ok = h.save_ckpt ? h.save_ckpt((int) msg.a, (int) msg.b, msg.c != 0, saved, serr) : true;
             if (!ok) {
                 (void) send_simple(fd, tls, tx, InkStageMsg::Error, 0, 0, 0, serr.data(), serr.size(), te);
-                conn_abort.store(true);
+                abort_conn();
                 break;
             }
             if (!send_simple(fd, tls, tx, InkStageMsg::SaveCkptOk, saved ? 1 : 0, 0, 0, nullptr, 0, te)) {
-                conn_abort.store(true);
+                abort_conn();
                 break;
             }
             stats.ckpts += 1;
@@ -1403,33 +1444,32 @@ bool serve_one_connection(sock_t fd, const std::string& peer_str, std::shared_pt
             const bool ok = h.restore_ckpt ? h.restore_ckpt((int) msg.a, (int) msg.b, msg.c != 0, restored, serr) : true;
             if (!ok) {
                 (void) send_simple(fd, tls, tx, InkStageMsg::Error, 0, 0, 0, serr.data(), serr.size(), te);
-                conn_abort.store(true);
+                abort_conn();
                 break;
             }
             if (!send_simple(fd, tls, tx, InkStageMsg::RestoreCkptOk, restored ? 1 : 0, 0, 0, nullptr, 0, te)) {
-                conn_abort.store(true);
+                abort_conn();
                 break;
             }
             stats.ckpts += 1;
         } else if (msg.type == InkStageMsg::Ping) {
             std::string te;
             if (!send_simple(fd, tls, tx, InkStageMsg::PingOk, 0, 0, 0, nullptr, 0, te)) {
-                conn_abort.store(true);
+                abort_conn();
                 break;
             }
         } else {
             std::string serr = "unknown InkStageMsg type " + std::to_string((uint32_t) msg.type);
             std::string te;
             (void) send_simple(fd, tls, tx, InkStageMsg::Error, 0, 0, 0, serr.data(), serr.size(), te);
-            conn_abort.store(true);
+            abort_conn();
             break;
         }
     }
 
     // Tear down reader and reply threads cleanly
-    conn_abort.store(true);
+    abort_conn();
     sock_shutdown_both(fd);
-    in_cv.notify_all();
     {
         std::lock_guard<std::mutex> olk(out_mu);
         reply_stop = true;

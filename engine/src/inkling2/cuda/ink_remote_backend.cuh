@@ -46,8 +46,10 @@ struct InkRemoteController {
     int micro_chunk = 512;
 
     strata::net::InkStageClient client;
+    strata::net::InkStageHello mine_hello{};
     strata::net::InkStageHello peer_hello{};
     strata::net::InkStageStats worker_stats{};
+    bool has_main_hello = false;
 
     static constexpr int kPfRing = 3;
     int buf_cap_m = 0;
@@ -171,6 +173,8 @@ struct InkRemoteController {
         std::snprintf(mine.build, sizeof(mine.build), "%.47s", model.man.build.c_str());
 
         if (!client.connect(remote_addr, mine, peer_hello, err, 30)) return false;
+        mine_hello = mine;
+        has_main_hello = true;
 
         if (peer_hello.max_ctx > 0 && peer_hello.max_ctx < eff_max_ctx) {
             eff_max_ctx = peer_hello.max_ctx;
@@ -184,16 +188,39 @@ struct InkRemoteController {
         const int iv = strata::net::ink_stage_in_vecs(stage_begin, model.man.c.block_size);
         const int ov = strata::net::ink_stage_out_vecs(stage_begin, stage_end, model.man.c.core_start, model.man.c.block_size);
         const int tv = strata::net::ink_stage_worker_tap_count(stage_begin, stage_end, model.man.c.core_start, model.man.c.core_end);
-        if (!alloc_main_buffers(micro_chunk, iv, ov, tv, err)) return false;
+        const int pin_cap_m = std::max(micro_chunk, std::max(1, max_slots));
+        if (!alloc_main_buffers(pin_cap_m, iv, ov, tv, err)) return false;
 
-        std::fprintf(stderr, "[InkRemote] main connected to %s (%s): worker layers [%d,%d), rows=%s, micro_chunk=%d, eff_max_ctx=%d, in_vecs=%d, out_vecs=%d\n",
+        std::fprintf(stderr, "[InkRemote] main connected to %s (%s): worker layers [%d,%d), rows=%s, micro_chunk=%d, buf_cap_m=%d, eff_max_ctx=%d, in_vecs=%d, out_vecs=%d\n",
                      remote_addr.c_str(), client.tls_peer().c_str(), stage_begin, stage_end,
-                     strata::net::stage_rows_name(client.rows()), micro_chunk, eff_max_ctx, iv, ov);
+                     strata::net::stage_rows_name(client.rows()), micro_chunk, buf_cap_m, eff_max_ctx, iv, ov);
+        return true;
+    }
+
+    bool reconnect_if_needed(bool& reconnected_out, std::string& err) {
+        reconnected_out = false;
+        if (client.connected()) return true;
+        if (!has_main_hello || remote_addr.empty()) {
+            err = "ink remote stage: not connected and no saved connection config";
+            return false;
+        }
+        strata::net::InkStageHello new_peer{};
+        if (!client.connect(remote_addr, mine_hello, new_peer, err, 15)) {
+            return false;
+        }
+        peer_hello = new_peer;
+        reconnected_out = true;
+        std::fprintf(stderr, "[InkRemote] reconnected to %s (%s)\n",
+                     remote_addr.c_str(), client.tls_peer().c_str());
         return true;
     }
 
     template <typename RunnerT>
     bool run_sync_seq(RunnerT& runner, const int32_t* toks, int p0, int M, int slot0, bool want_taps, std::string& err) {
+        if (M <= 0 || M > buf_cap_m) {
+            err = "ink remote stage: seq M=" + std::to_string(M) + " exceeds pinned buffer capacity " + std::to_string(buf_cap_m);
+            return false;
+        }
         ink_remote_run_prelude_seq(runner, toks, p0, M, slot0, want_taps);
         ink_remote_pack_in_d2h(runner, M, h_step_tx);
         const int expect_out = out_vecs + (want_taps ? tap_vecs : 0);
@@ -208,6 +235,10 @@ struct InkRemoteController {
     template <typename RunnerT>
     bool run_sync_batched(RunnerT& runner, const int32_t* toks, const int32_t* slots, const int32_t* pos,
                           int B, bool want_taps, std::string& err) {
+        if (B <= 0 || B > buf_cap_m) {
+            err = "ink remote stage: batched B=" + std::to_string(B) + " exceeds pinned buffer capacity " + std::to_string(buf_cap_m);
+            return false;
+        }
         ink_remote_run_prelude_batched(runner, toks, slots, pos, B, want_taps);
         ink_remote_pack_in_d2h(runner, B, h_step_tx);
         const int expect_out = out_vecs + (want_taps ? tap_vecs : 0);
@@ -268,7 +299,6 @@ struct InkRemoteController {
                 pipe_err = msg;
             }
             send_stop = true;
-            recv_stop = true;
             cv.notify_all();
         };
 
@@ -305,25 +335,32 @@ struct InkRemoteController {
         std::thread recv_thr([&]() {
             for (;;) {
                 PipeItem it{};
+                bool draining_failed = false;
                 {
                     std::unique_lock<std::mutex> lk(mu);
-                    cv.wait(lk, [&] { return !recv_q.empty() || recv_stop || failed; });
-                    if (failed || (recv_q.empty() && recv_stop)) break;
+                    cv.wait(lk, [&] { return !recv_q.empty() || recv_stop || (failed && !client.connected()); });
+                    if (recv_q.empty() && (recv_stop || (failed && !client.connected()))) break;
+                    if (recv_q.empty()) continue;
                     it = recv_q.front();
                     recv_q.pop_front();
+                    draining_failed = failed;
                 }
                 const auto& ch = chunks[it.chunk_idx];
                 const int expect_out = out_vecs + (ch.want_taps ? tap_vecs : 0);
                 std::string rerr;
                 if (!client.prefill_recv((int) ch.toks.size(), h_pf_rx[it.ring_slot], expect_out, rerr)) {
-                    fail_pipe(rerr);
-                    break;
+                    if (!draining_failed) fail_pipe(rerr);
+                    if (!client.connected()) break;
+                    // Recoverable worker error (e.g. KV_CAP_EXCEEDED): keep draining any already-sent chunks so TLS framing stays clean.
+                    continue;
                 }
-                {
-                    std::lock_guard<std::mutex> lk(mu);
-                    done_q.push_back(it);
+                if (!draining_failed) {
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        done_q.push_back(it);
+                    }
+                    cv.notify_all();
                 }
-                cv.notify_all();
             }
         });
 
@@ -499,7 +536,8 @@ struct InkRemoteController {
                 for (int i = 0; i < M; ++i) max_p = std::max(max_p, pos_arr[i]);
             }
             if (!runner.ensure_global_kv_cap(max_p + 1)) {
-                serr = "worker VRAM exhausted growing global KV to " + std::to_string(max_p + 1);
+                serr = "KV_CAP_EXCEEDED:" + std::to_string(runner.kv_alloc_ctx) +
+                       ": worker VRAM exhausted growing global KV to " + std::to_string(max_p + 1);
                 return false;
             }
             ink_remote_run_worker(runner, M, mode, slot0, p0, want_taps, slots_arr, pos_arr, rows_in, rows_out);
@@ -517,7 +555,8 @@ struct InkRemoteController {
             }
             const int need_pos = std::max(p0 + M, max_pos_hint);
             if (!runner.ensure_global_kv_cap(need_pos)) {
-                serr = "worker VRAM exhausted growing global KV to " + std::to_string(need_pos);
+                serr = "KV_CAP_EXCEEDED:" + std::to_string(runner.kv_alloc_ctx) +
+                       ": worker VRAM exhausted growing global KV to " + std::to_string(need_pos);
                 return false;
             }
             ink_remote_run_worker(runner, M, 0, slot0, p0, want_taps, nullptr, nullptr, rows_in, rows_out);

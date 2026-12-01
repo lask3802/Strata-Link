@@ -19,8 +19,10 @@
 #include "ink_serve.h"
 #include "ink_tail_kl.h"
 #include "ink_vision.h"
+#ifdef STRATA_INK_HAS_REMOTE_STAGE
 #include "strata/net/stage_tls.hpp"
 #include "strata/net/ink_stage_link.hpp"
+#endif
 #include "strata/core/device_error_exit.hpp"
 #include "strata/core/volta_forever.hpp"
 #if defined(__linux__) && defined(INKLING_ENABLE_HIP)
@@ -1087,7 +1089,7 @@ int main(int argc, char** argv) {
         } else if (a == "--stage-keygen") {
             stage_keygen_dir = next();
             if (i + 1 < argc && argv[i + 1][0] != '-') stage_keygen_name = argv[++i];
-        } else if (a == "--stage-tls-dir") {
+        } else if (a == "--stage-tls" || a == "--stage-tls-dir") {
             cfg.bopts.stage_tls_dir = next();
         } else if (a == "--remote-stage") {
             cfg.bopts.remote_stage = next();
@@ -1226,6 +1228,7 @@ int main(int argc, char** argv) {
     if (mode_info) return cmd_info(info_file, cfg.vision_path, cfg.bopts.dspark_path);
     if (mode_export) return cmd_export_tokenizer(export_file, export_dir);
     if (!stage_keygen_dir.empty()) {
+#ifdef STRATA_INK_HAS_REMOTE_STAGE
         std::string fp, kerr;
         const std::string nm = stage_keygen_name.empty() ? strata::net::stage_host_name() : stage_keygen_name;
         if (!strata::net::stage_keygen(stage_keygen_dir, nm, fp, kerr)) {
@@ -1234,6 +1237,25 @@ int main(int argc, char** argv) {
         }
         printf("stage-keygen: %s (%s)\n", nm.c_str(), fp.c_str());
         return 0;
+#else
+        fprintf(stderr, "error: --stage-keygen requires a CUDA build with remote-stage support\n");
+        return 2;
+#endif
+    }
+    if (!cfg.bopts.remote_stage.empty() || cfg.bopts.stage_worker_port > 0) {
+        if (!cfg.bopts.remote_stage.empty() && cfg.bopts.stage_worker_port > 0) {
+            fprintf(stderr, "error: --remote-stage and --stage-worker cannot be used together\n");
+            return 2;
+        }
+#ifndef STRATA_INK_HAS_REMOTE_STAGE
+        fprintf(stderr, "error: --remote-stage and --stage-worker require a CUDA build with remote-stage support\n");
+        return 2;
+#else
+        if (cfg.force_cpu) {
+            fprintf(stderr, "error: --remote-stage and --stage-worker are not supported with --cpu\n");
+            return 2;
+        }
+#endif
     }
     if (mode_selfcheck) return cmd_selfcheck(cfg.model_path, cfg.force_cpu, verify_hash, cfg.bopts);
     if (!tkl_calib.empty()) return cmd_tail_calib(cfg.model_path, tkl_calib, tkl_cfgs, tkl_out, tkl_chunk, cfg.bopts, cfg.force_cpu);
