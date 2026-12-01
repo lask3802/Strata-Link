@@ -23,6 +23,7 @@
 #include "ink_pdl_kernels.cuh"   // PERF-STEP: programmatic dependent launch of the decode graphs
 #include "ink_head_screen.cuh"   // PERF-STEP: INT8-screened exact top-128 of the head (STRATA_INK_HEAD_SCREEN)
 #include "ink_remote_stage.cuh"  // Strata Link multi-node remote stage (opt-in)
+#include "ink_remote_opt.cuh"    // Strata Link multi-node remote optimizations (opt-in)
 
 #include "strata/artifact/strata_reader.hpp"
 #include "strata/core/ink_kv_grow.hpp"
@@ -3209,7 +3210,7 @@ struct InkCudaRunner {
             : (MB * (size_t)std::max(kInkDsparkInter, std::max(kInkQDim, kInkHidden)));
         const size_t w_scr_elems = (m.all_sf4_vram && ink_rtx5060ti_cfg(m.primary_gpu).sm120_tc_smallm)
             ? (64ull * 64ull)
-            : (m.all_sf4_vram
+            : ((m.all_sf4_vram || m.remote_role == InkRemoteRole::Worker)
                 ? ((size_t)kInkQDim * kInkHidden)
                 : ((size_t)kInkDsparkInter * kInkHidden));
         const size_t mpad = (size_t)((max_batch + 7) / 8) * 8;
@@ -3548,7 +3549,7 @@ struct InkCudaRunner {
             size_t vf = 0, vt = 0;
             const int dev = m.ls_active ? m.stage_gpu[s] : m.primary_gpu;
             if (ink_cuda_mem_info(&vf, &vt, dev) != cudaSuccess) return false;
-            const size_t floor_b = 256ull << 20;
+            const size_t floor_b = (m.remote_role == InkRemoteRole::Worker) ? (96ull << 20) : (256ull << 20);
             // #6770: the visits grow one at a time (new buffer, copy, free the old one), so the card needs the net growth
             // plus one held old visit, not the whole new K/V next to the old one (that refused growth at about half the context).
             if (!strata::core::ink_kv_grow_fits(vf, floor_b, n_glob_s, max_slots, old_cap, new_cap, per_pos)) {
@@ -3930,7 +3931,7 @@ struct InkCudaRunner {
                 const size_t nx = (size_t)M * K;
                 k_ink_f32_to_fp16<<<(nx + 255) / 256, 256, 0, st>>>(X, x_fp16, nx);
             }
-            const size_t cap = m.all_sf4_vram
+            const size_t cap = (m.all_sf4_vram || m.remote_role == InkRemoteRole::Worker)
                 ? ((size_t)kInkQDim * kInkHidden)
                 : ((size_t)kInkDsparkInter * kInkHidden);
             if (w_is_scratch) {
@@ -3970,7 +3971,7 @@ struct InkCudaRunner {
                 }
             }
         } else {
-            const size_t cap = m.all_sf4_vram
+            const size_t cap = (m.all_sf4_vram || m.remote_role == InkRemoteRole::Worker)
                 ? ((size_t)kInkQDim * kInkHidden)
                 : ((size_t)kInkDsparkInter * kInkHidden);
             const size_t max_elems = cap / 3;
@@ -4027,7 +4028,7 @@ struct InkCudaRunner {
         if (ti.fmt == FMT_Q8ROW) {
             const bool sm120_i8 = ink_rtx5060ti_cfg(m.primary_gpu).sm120_tc_smallm && cur_cc >= 120 && (M % 4 == 0);
             if (M > 16 && (cur_cc == 61 || sm120_i8) && (K % 4 == 0) && (N % 4 == 0) && N_override == 0) return XC_I8;
-            const size_t cap = m.all_sf4_vram
+            const size_t cap = (m.all_sf4_vram || m.remote_role == InkRemoteRole::Worker)
                 ? ((size_t)kInkQDim * kInkHidden)
                 : ((size_t)kInkDsparkInter * kInkHidden);
             const size_t max_tile = (cur_cc < 70) ? (cap / 3) : cap;
@@ -4253,7 +4254,7 @@ struct InkCudaRunner {
                     reinterpret_cast<int32_t*>(Y), Y, w_sc, x_sc, M, N);
                 return;
             }
-            const size_t cap = m.all_sf4_vram
+            const size_t cap = (m.all_sf4_vram || m.remote_role == InkRemoteRole::Worker)
                 ? ((size_t)kInkQDim * kInkHidden)
                 : ((size_t)kInkDsparkInter * kInkHidden);
             const size_t max_tile = (cur_cc < 70) ? (cap / 3) : cap;
@@ -4307,7 +4308,7 @@ struct InkCudaRunner {
                 gemm_bf16_compat(w_dst, X, Y, M, N, K, N, reuse_x_bf16, true);
             }
         } else {
-            const size_t cap = m.all_sf4_vram
+            const size_t cap = (m.all_sf4_vram || m.remote_role == InkRemoteRole::Worker)
                 ? ((size_t)kInkQDim * kInkHidden)
                 : ((size_t)kInkDsparkInter * kInkHidden);
             const size_t max_tile = (cur_cc < 70) ? (cap / 3) : cap;
@@ -7243,6 +7244,10 @@ struct InkCudaRunner {
         ensure_logits(n_want);
         const int V = m.man.c.vocab_unpadded;
         const auto& ui = m.tinfo("model.llm.unembed.weight");
+        if (m.remote_role != InkRemoteRole::None && ui.fmt == FMT_S6_K && n_want <= 64 && ink_remote_s6k_gemv_enabled()) {
+            ink_remote_unembed_s6k(m.trunk_ptr("model.llm.unembed.weight"), d_h_src, d_logits, n_want, V, m.man.c.logit_softcap, st);
+            return;
+        }
         if (ui.fmt == FMT_Q8ROW && m.unembed_screen.ready) {
             int8_t* x_i8 = reinterpret_cast<int8_t*>(d_x_bf16);
             float*  x_sc = d_ctrl_gain;

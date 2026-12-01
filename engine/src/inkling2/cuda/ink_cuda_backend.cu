@@ -806,7 +806,7 @@ public:
             if (!remote_.connect_main(model_, *runner_, max_slots_, eff_max_ctx_, (int)kv_dtype_, err)) {
                 return false;
             }
-            int pipe_batch = std::max(remote_.micro_chunk, std::min(8192, remote_.micro_chunk * 8));
+            int pipe_batch = std::max(remote_.micro_chunk, std::min(32768, std::max(8192, runner_->max_ctx)));
             if (const char* pe = std::getenv("STRATA_INK_PIPE_BATCH"); pe && *pe) {
                 const int pv = std::atoi(pe);
                 if (pv > 0) pipe_batch = std::max(remote_.micro_chunk, pv);

@@ -176,6 +176,10 @@ struct InkRemoteController {
             eff_max_ctx = peer_hello.max_ctx;
         }
         micro_chunk = std::max(1, std::min(runner.max_batch, peer_hello.chunk > 0 ? peer_hello.chunk : runner.max_batch));
+        if (const char* mc = std::getenv("STRATA_INK_MICRO_CHUNK"); mc && *mc) {
+            const int mv = std::atoi(mc);
+            if (mv > 0) micro_chunk = std::min(micro_chunk, mv);
+        }
 
         const int iv = strata::net::ink_stage_in_vecs(stage_begin, model.man.c.block_size);
         const int ov = strata::net::ink_stage_out_vecs(stage_begin, stage_end, model.man.c.core_start, model.man.c.block_size);
