@@ -155,7 +155,9 @@ class PinnedSocket(ssl.SSLSocket):
 # context and never makes a PinnedSocket, so a certificate an accepted one signed would pass.  Its Python setters look the
 # class up again by the module's name (super(SSLContext, SSLContext)) and then call themselves without end: tls_context sets
 # those values through the C type (_set)
-_SSL_CONTEXT = next(c for c in ssl.SSLContext.__mro__ if c.__module__ == "ssl" and c.__name__ == "SSLContext")
+_SSL_CONTEXT = next((c for c in ssl.SSLContext.__mro__ if c.__module__ == "ssl" and c.__name__ == "SSLContext"), None)
+if _SSL_CONTEXT is None:
+    raise ImportError("ssl.SSLContext was replaced by a class that does not derive from Python's own, so the peer pin cannot be set")
 
 
 def _set(ctx: ssl.SSLContext, name: str, value) -> None:
