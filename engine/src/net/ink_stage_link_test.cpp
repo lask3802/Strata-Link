@@ -1,4 +1,5 @@
 // src/net/ink_stage_link_test.cpp - GPU-free unit & TLS 1.3 loopback tests for Inkling remote-stage transport.
+#include "strata/net/ink_remote_state.hpp"
 #include "strata/net/ink_stage_link.hpp"
 
 #include <atomic>
@@ -270,6 +271,17 @@ void test_tls_loopback(StageRows want_rows) {
         ok = (ckpt_saved_len.load() == seq_len);
         return true;
     };
+    h.ensure_kv_cap = [&](int need_tokens, bool& ok_out, int& cap_out, std::string&) {
+        const int lim = fail_kv_limit.load();
+        if (lim > 0 && need_tokens > lim) {
+            ok_out = false;
+            cap_out = lim;
+        } else {
+            ok_out = true;
+            cap_out = (lim > 0) ? lim : std::max(need_tokens, 64);
+        }
+        return true;
+    };
     h.disconnected = [&]() {
         disconnect_count.fetch_add(1);
     };
@@ -352,12 +364,15 @@ void test_tls_loopback(StageRows want_rows) {
                 }
             }
         }
-        // 2-way pipelined step_send(0) + step_send(1) + step_recv(0) + step_recv(1)
+        // 2-way pipelined step_send(in0) + step_send(in1) + step_recv(0) + step_recv(1)
+        // Use DISTINCT inputs in0 vs in1 so any worker step_in_busy overwrite race would corrupt out0!
         const int32_t slots1[M] = {1, 3, 4, 6};
         const int32_t pos1[M] = {15, 26, 37, 48};
+        std::vector<float> in1((size_t) IN_V * M * H);
+        for (size_t i = 0; i < in1.size(); ++i) in1[i] = (float) (((int) ((i * 7 + 5) % 29)) - 14) * 0.5f;
         std::vector<float> out0((size_t) OUT_V * M * H, 0.0f), out1((size_t) OUT_V * M * H, 0.0f);
         CHECK(cli.step_send(M, 1, 0, 0, false, slots, pos, in.data(), IN_V, err), err.c_str());
-        CHECK(cli.step_send(M, 1, 0, 0, false, slots1, pos1, in.data(), IN_V, err), err.c_str());
+        CHECK(cli.step_send(M, 1, 0, 0, false, slots1, pos1, in1.data(), IN_V, err), err.c_str());
         CHECK(cli.step_recv(M, 1, out0.data(), OUT_V, err), err.c_str());
         CHECK(cli.step_recv(M, 1, out1.data(), OUT_V, err), err.c_str());
         for (int v = 0; v < OUT_V; ++v) {
@@ -366,9 +381,10 @@ void test_tls_loopback(StageRows want_rows) {
                 const float b1 = (float) (v * 10 + slots1[r] * 3 + (pos1[r] & 7));
                 const float tol = (want_rows == StageRows::F32) ? 0.0f : 0.5f;
                 for (int d = 0; d < H; ++d) {
-                    const float base = in[(size_t) (v % IN_V) * M * H + (size_t) r * H + d] * 2.0f;
-                    CHECK(std::fabs(out0[(size_t) v * M * H + (size_t) r * H + d] - (base + b0)) <= tol, "pipelined step0 mismatch");
-                    CHECK(std::fabs(out1[(size_t) v * M * H + (size_t) r * H + d] - (base + b1)) <= tol, "pipelined step1 mismatch");
+                    const float base0 = in[(size_t) (v % IN_V) * M * H + (size_t) r * H + d] * 2.0f;
+                    const float base1 = in1[(size_t) (v % IN_V) * M * H + (size_t) r * H + d] * 2.0f;
+                    CHECK(std::fabs(out0[(size_t) v * M * H + (size_t) r * H + d] - (base0 + b0)) <= tol, "pipelined step0 mismatch");
+                    CHECK(std::fabs(out1[(size_t) v * M * H + (size_t) r * H + d] - (base1 + b1)) <= tol, "pipelined step1 mismatch");
                 }
             }
         }
@@ -430,29 +446,49 @@ void test_tls_loopback(StageRows want_rows) {
         }
     }
 
-    // 2b. Recoverable KV_CAP_EXCEEDED error on both Step and pipelined Prefill must keep connection alive!
+    // 2b. Atomic EnsureKvCap + mixed PrefillOk then recoverable KV_CAP_EXCEEDED error keep connection alive!
     {
         fail_kv_limit.store(64);
-        std::vector<float> in((size_t) IN_V * 32 * H, 1.0f), out((size_t) OUT_V * 32 * H, 0.0f);
+        bool cap_ok = false;
+        int cap_now = 0;
+        CHECK(cli.ensure_kv_cap(32, cap_ok, cap_now, err) && cap_ok && cap_now == 64, "EnsureKvCap within limit succeeds");
+        CHECK(cli.ensure_kv_cap(128, cap_ok, cap_now, err) && !cap_ok && cap_now == 64, "EnsureKvCap past limit returns ok=false, cap=64");
+        CHECK(cli.connected(), "EnsureKvCap refusal keeps TLS connection alive");
+
+        std::vector<float> in0((size_t) IN_V * 32 * H), in1((size_t) IN_V * 32 * H, 2.0f);
+        for (size_t i = 0; i < in0.size(); ++i) in0[i] = (float) ((int) (i % 13) - 6) * 0.25f;
+        std::vector<float> out0((size_t) OUT_V * 32 * H, 0.0f), out1((size_t) OUT_V * 32 * H, 0.0f);
         std::string kerr;
-        CHECK(!cli.step(1, 0, 0, 64, false, nullptr, nullptr, in.data(), IN_V, out.data(), OUT_V, kerr),
+        CHECK(!cli.step(1, 0, 0, 64, false, nullptr, nullptr, in0.data(), IN_V, out0.data(), OUT_V, kerr),
               "Step past KV cap must return false");
         CHECK(kerr.find("KV_CAP_EXCEEDED:64:") != std::string::npos, "Step error reports KV_CAP_EXCEEDED:64");
         CHECK(cli.connected(), "Step KV_CAP_EXCEEDED must keep TLS connection alive");
         CHECK(cli.ping(err), "Ping after Step KV_CAP_EXCEEDED succeeds");
 
-        // Pipelined 2-chunk prefill failing KV cap: both chunks drained cleanly, connection stays alive!
-        CHECK(cli.prefill_send(32, 0, 0, 128, false, in.data(), IN_V, err), err.c_str());
-        CHECK(cli.prefill_send(32, 0, 32, 128, false, in.data(), IN_V, err), err.c_str());
-        std::string perr0, perr1;
-        CHECK(!cli.prefill_recv(32, out.data(), OUT_V, perr0), "Prefill chunk 0 past KV cap fails");
-        CHECK(perr0.find("KV_CAP_EXCEEDED:64:") != std::string::npos, "Prefill chunk 0 reports KV_CAP_EXCEEDED");
-        CHECK(cli.connected(), "Prefill chunk 0 KV_CAP_EXCEEDED keeps connection alive");
-        CHECK(!cli.prefill_recv(32, out.data(), OUT_V, perr1), "Prefill chunk 1 past KV cap drains cleanly");
-        CHECK(cli.connected(), "Prefill drain keeps connection alive");
+        // Mixed pipelined prefill: chunk 0 (p0=0, hint=32 <= 64) succeeds with PrefillOk,
+        // while chunk 1 (p0=32, hint=96 > 64) fails recoverably with KV_CAP_EXCEEDED:64!
+        expect_pf_p0 = 0;
+        CHECK(cli.prefill_send(32, 0, 0, 32, false, in0.data(), IN_V, err), err.c_str());
+        CHECK(cli.prefill_send(32, 0, 32, 96, false, in1.data(), IN_V, err), err.c_str());
+        CHECK(cli.prefill_recv(32, out0.data(), OUT_V, err), "Prefill chunk 0 within KV cap returns PrefillOk");
+        for (int v = 0; v < OUT_V; ++v) {
+            for (int r = 0; r < 32; ++r) {
+                const float bias = (float) (0 + 0 + r + v);
+                const float tol = (want_rows == StageRows::F32) ? 0.0f : 1.0f;
+                for (int d = 0; d < H; ++d) {
+                    const float want = in0[(size_t) (v % IN_V) * 32 * H + (size_t) r * H + d] + bias;
+                    CHECK(std::fabs(out0[(size_t) v * 32 * H + (size_t) r * H + d] - want) <= tol,
+                          "Mixed Prefill chunk 0 output mismatch");
+                }
+            }
+        }
+        std::string perr1;
+        CHECK(!cli.prefill_recv(32, out1.data(), OUT_V, perr1), "Prefill chunk 1 past KV cap fails recoverably");
+        CHECK(perr1.find("KV_CAP_EXCEEDED:64:") != std::string::npos, "Prefill chunk 1 reports KV_CAP_EXCEEDED:64");
+        CHECK(cli.connected(), "Mixed PrefillOk + KV_CAP_EXCEEDED keeps TLS connection alive");
         fail_kv_limit.store(0);
-        CHECK(cli.ping(err), "Ping after recoverable Prefill KV_CAP_EXCEEDED succeeds");
-        CHECK(cli.step(1, 0, 0, 5, false, nullptr, nullptr, in.data(), IN_V, out.data(), OUT_V, err),
+        CHECK(cli.ping(err), "Ping after mixed Prefill KV_CAP_EXCEEDED succeeds");
+        CHECK(cli.step(1, 0, 0, 5, false, nullptr, nullptr, in0.data(), IN_V, out0.data(), OUT_V, err),
               "Subsequent Step after KV_CAP_EXCEEDED succeeds");
     }
 
@@ -472,17 +508,50 @@ void test_tls_loopback(StageRows want_rows) {
     fs::remove_all(tmp);
 }
 
+void test_slot_guard_unit() {
+    InkRemoteSlotGuard g;
+    g.init(4);
+    std::string err;
+    CHECK(g.validate_prefill(8, 0, 0, err), "prefill from 0 valid");
+    g.commit_prefill(8, 0, 0);
+    CHECK(g.slot_len[0] == 8, "slot 0 len == 8");
+    CHECK(!g.validate_step(1, 0, 0, 9, nullptr, nullptr, err) && err.find("SLOT_POS_MISMATCH") != std::string::npos,
+          "skipping position rejected");
+    CHECK(!g.validate_step(1, 0, 0, 7, nullptr, nullptr, err) && err.find("SLOT_POS_MISMATCH") != std::string::npos,
+          "stale double-step position rejected");
+    const int32_t sl_ok[2] = {0, 1}, ps_ok[2] = {8, 0};
+    CHECK(g.validate_step(2, 1, 0, 0, sl_ok, ps_ok, err), "mode=1 matching positions valid");
+    g.commit_step(2, 1, 0, 0, sl_ok, ps_ok);
+    CHECK(g.slot_len[0] == 9 && g.slot_len[1] == 1, "mode=1 committed lengths");
+    const int32_t sl_dup[2] = {0, 0}, ps_dup[2] = {9, 9};
+    CHECK(!g.validate_step(2, 1, 0, 0, sl_dup, ps_dup, err) && err.find("SLOT_POS_MISMATCH") != std::string::npos,
+          "duplicate slot in mode=1 rejected");
+    g.on_restore_ckpt(0, 4);
+    CHECK(g.slot_len[0] == 4, "restore_ckpt rewinds slot_len");
+    g.reset_all();
+    CHECK(g.slot_len[0] == 0 && g.slot_len[1] == 0, "reset_all clears all slots");
+
+    // Verify batch_requires_prior_slot_state: fresh [0..3] needs no prior state, continuation [4] or mixed [0..3,4] does.
+    const int32_t fresh_sl[4] = {1, 1, 1, 1}, fresh_ps[4] = {0, 1, 2, 3};
+    CHECK(!batch_requires_prior_slot_state(4, fresh_sl, fresh_ps), "fresh prefill [0..3] needs no prior state");
+    const int32_t mix_sl[5] = {0, 1, 1, 1, 1}, mix_ps[5] = {4, 0, 1, 2, 3};
+    CHECK(batch_requires_prior_slot_state(5, mix_sl, mix_ps), "mixed decode(pos=4)+fresh prefill needs prior state");
+    const int32_t res_sl[3] = {2, 2, 2}, res_ps[3] = {5, 6, 7};
+    CHECK(batch_requires_prior_slot_state(3, res_sl, res_ps), "resumed prefill [5..7] needs prior state");
+}
+
 }  // namespace
 
 int main() {
     test_cut_range_math();
     test_hello_matching();
+    test_slot_guard_unit();
     test_tls_loopback(StageRows::F32);
     test_tls_loopback(StageRows::BF16);
     if (g_fail != 0) {
         std::fprintf(stderr, "ink_stage_link_test: %d FAILED\n", g_fail);
         return 1;
     }
-    std::printf("ink_stage_link_test: PASS (cut math, hello check, TLS 1.3 loopback FP32 + BF16 + pipelined prefill + reconnect)\n");
+    std::printf("ink_stage_link_test: PASS (cut math, hello check, slot guard, TLS 1.3 loopback FP32 + BF16 + EnsureKvCap + mixed prefill + reconnect)\n");
     return 0;
 }

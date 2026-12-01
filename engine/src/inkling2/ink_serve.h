@@ -607,7 +607,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     size_t sl = base.find_last_of("/\\");
     if (sl != std::string::npos) base = base.substr(sl + 1);
 
-    const int eff_max_ctx = (backend.effective_max_ctx() > 0) ? backend.effective_max_ctx() : cfg.bopts.max_ctx;
+    int eff_max_ctx = (backend.effective_max_ctx() > 0) ? backend.effective_max_ctx() : cfg.bopts.max_ctx;
+    uint64_t last_state_epoch = backend.state_epoch();
+    bool fatal_epoch_abort = false;
     const auto kv_str = [&]() -> const char* {
         const KvDtype kd = backend.stats().kv_dtype;
         if (kd == KvDtype::FP8_E4M3) return "fp8";
@@ -659,7 +661,39 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         rq.active = false;
     };
 
+    auto sync_backend_epoch = [&](const char* where) -> bool {
+        const uint64_t ep = backend.state_epoch();
+        if (ep == last_state_epoch) return true;
+        last_state_epoch = ep;
+        const int new_ctx = backend.effective_max_ctx();
+        if (new_ctx > 0) eff_max_ctx = new_ctx;
+        int interrupted_slot = -1;
+        int interrupted_pos = 0;
+        for (int s = 0; s < P; ++s) {
+            reqs[s].cached_prefix.clear();
+            reqs[s].prompt_ckpt_prefix.clear();
+            reqs[s].shared_prefix.clear();
+            if (reqs[s].active && (reqs[s].cur_pos > 0 || reqs[s].prefill_pos > 0)) {
+                if (interrupted_slot < 0) {
+                    interrupted_slot = s;
+                    interrupted_pos = std::max(reqs[s].cur_pos, reqs[s].prefill_pos);
+                }
+            }
+        }
+        if (interrupted_slot >= 0) {
+            fatal_epoch_abort = true;
+            proto("ERR fatal remote stage state reset during %s while slot %d active at pos %d",
+                  where, interrupted_slot, interrupted_pos);
+            return false;
+        }
+        return true;
+    };
+
     auto prepare_req = [&](const ParsedGen& pg, ActiveReq& rq, std::string& err) -> bool {
+        if (!sync_backend_epoch("prepare_req")) {
+            err = "remote stage state reset while request active";
+            return false;
+        }
         rq.active = true;
         rq.is_solo = (pg.cmd == "GEN");
         rq.is_ext_gen = (pg.cmd == "GENERATE");
@@ -667,6 +701,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         rq.slot = pg.slot;
         rq.max_new = pg.max_new;
         rq.generated = 0;
+        rq.prefill_pos = 0;
+        rq.cur_pos = 0;
+        rq.reused_tokens = 0;
         rq.s = pg.s;
         rq.rng.seed(pg.s.seed ? pg.s.seed : 20261121ULL);
         rq.cancelled = false;
@@ -772,6 +809,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 reuse = full_match;
             }
         }
+        if (backend.state_epoch() != last_state_epoch) {
+            reuse = 0;
+        }
         if (reuse == 0) {
             backend.reset_slot(rq.slot);
             rq.cached_prefix.clear();
@@ -779,6 +819,16 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             rq.shared_prefix.clear();
         } else {
             proto("RESUME %d", reuse);
+        }
+        if (!sync_backend_epoch("prepare_req_post")) {
+            rq.active = false;
+            err = "remote stage state reset while request active";
+            return false;
+        }
+        if (rq.prompt_len >= eff_max_ctx) {
+            err = "prompt length out of range (1.." + std::to_string(eff_max_ctx - 1) + ")";
+            rq.active = false;
+            return false;
         }
         if (reuse < static_cast<int>(rq.shared_prefix.size())) rq.shared_prefix.clear();
         rq.pin = pg.images.empty() ? pg.pin : 0;
@@ -846,6 +896,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     reqs[s].cached_prefix.clear();
                     reqs[s].prompt_ckpt_prefix.clear();
                     reqs[s].shared_prefix.clear();
+                    if (!sync_backend_epoch("bco_reset")) return false;
                     if (backend.supports_bco_prewarm() && !cids.empty() && static_cast<int>(cids.size()) < eff_max_ctx) {
                         std::string berr;
                         if (backend.bco_prewarm(s, cids.data(), static_cast<int>(cids.size()), berr)) {
@@ -882,6 +933,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 return true;
             }
             if (!prepare_req(pg, reqs[pg.slot], perr)) {
+                if (fatal_epoch_abort) return false;
                 proto("ERR %s", perr.c_str());
                 return true;
             }
@@ -931,14 +983,15 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             }
             if (!got) break;
             handle_line(line);
-            while (!quit_requested && in.poll(line)) {
+            while (!quit_requested && !fatal_epoch_abort && in.poll(line)) {
                 handle_line(line);
             }
         } else {
-            while (!quit_requested && in.poll(line)) {
+            while (!quit_requested && !fatal_epoch_abort && in.poll(line)) {
                 handle_line(line);
             }
         }
+        if (fatal_epoch_abort || !sync_backend_epoch("loop")) return 1;
 
         // Handle cancellations immediately
         for (auto& rq : reqs) {
@@ -1347,16 +1400,25 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     const int s = batch.slot_ids[i];
                     if (batch.pos[i] >= cap && s >= 0 && s < P && reqs[s].active) {
                         std::fprintf(stderr, "[ink-serve] slot %d ended at %d tokens: %s\n", s, batch.pos[i], ferr.c_str());
+                        reqs[s].cached_prefix.clear();
+                        reqs[s].prompt_ckpt_prefix.clear();
+                        reqs[s].shared_prefix.clear();
+                        backend.reset_slot(s);
                         finish_req(reqs[s], "length");
                         ended = true;
                     }
                 }
+                if (fatal_epoch_abort || !sync_backend_epoch("kv_cap_reset")) return 1;
                 if (ended) continue;
             }
+            if (!sync_backend_epoch("forward_batch")) return 1;
             proto("ERR fatal GPU error: %s", ferr.c_str());
             return 1;
         }
         const double step_ms = (now_s() - t_step0) * 1000.0;
+        // If forward_batch reconnected cleanly for a fresh pos==0 batch, sync epoch & eff_max_ctx BEFORE advancing
+        // prefill_pos/cur_pos (and still abort fatally if any OTHER active slot had prefill_pos>0 or cur_pos>0).
+        if (!sync_backend_epoch("forward_batch_post")) return 1;
 
         // Update prefill progress & emit PP lines (+ save prompt-end checkpoint at prompt_len - 1 for #6627!)
         for (int s = 0; s < P; ++s) {
@@ -1372,6 +1434,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     if (backend.save_shared_checkpoint(rq.slot, rq.pin)) {
                         rq.shared_prefix.assign(rq.prompt_ids.begin(), rq.prompt_ids.begin() + rq.pin);
                     }
+                    if (!sync_backend_epoch("save_shared_checkpoint")) return 1;
                 }
                 if (rq.ckpt_pending && (rq.prefill_pos == rq.ckpt_at || (backend.prefers_async_prompt_ckpt() && rq.ckpt_at == rq.prompt_len - 1 && rq.prefill_pos == rq.prompt_len))) {
                     rq.ckpt_pending = false;
@@ -1381,6 +1444,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                         rq.prompt_ckpt_prefix.assign(rq.prompt_ids.begin(), rq.prompt_ids.begin() + ckpt_pos);
                     }
                     admit_ckpt_ms += (now_s() - admit_c0) * 1000.0;
+                    if (!sync_backend_epoch("save_prompt_checkpoint")) return 1;
                 }
                 if (rq.is_solo || !rq.admitted) {
                     const double ppts = step_ms > 0.0 ? (prefill_fed[s] * 1000.0 / step_ms) : 0.0;
@@ -1412,6 +1476,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 rq.shared_prefix.clear();
                 backend.reset_slot(rq.slot);
                 finish_req(rq, "nonfinite");
+                if (!sync_backend_epoch("nonfinite_reset")) return 1;
                 continue;
             }
             const bool just_finished_prefill = (prefill_fed[s] > 0);

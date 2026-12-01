@@ -59,7 +59,7 @@ struct BackendOpts {
     std::string remote_stage;    // --remote-stage HOST:PORT (main process connects to remote worker)
     int stage_worker_port = 0;   // --stage-worker PORT (worker serves layers [stage_begin, stage_end))
     std::string stage_bind;      // --stage-bind ADDR (listen interface for --stage-worker)
-    std::string stage_tls_dir;   // --stage-tls-dir DIR (overrides STRATA_STAGE_TLS)
+    std::string stage_tls_dir;   // --stage-tls DIR / --stage-tls-dir DIR (overrides STRATA_STAGE_TLS)
     int stage_begin = 6;         // --stage-begin B (0 <= B <= 6; default 6 = start of looped core)
     int stage_end = 18;          // --stage-end E (18 <= E <= 24; default 18 = end of looped core)
 };
@@ -100,6 +100,9 @@ public:
     // requests whose positions reach kv_capacity_tokens() are the ones to end (#6905); every other failure is fatal.
     virtual bool last_failure_is_kv_growth() const { return false; }
     virtual int kv_capacity_tokens() const { return 0; }
+    // Monotonically incremented whenever backend state across all slots is wiped/reset (e.g. remote worker disconnect/reconnect).
+    // Always 0 on local single-node backends.
+    virtual uint64_t state_epoch() const { return 0; }
 
     // Load Section 1 trunk + DSpark + 3x loop-weighted Section 4 experts into device/host memory
     virtual bool init(const InkModelFile& model, const BackendOpts& opts, std::string& err) = 0;

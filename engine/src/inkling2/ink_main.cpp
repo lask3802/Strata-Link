@@ -939,6 +939,7 @@ int main(int argc, char** argv) {
     bool mode_serve = false, mode_bench = false, mode_selfcheck = false, mode_info = false, mode_export = false;
     bool verify_hash = false;
     bool vision_reader_given = false;
+    bool stage_worker_set = false;
     std::string info_file, export_file, export_dir, kld_ref, dump_ref, prompt_ids_str;
     std::string stage_keygen_dir, stage_keygen_name;
     std::string tkl_corpus, tkl_cfgs, tkl_out, tkl_only, tgen_in, tgen_out, tgen_stop, tkl_calib, turbo_preset;
@@ -1094,7 +1095,15 @@ int main(int argc, char** argv) {
         } else if (a == "--remote-stage") {
             cfg.bopts.remote_stage = next();
         } else if (a == "--stage-worker") {
-            cfg.bopts.stage_worker_port = std::atoi(next().c_str());
+            const std::string pstr = next();
+            char* pe = nullptr;
+            const long pval = std::strtol(pstr.c_str(), &pe, 10);
+            if (!pe || *pe != '\0' || pval <= 0 || pval > 65535) {
+                fprintf(stderr, "error: --stage-worker requires a port in 1..65535 (got '%s')\n", pstr.c_str());
+                return 2;
+            }
+            cfg.bopts.stage_worker_port = static_cast<int>(pval);
+            stage_worker_set = true;
         } else if (a == "--stage-bind") {
             cfg.bopts.stage_bind = next();
         } else if (a == "--stage-begin") {
@@ -1242,9 +1251,15 @@ int main(int argc, char** argv) {
         return 2;
 #endif
     }
-    if (!cfg.bopts.remote_stage.empty() || cfg.bopts.stage_worker_port > 0) {
-        if (!cfg.bopts.remote_stage.empty() && cfg.bopts.stage_worker_port > 0) {
+    if (!cfg.bopts.remote_stage.empty() || stage_worker_set) {
+        if (!cfg.bopts.remote_stage.empty() && stage_worker_set) {
             fprintf(stderr, "error: --remote-stage and --stage-worker cannot be used together\n");
+            return 2;
+        }
+        if (stage_worker_set && (mode_selfcheck || !tkl_calib.empty() || !tgen_in.empty() || !tkl_corpus.empty() ||
+                                 !kld_ref.empty() || !dump_ref.empty() || ring_check_stride > 0 ||
+                                 batch_check_n > 0 || spec_check_n > 0 || mode_bench)) {
+            fprintf(stderr, "error: --stage-worker cannot be combined with local bench/check/eval modes\n");
             return 2;
         }
 #ifndef STRATA_INK_HAS_REMOTE_STAGE

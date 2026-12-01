@@ -328,7 +328,7 @@ __global__ void __launch_bounds__(256) k_ink_gemv_s6k_batched(
 inline bool ink_remote_exact_env() {
     static const bool ex = [] {
         const char* e = std::getenv("STRATA_INK_EXACT");
-        return e && e[0] != '\0' && e[0] != '0';
+        return e && e[0] != '0';
     }();
     return ex;
 }
@@ -474,7 +474,7 @@ __global__ void __launch_bounds__(128) k_ink_remote_qkv5_fused(
     const int iid     = (int)qkv.in_id[p];
     const uint8_t fm  = qkv.fmt[p];
 
-    constexpr int GT = (MAX_M <= 8) ? 36 : 18;
+    constexpr int GT = (MAX_M <= 8) ? 36 : 16;
     constexpr int KT = (MAX_M == 1) ? 2304 : ((MAX_M <= 8) ? 512 : 256);
     __shared__ union {
         alignas(16) InkQ8_1_G64 xq[MAX_M][GT];

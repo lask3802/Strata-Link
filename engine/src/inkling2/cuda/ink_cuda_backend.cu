@@ -322,13 +322,18 @@ public:
 
     int effective_max_ctx() const override { return initialized_ ? eff_max_ctx_ : 0; }
     int effective_chunk() const override { return initialized_ ? eff_chunk_run_ : 0; }
-    bool last_failure_is_kv_growth() const override { return kv_grow_failed_; }
+    bool last_failure_is_kv_growth() const override {
+        return kv_grow_failed_ || (remote_.role == strata::ink::InkRemoteRole::Main && remote_.session.kv_grow_failed);
+    }
     int kv_capacity_tokens() const override {
         const int local_cap = (initialized_ && runner_) ? runner_->kv_alloc_ctx : 0;
-        if (remote_.role == strata::ink::InkRemoteRole::Main && remote_kv_cap_ > 0) {
-            return (local_cap > 0) ? std::min(local_cap, remote_kv_cap_) : remote_kv_cap_;
+        if (remote_.role == strata::ink::InkRemoteRole::Main && remote_.session.remote_kv_cap > 0) {
+            return (local_cap > 0) ? std::min(local_cap, remote_.session.remote_kv_cap) : remote_.session.remote_kv_cap;
         }
         return local_cap;
+    }
+    uint64_t state_epoch() const override {
+        return (remote_.role == strata::ink::InkRemoteRole::Main) ? remote_.session.state_epoch : 0;
     }
 
     bool dspark_ready() const override { return initialized_ && dspark_ && dspark_->ready; }
@@ -896,25 +901,26 @@ public:
         }
     }
 
-    bool ensure_remote_connected(std::string& err) {
-        if (remote_.role != strata::ink::InkRemoteRole::Main) return true;
-        bool reconnected = false;
-        if (!remote_.reconnect_if_needed(reconnected, err)) return false;
-        if (reconnected) {
-            // Worker resets all slots on disconnect, so invalidate all local checkpoints & stale KV cap hints.
-            for (auto& ck : prompt_ckpts_) ck.valid = false;
-            for (auto& ck : shared_ckpts_) ck.valid = false;
-            remote_kv_cap_ = 0;
+    void reset_all_local_slots_() {
+        if (!runner_) return;
+        for (int s = 0; s < max_slots_; ++s) {
+            runner_->reset_slot(s);
+            if (s < (int)snap_active_.size()) snap_active_[s] = false;
+            if (s < (int)prompt_ckpts_.size()) prompt_ckpts_[s].valid = false;
+            if (s < (int)shared_ckpts_.size()) shared_ckpts_[s].valid = false;
+            if (s < (int)slot_hists_.size()) slot_hists_[s].clear();
+            if (bspec_) bspec_->reset_slot(s);
         }
-        return true;
+        dspark_slot_ = -1;
+        tree_snap_ready_ = false;
+        pld_hist_.clear();
+        slot0_hist_.clear();
     }
 
-    void classify_remote_error(const std::string& err) {
-        const size_t pos = err.find("KV_CAP_EXCEEDED:");
-        if (pos == std::string::npos) return;
-        kv_grow_failed_ = true;
-        const int cap = std::atoi(err.c_str() + pos + 16);
-        if (cap > 0) remote_kv_cap_ = cap;
+    void note_remote_state_lost_() {
+        if (remote_.role == strata::ink::InkRemoteRole::Main) {
+            remote_.session.note_state_lost([&] { reset_all_local_slots_(); });
+        }
     }
 
     void reset_slot(int slot) override {
@@ -922,9 +928,18 @@ public:
         runner_->reset_slot(slot);
         if (remote_.role == strata::ink::InkRemoteRole::Main) {
             std::string rerr;
-            if (ensure_remote_connected(rerr)) {
-                if (!remote_.client.reset_slot(slot, rerr)) {
-                    std::fprintf(stderr, "[InkRemote] reset_slot(%d) failed: %s\n", slot, rerr.c_str());
+            bool reconnected = false;
+            if (remote_.reconnect_if_needed([&] { reset_all_local_slots_(); }, eff_max_ctx_, reconnected, rerr, 5)) {
+                if (!reconnected) {
+                    if (!remote_.client.reset_slot(slot, rerr)) {
+                        std::fprintf(stderr, "[InkRemote] reset_slot(%d) failed: %s\n", slot, rerr.c_str());
+                        if (!remote_.client.connected()) {
+                            note_remote_state_lost_();
+                            bool re2 = false;
+                            std::string rerr2;
+                            (void)remote_.reconnect_if_needed([&] { reset_all_local_slots_(); }, eff_max_ctx_, re2, rerr2, 2);
+                        }
+                    }
                 }
             } else {
                 std::fprintf(stderr, "[InkRemote] reset_slot(%d) skipped (disconnected): %s\n", slot, rerr.c_str());
@@ -1106,9 +1121,12 @@ public:
         }
         ckpt_sync();
         if (remote_.role == strata::ink::InkRemoteRole::Main) {
-            if (!remote_.client.connected()) return false;
+            if (!remote_.client.connected()) { note_remote_state_lost_(); return false; }
             bool wk_ok = false; std::string rerr;
-            if (!remote_.client.save_ckpt(slot, seq_len, shared, wk_ok, rerr) || !wk_ok) return false;
+            if (!remote_.client.save_ckpt(slot, seq_len, shared, wk_ok, rerr) || !wk_ok) {
+                if (!remote_.client.connected()) note_remote_state_lost_();
+                return false;
+            }
         }
         ck.valid = true;
         return true;
@@ -1116,11 +1134,22 @@ public:
 
     bool restore_checkpoint(int slot, int seq_len, bool shared) {
         if (!initialized_ || slot < 0 || slot >= max_slots_ || (!model_.ls_active && remote_.role == strata::ink::InkRemoteRole::None && !d_sconv_snap_)) return false;
-        if (remote_.role == strata::ink::InkRemoteRole::Main && !remote_.client.connected()) return false;
+        if (remote_.role == strata::ink::InkRemoteRole::Main && !remote_.client.connected()) {
+            note_remote_state_lost_();
+            return false;
+        }
         const auto& ckpts = shared ? shared_ckpts_ : prompt_ckpts_;
         if (slot >= (int)ckpts.size()) return false;
         const auto& ck = ckpts[slot];
         if (!ck.valid || ck.seq_len != seq_len) return false;
+        // Restore Worker BEFORE mutating local ShortConv/SWA state so a Worker refusal/drop leaves Main uncorrupted.
+        if (remote_.role == strata::ink::InkRemoteRole::Main) {
+            bool wk_ok = false; std::string rerr;
+            if (!remote_.client.restore_ckpt(slot, seq_len, shared, wk_ok, rerr) || !wk_ok) {
+                if (!remote_.client.connected()) note_remote_state_lost_();
+                return false;
+            }
+        }
         snap_active_[slot] = false;
         if (slot == 0) tree_snap_ready_ = false;
         // 1. Restore ShortConv state
@@ -1201,11 +1230,6 @@ public:
             if (dspark_ && dspark_->df2) dspark_->df2->reset_slot(0, seq_len);   // DFlash 2: the ring is rebuilt from the next ingest on
         }
         ckpt_sync();
-        if (remote_.role == strata::ink::InkRemoteRole::Main) {
-            if (!remote_.client.connected()) return false;
-            bool wk_ok = false; std::string rerr;
-            if (!remote_.client.restore_ckpt(slot, seq_len, shared, wk_ok, rerr) || !wk_ok) return false;
-        }
         return true;
     }
 
@@ -1329,6 +1353,7 @@ public:
         if (StepTimeGuard::on() && !steptime_e1) cudaEventCreate(&steptime_e1);
         StepTimeGuard steptime_guard(N, runner_->st, &steptime_e1);
         kv_grow_failed_ = false;
+        if (remote_.role == strata::ink::InkRemoteRole::Main) remote_.session.kv_grow_failed = false;
         // Defensive KV position bounds check + elastic global KV growth (fixes #6590B CUDA error 700 & CA1JEeAx!)
         int max_pos_req = 0;
         const bool track_pld = strata::ink::ink_rtx5060ti_cfg(gpu_id_).pld;
@@ -1698,7 +1723,23 @@ public:
 
         // Remote Main execution path (Prelude on Main -> TLS 1.3 Worker [B,E) -> Coda+Head on Main)
         if (remote_.role == strata::ink::InkRemoteRole::Main) {
-            if (!ensure_remote_connected(err)) return false;
+            const bool needs_prior = strata::net::batch_requires_prior_slot_state(
+                N, batch.slot_ids.data(), batch.pos.data());
+            if (!remote_.begin_batch_preflight(needs_prior, max_pos_req + 1,
+                                               [&] { reset_all_local_slots_(); }, eff_max_ctx_, err)) {
+                return false;
+            }
+            if (max_pos_req >= eff_max_ctx_) {
+                err = "CUDA KV position " + std::to_string(max_pos_req) + " out of bounds [0, " + std::to_string(eff_max_ctx_) + ")";
+                return false;
+            }
+            auto on_mid_batch_fail = [&]() {
+                // Compute has already started on Main/Worker: NEVER classify mid-batch failures as recoverable
+                // KV growth (which would retry already-advanced slots and double-roll ShortConv).
+                remote_.session.kv_grow_failed = false;
+                kv_grow_failed_ = false;
+                if (!remote_.client.connected()) note_remote_state_lost_();
+            };
             auto build_chunks = [&](int slot, const std::vector<int>& idxs, std::vector<strata::ink::InkRemoteChunk>& out) {
                 const int total_m = (int)idxs.size();
                 int off = 0;
@@ -1740,7 +1781,7 @@ public:
                 std::vector<strata::ink::InkRemoteChunk> chunks;
                 build_chunks(slot_order[0], by_slot[slot_order[0]], chunks);
                 if (!remote_.run_pipelined_chunks(*runner_, chunks, emit_selected_logits, copy_host_taps, err)) {
-                    classify_remote_error(err);
+                    on_mid_batch_fail();
                     return false;
                 }
                 INK_CK(cudaStreamSynchronize(runner_->st));
@@ -1780,12 +1821,12 @@ public:
                     };
                     if (!remote_.run_pipelined_batched(*runner_, dec_toks.data(), dec_slots.data(), dec_pos.data(), B,
                                                        taps_out != nullptr, finish_half, err)) {
-                        classify_remote_error(err);
+                        on_mid_batch_fail();
                         return false;
                     }
                 } else {
                     if (!remote_.run_sync_batched(*runner_, dec_toks.data(), dec_slots.data(), dec_pos.data(), B, taps_out != nullptr, err)) {
-                        classify_remote_error(err);
+                        on_mid_batch_fail();
                         return false;
                     }
                     if (taps_out) copy_host_taps(dec_orig);
@@ -1801,7 +1842,7 @@ public:
                 std::vector<strata::ink::InkRemoteChunk> chunks;
                 for (int s : multi_slots) build_chunks(s, by_slot[s], chunks);
                 if (!remote_.run_pipelined_chunks(*runner_, chunks, emit_selected_logits, copy_host_taps, err)) {
-                    classify_remote_error(err);
+                    on_mid_batch_fail();
                     return false;
                 }
             }
@@ -2923,7 +2964,6 @@ private:
     // The drafter's window shape: --draft-beam / --draft-cost / --draft-plain (or STRATA_INK_SPEC_BEAM / _COST / _PLAIN), STRATA_INK_SPEC_LOG=1 prints stats
     struct SpecCfg { int beam = 4; float cost = 4.2f; float plain = 0.0f; bool log = false; } spec_cfg_;
     bool kv_grow_failed_ = false;    // the last forward_batch ended only because the global K/V could not grow
-    int remote_kv_cap_ = 0;          // worker global KV token capacity reported on recoverable KV_CAP_EXCEEDED
     int eff_chunk_run_ = 0;          // the prefill chunk the runner really got (after auto / halve-on-fail)
     int dspark_slot_ = -1;
     KvDtype kv_dtype_ = KvDtype::FP16;

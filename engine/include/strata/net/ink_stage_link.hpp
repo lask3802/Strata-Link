@@ -33,7 +33,7 @@
 namespace strata::net {
 
 inline constexpr uint32_t kInkStageMagic = 0x4b4e4953u;   // "SINK"
-inline constexpr uint32_t kInkStageProtocol = 1;
+inline constexpr uint32_t kInkStageProtocol = 2;
 
 // ---- Pure cut-range geometry helpers (header-only, GPU-free) ----
 
@@ -144,6 +144,8 @@ enum class InkStageMsg : uint32_t {
     Error = 13,        // payload: UTF-8 error message
     Ping = 14,
     PingOk = 15,
+    EnsureKvCap = 16,  // a = need_tokens (pre-grow worker global KV atomically before any Main/Worker compute)
+    EnsureKvCapOk = 17,// a = 1 if capacity >= need_tokens else 0; b = current worker kv_alloc_ctx
 };
 
 #pragma pack(push, 1)
@@ -237,6 +239,7 @@ public:
     bool reset_slot(int slot, std::string& err);
     bool save_ckpt(int slot, int seq_len, bool shared, bool& ok, std::string& err);
     bool restore_ckpt(int slot, int seq_len, bool shared, bool& ok, std::string& err);
+    bool ensure_kv_cap(int need_tokens, bool& ok_out, int& cap_out, std::string& err);
     bool ping(std::string& err);
 
     const InkStageStats& stats() const { return stats_; }
@@ -306,6 +309,7 @@ struct InkStageHandlers {
     std::function<bool(int slot, std::string& err)> reset_slot;
     std::function<bool(int slot, int seq_len, bool shared, bool& ok, std::string& err)> save_ckpt;
     std::function<bool(int slot, int seq_len, bool shared, bool& ok, std::string& err)> restore_ckpt;
+    std::function<bool(int need_tokens, bool& ok_out, int& cap_out, std::string& err)> ensure_kv_cap;
     std::function<void()> disconnected;
 };
 

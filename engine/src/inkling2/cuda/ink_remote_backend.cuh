@@ -3,6 +3,7 @@
 #pragma once
 
 #include "ink_remote_stage.cuh"
+#include "strata/net/ink_remote_state.hpp"
 #include "strata/net/ink_stage_link.hpp"
 
 #include <algorithm>
@@ -46,10 +47,8 @@ struct InkRemoteController {
     int micro_chunk = 512;
 
     strata::net::InkStageClient client;
-    strata::net::InkStageHello mine_hello{};
-    strata::net::InkStageHello peer_hello{};
+    strata::net::InkRemoteMainSession session;
     strata::net::InkStageStats worker_stats{};
-    bool has_main_hello = false;
 
     static constexpr int kPfRing = 3;
     int buf_cap_m = 0;
@@ -172,24 +171,25 @@ struct InkRemoteController {
         mine.pack_hash = pack_hash;
         std::snprintf(mine.build, sizeof(mine.build), "%.47s", model.man.build.c_str());
 
-        if (!client.connect(remote_addr, mine, peer_hello, err, 30)) return false;
-        mine_hello = mine;
-        has_main_hello = true;
+        strata::net::InkStageHello peer_h{};
+        if (!client.connect(remote_addr, mine, peer_h, err, 30)) return false;
 
-        if (peer_hello.max_ctx > 0 && peer_hello.max_ctx < eff_max_ctx) {
-            eff_max_ctx = peer_hello.max_ctx;
-        }
-        micro_chunk = std::max(1, std::min(runner.max_batch, peer_hello.chunk > 0 ? peer_hello.chunk : runner.max_batch));
+        int env_mc = 0;
         if (const char* mc = std::getenv("STRATA_INK_MICRO_CHUNK"); mc && *mc) {
             const int mv = std::atoi(mc);
-            if (mv > 0) micro_chunk = std::min(micro_chunk, mv);
+            if (mv > 0) env_mc = mv;
         }
+        session.configure_initial(mine, peer_h, runner.max_batch, eff_max_ctx, env_mc, 0);
 
         const int iv = strata::net::ink_stage_in_vecs(stage_begin, model.man.c.block_size);
         const int ov = strata::net::ink_stage_out_vecs(stage_begin, stage_end, model.man.c.core_start, model.man.c.block_size);
         const int tv = strata::net::ink_stage_worker_tap_count(stage_begin, stage_end, model.man.c.core_start, model.man.c.core_end);
-        const int pin_cap_m = std::max(micro_chunk, std::max(1, max_slots));
+        const int pin_cap_m = std::max(session.micro_chunk, std::max(1, max_slots));
         if (!alloc_main_buffers(pin_cap_m, iv, ov, tv, err)) return false;
+        session.buf_cap_m = buf_cap_m;
+        session.apply_peer_limits();
+        micro_chunk = session.micro_chunk;
+        eff_max_ctx = session.eff_max_ctx;
 
         std::fprintf(stderr, "[InkRemote] main connected to %s (%s): worker layers [%d,%d), rows=%s, micro_chunk=%d, buf_cap_m=%d, eff_max_ctx=%d, in_vecs=%d, out_vecs=%d\n",
                      remote_addr.c_str(), client.tls_peer().c_str(), stage_begin, stage_end,
@@ -197,22 +197,29 @@ struct InkRemoteController {
         return true;
     }
 
-    bool reconnect_if_needed(bool& reconnected_out, std::string& err) {
-        reconnected_out = false;
-        if (client.connected()) return true;
-        if (!has_main_hello || remote_addr.empty()) {
-            err = "ink remote stage: not connected and no saved connection config";
+    template <typename ResetLocalAllFn>
+    bool reconnect_if_needed(ResetLocalAllFn&& reset_all_local, int& eff_max_ctx_io, bool& reconnected_out,
+                             std::string& err, int timeout_s = 15) {
+        if (!session.ensure_connected(client, remote_addr, std::forward<ResetLocalAllFn>(reset_all_local),
+                                      reconnected_out, err, timeout_s)) {
             return false;
         }
-        strata::net::InkStageHello new_peer{};
-        if (!client.connect(remote_addr, mine_hello, new_peer, err, 15)) {
-            return false;
+        if (reconnected_out) {
+            micro_chunk = session.micro_chunk;
+            eff_max_ctx_io = session.eff_max_ctx;
         }
-        peer_hello = new_peer;
-        reconnected_out = true;
-        std::fprintf(stderr, "[InkRemote] reconnected to %s (%s)\n",
-                     remote_addr.c_str(), client.tls_peer().c_str());
         return true;
+    }
+
+    template <typename ResetLocalAllFn>
+    bool begin_batch_preflight(bool batch_needs_prior_state, int need_kv_tokens,
+                               ResetLocalAllFn&& reset_all_local, int& eff_max_ctx_io, std::string& err) {
+        const bool ok = session.begin_batch_preflight(
+            client, remote_addr, batch_needs_prior_state, need_kv_tokens,
+            std::forward<ResetLocalAllFn>(reset_all_local), err, 15);
+        micro_chunk = session.micro_chunk;
+        if (session.eff_max_ctx > 0) eff_max_ctx_io = session.eff_max_ctx;
+        return ok;
     }
 
     template <typename RunnerT>
@@ -560,6 +567,9 @@ struct InkRemoteController {
         bufs.hidden = model.man.c.hidden;
         bufs.max_batch = max_m;
 
+        strata::net::InkRemoteSlotGuard slot_guard;
+        slot_guard.init(max_slots);
+
         strata::net::InkStageHandlers h{};
         h.hello = [&](const strata::net::InkStageHello&, strata::net::InkStageHello& mine, std::string&) {
             mine = {};
@@ -582,12 +592,21 @@ struct InkRemoteController {
             return true;
         };
 
+        h.ensure_kv_cap = [&](int need_tokens, bool& ok_out, int& cap_out, std::string&) {
+            ok_out = runner.ensure_global_kv_cap(need_tokens);
+            cap_out = runner.kv_alloc_ctx;
+            return true;
+        };
+
         h.step = [&](int M, int mode, int slot0, int p0, bool want_taps,
                      const int32_t* slots_arr, const int32_t* pos_arr,
                      const float* rows_in, int got_in_vecs,
                      float* rows_out, int& out_v, int& tap_v, std::string& serr) {
             if (got_in_vecs != in_vecs) {
                 serr = "in_vecs mismatch";
+                return false;
+            }
+            if (!slot_guard.validate_step(M, mode, slot0, p0, slots_arr, pos_arr, serr)) {
                 return false;
             }
             int max_p = (mode == 0) ? (p0 + M - 1) : 0;
@@ -600,6 +619,7 @@ struct InkRemoteController {
                 return false;
             }
             ink_remote_run_worker(runner, M, mode, slot0, p0, want_taps, slots_arr, pos_arr, rows_in, rows_out);
+            slot_guard.commit_step(M, mode, slot0, p0, slots_arr, pos_arr);
             out_v = out_vecs;
             tap_v = want_taps ? tap_vecs : 0;
             return true;
@@ -612,6 +632,9 @@ struct InkRemoteController {
                 serr = "prefill in_vecs mismatch";
                 return false;
             }
+            if (!slot_guard.validate_prefill(M, slot0, p0, serr)) {
+                return false;
+            }
             const int need_pos = std::max(p0 + M, max_pos_hint);
             if (!runner.ensure_global_kv_cap(need_pos)) {
                 serr = "KV_CAP_EXCEEDED:" + std::to_string(runner.kv_alloc_ctx) +
@@ -619,6 +642,7 @@ struct InkRemoteController {
                 return false;
             }
             ink_remote_run_worker(runner, M, 0, slot0, p0, want_taps, nullptr, nullptr, rows_in, rows_out);
+            slot_guard.commit_prefill(M, slot0, p0);
             out_v = out_vecs;
             tap_v = want_taps ? tap_vecs : 0;
             return true;
@@ -626,6 +650,7 @@ struct InkRemoteController {
 
         h.reset_slot = [&](int slot, std::string&) {
             on_reset_slot(slot);
+            slot_guard.reset_slot(slot);
             return true;
         };
         h.save_ckpt = [&](int slot, int seq_len, bool shared, bool& ok, std::string&) {
@@ -634,10 +659,12 @@ struct InkRemoteController {
         };
         h.restore_ckpt = [&](int slot, int seq_len, bool shared, bool& ok, std::string&) {
             ok = on_restore_ckpt(slot, seq_len, shared);
+            if (ok) slot_guard.on_restore_ckpt(slot, seq_len);
             return true;
         };
         h.disconnected = [&]() {
             for (int s = 0; s < max_slots; ++s) on_reset_slot(s);
+            slot_guard.reset_all();
         };
 
         return strata::net::serve_ink_stage(stage_bind, worker_port, cred, h, bufs, worker_stats, nullptr);

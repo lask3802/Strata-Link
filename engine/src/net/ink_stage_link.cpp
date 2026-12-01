@@ -999,6 +999,48 @@ bool InkStageClient::restore_ckpt(int slot, int seq_len, bool shared, bool& ok_o
     return true;
 }
 
+bool InkStageClient::ensure_kv_cap(int need_tokens, bool& ok_out, int& cap_out, std::string& err) {
+    ok_out = false;
+    cap_out = 0;
+    if (!connected()) {
+        err = "ink remote stage: not connected";
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(send_mu_);
+        if (!send_simple(S(fd_), *tls_, tls_tx_, InkStageMsg::EnsureKvCap, need_tokens, 0, 0, nullptr, 0, err)) {
+            break_();
+            return false;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(recv_mu_);
+        InkStageHeader rh;
+        if (!recv_header(S(fd_), *tls_, tls_rx_, rh, err)) {
+            break_();
+            return false;
+        }
+        if (rh.type == (uint32_t) InkStageMsg::Error) {
+            const size_t keep = (size_t) std::min<uint64_t>(rh.bytes, 4096);
+            std::string msg(keep, '\0');
+            bool r_ok = true;
+            if (keep > 0) r_ok = recv_all(S(fd_), *tls_, tls_rx_, msg.data(), keep, err);
+            if (r_ok && rh.bytes > keep) r_ok = drain_bytes(S(fd_), *tls_, tls_rx_, rh.bytes - keep, err);
+            err = "ink remote stage (worker): " + msg;
+            if (!r_ok || rh.a != 1) break_();
+            return false;
+        }
+        if (rh.type != (uint32_t) InkStageMsg::EnsureKvCapOk || rh.bytes != 0) {
+            err = "ink remote stage: unexpected reply to EnsureKvCap";
+            break_();
+            return false;
+        }
+        ok_out = (rh.a != 0);
+        cap_out = (int) rh.b;
+    }
+    return true;
+}
+
 bool InkStageClient::ping(std::string& err) {
     if (!connected()) {
         err = "ink remote stage: not connected";
@@ -1485,6 +1527,20 @@ bool serve_one_connection(sock_t fd, const std::string& peer_str, std::shared_pt
                 break;
             }
             stats.ckpts += 1;
+        } else if (msg.type == InkStageMsg::EnsureKvCap) {
+            bool cap_ok = true;
+            int cap_now = (int) msg.a;
+            std::string serr, te;
+            const bool ok = h.ensure_kv_cap ? h.ensure_kv_cap((int) msg.a, cap_ok, cap_now, serr) : true;
+            if (!ok) {
+                (void) send_simple(fd, tls, tx, InkStageMsg::Error, 0, 0, 0, serr.data(), serr.size(), te);
+                abort_conn();
+                break;
+            }
+            if (!send_simple(fd, tls, tx, InkStageMsg::EnsureKvCapOk, cap_ok ? 1 : 0, cap_now, 0, nullptr, 0, te)) {
+                abort_conn();
+                break;
+            }
         } else if (msg.type == InkStageMsg::Ping) {
             std::string te;
             if (!send_simple(fd, tls, tx, InkStageMsg::PingOk, 0, 0, 0, nullptr, 0, te)) {
