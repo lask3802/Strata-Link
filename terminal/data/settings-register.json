@@ -18155,6 +18155,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_EMBED_HOST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_remote_stage.cuh",
+     "line": 58,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "6b001ca475",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "6b001ca475",
+   "last_date": "2026-12-01",
+   "status": "opt-in",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling remote stage: =1 on Main keeps llm.embed.weight in mapped host RAM instead of VRAM (engine/src/inkling2/cuda/ink_remote_stage.cuh:49).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_EXACT",
    "backends": [
     "cuda-hip"
@@ -19349,6 +19382,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_INK_MICRO_CHUNK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_remote_backend.cuh",
+     "line": 178,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d77ebe9388",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "d77ebe9388",
+   "last_date": "2026-12-01",
+   "status": "research",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling remote stage: a positive number requests the initial micro-chunk size on Main; tuning and measurement, not documented for users (engine/src/inkling2/cuda/ink_remote_backend.cuh:178).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_INK_MOE_V1",
    "backends": [
     "cuda-hip"
@@ -19450,6 +19516,171 @@
    "status": "research",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA (0221 INKSPEED, #6798): =1 launches every kernel of a step eagerly (no CUDA Graph); diagnostic, 5-8% slower.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_NO_I8_TC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_remote_opt.cuh",
+     "line": 361,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d25c1f445a",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "507f3761e9",
+   "last_date": "2026-12-01",
+   "status": "research",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling remote stage: =1 forces the INT8 Tensor Core prefill path off even when STRATA_INK_REMOTE_I8_TC=1; that path is already off by default (engine/src/inkling2/cuda/ink_remote_opt.cuh:361).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_NO_PIPE_DEC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_remote_opt.cuh",
+     "line": 393,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2127fb214a",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "2127fb214a",
+   "last_date": "2026-12-01",
+   "status": "rollback",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling remote stage: the exact 2-way pipelined micro-batched decode (B >= 12) is on by default; =1 disables it for A/B; bypassed under STRATA_INK_EXACT=1. (engine/src/inkling2/cuda/ink_remote_opt.cuh:389)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_NO_REMOTE_QKV5",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_remote_opt.cuh",
+     "line": 383,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "507f3761e9",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "507f3761e9",
+   "last_date": "2026-12-01",
+   "status": "rollback",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling remote stage: the exact-math fused 5-projection QKV+R+Gate GEMV is on by default; =1 disables it; bypassed under STRATA_INK_EXACT=1. (engine/src/inkling2/cuda/ink_remote_opt.cuh:379)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_NO_S6K_DP4A",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_remote_opt.cuh",
+     "line": 349,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d25c1f445a",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "507f3761e9",
+   "last_date": "2026-12-01",
+   "status": "research",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling remote stage: =1 forces the INT8-activation DP4A unembed off even when STRATA_INK_REMOTE_S6K_DP4A=1; that path is already off by default (engine/src/inkling2/cuda/ink_remote_opt.cuh:349).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_NO_S6K_GEMV",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_remote_opt.cuh",
+     "line": 339,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d77ebe9388",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "d77ebe9388",
+   "last_date": "2026-12-01",
+   "status": "rollback",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling remote stage: the direct FP32 S6_K unembed GEMV is on by default; =1 returns to the S6_K to BF16 dequant + GEMM path; bypassed under STRATA_INK_EXACT=1. (engine/src/inkling2/cuda/ink_remote_opt.cuh:4)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -19813,6 +20044,39 @@
    "status": "rollback",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA hybrid (0221 INKPLACE, owner decision): the cap in GiB on the pinned host expert arena. Unset: Windows pins up to min(16 GiB, 35% of the available RAM) and never if less than 8 GiB would stay available; Linux pins under 45% of the available RAM with no cap. =0 turns pinning off (pageable arena); a refused or failed pin falls back to the pageable path with one INFO line.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_PIPE_BATCH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_cuda_backend.cu",
+     "line": 825,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "9c1a909cc5",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "9c1a909cc5",
+   "last_date": "2026-12-01",
+   "status": "research",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling remote stage: a positive number sets the prefill pipeline batch on Main (never below the micro-chunk); tuning and measurement, not documented for users (engine/src/inkling2/cuda/ink_cuda_backend.cu:825).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -20696,6 +20960,138 @@
    "status": "opt-in",
    "owner": "inkling2/cuda",
    "note": "strata-inkling CUDA, elastic K/V: explicit host RAM ceiling in MiB for the host-expert and K/V budgets.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_REMOTE_CAND",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_remote_opt.cuh",
+     "line": 373,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "507f3761e9",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "507f3761e9",
+   "last_date": "2026-12-01",
+   "status": "opt-in",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling remote stage: =1 turns on the candidate-row top-128 head path on Main; listed as an approximate fast path, off by default (engine/src/inkling2/cuda/ink_remote_opt.cuh:10).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_REMOTE_CTRL_Q8",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_remote_stage.cuh",
+     "line": 66,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "d25c1f445a",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "507f3761e9",
+   "last_date": "2026-12-01",
+   "status": "opt-in",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling remote stage: =1 quantizes the Worker's F32 loop controllers to Q8_ROW to save VRAM; off by default, ignored under STRATA_INK_EXACT=1 (engine/src/inkling2/cuda/ink_remote_stage.cuh:63).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_REMOTE_I8_TC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_remote_opt.cuh",
+     "line": 363,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "507f3761e9",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "507f3761e9",
+   "last_date": "2026-12-01",
+   "status": "opt-in",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling remote stage: =1 turns on the approximate INT8 Tensor Core Q8_ROW prefill GEMM; off by default (engine/src/inkling2/cuda/ink_remote_opt.cuh:9).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_INK_REMOTE_S6K_DP4A",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/inkling2/cuda/ink_remote_opt.cuh",
+     "line": 351,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "507f3761e9",
+   "first_date": "2026-12-01",
+   "since": null,
+   "last_commit": "507f3761e9",
+   "last_date": "2026-12-01",
+   "status": "opt-in",
+   "owner": "inkling2/cuda",
+   "note": "strata-inkling remote stage: =1 turns on the approximate INT8-activation DP4A S6_K unembed GEMV; off by default (engine/src/inkling2/cuda/ink_remote_opt.cuh:8).",
    "retire_after": "",
    "retired_in": ""
   },
