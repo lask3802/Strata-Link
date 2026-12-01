@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (429)
+## Switches you can turn on (440)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -131,6 +131,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_INK_ATTN_PROBE_NEEDLE` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_DFLASH2_FORCE` | on / off | NVIDIA and AMD | [MODELS.md](MODELS.md) |
 | `STRATA_INK_ELASTIC_1M` | text | NVIDIA and AMD | [INKLING_SM120.md](INKLING_SM120.md) |
+| `STRATA_INK_EMBED_HOST` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_INTELARC` | text | Intel Arc | - |
 | `STRATA_INK_INTELARC_EXACT` | text | Intel Arc | - |
 | `STRATA_INK_KV_FIRST` | on / off | NVIDIA and AMD | - |
@@ -162,6 +163,10 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_INK_R9700_SPEC` | text | AMD | - |
 | `STRATA_INK_R9700_TREE_FP8_MOE` | text | AMD | - |
 | `STRATA_INK_RAM_CAP_MB` | number | NVIDIA and AMD | - |
+| `STRATA_INK_REMOTE_CAND` | on / off | NVIDIA and AMD | - |
+| `STRATA_INK_REMOTE_CTRL_Q8` | on / off | NVIDIA and AMD | - |
+| `STRATA_INK_REMOTE_I8_TC` | on / off | NVIDIA and AMD | - |
+| `STRATA_INK_REMOTE_S6K_DP4A` | on / off | NVIDIA and AMD | - |
 | `STRATA_INK_SM120_BEAM` | number | NVIDIA | - |
 | `STRATA_INK_SM120_BSPEC_KD` | number | NVIDIA and AMD | - |
 | `STRATA_INK_SM120_C64_DRAFT_K` | number | NVIDIA | - |
@@ -386,6 +391,10 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_RDNA2_SGEMM` | number | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-04-rdna2-fp16-prompt/README.md) |
 | `STRATA_RDNA_Q6K` | on / off | NVIDIA and AMD | - |
 | `STRATA_RDNA_Q80_WMMA` | on / off | NVIDIA and AMD | - |
+| `STRATA_REMOTE_CONNECT_S` | number | NVIDIA and AMD | [REMOTE_STAGE.md](REMOTE_STAGE.md), [ENGINEERING.md](remote-stage/ENGINEERING.md) |
+| `STRATA_REMOTE_ROWS` | on / off | NVIDIA and AMD | [ENGINEERING.md](remote-stage/ENGINEERING.md) |
+| `STRATA_REMOTE_TAKEOVER_S` | number | NVIDIA and AMD | [REMOTE_STAGE.md](REMOTE_STAGE.md), [ENGINEERING.md](remote-stage/ENGINEERING.md), [SESSIONS.md](remote-stage/SESSIONS.md) |
+| `STRATA_REMOTE_TIMEOUT_S` | number | NVIDIA and AMD | [REMOTE_STAGE.md](REMOTE_STAGE.md), [ENGINEERING.md](remote-stage/ENGINEERING.md), [SESSIONS.md](remote-stage/SESSIONS.md) |
 | `STRATA_RESIDENT_HEADROOM_GIB` | number | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md), [DETAILS.md](DETAILS.md), [TROUBLESHOOTING.md](TROUBLESHOOTING.md) |
 | `STRATA_ROCBLAS_TUNING` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-05-rdna2-rocblas-table/README.md), [README.md](bench-results/2026-10-06-community-2x-rx-6900xt-0.1.40.1/README.md) |
 | `STRATA_ROCBLAS_VERBOSE` | text | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-05-rdna2-rocblas-table/README.md) |
@@ -424,6 +433,8 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_STAGER_SLEEP` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md), [README.md](bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md) |
 | `STRATA_STAGER_SSD` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_STAGE_PIN` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+| `STRATA_STAGE_TLS` | on / off | NVIDIA and AMD | [REMOTE_STAGE.md](REMOTE_STAGE.md), [ENGINEERING.md](remote-stage/ENGINEERING.md) |
+| `STRATA_STAGE_TOKEN` | on / off | NVIDIA and AMD | [REMOTE_STAGE.md](REMOTE_STAGE.md), [ENGINEERING.md](remote-stage/ENGINEERING.md) |
 | `STRATA_STATE_HASH` | on / off | NVIDIA and AMD, Intel Arc | [SPLIT_SERVE.md](SPLIT_SERVE.md) |
 | `STRATA_SYCL_BMG_EXPERT_WINDOW` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_SYCL_GEMM_STAGE` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
@@ -446,7 +457,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (140)
+## Switches that go back to earlier behaviour (143)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -499,6 +510,9 @@ version made it the default.
 | `STRATA_INK_KEEP_MAPPED_PAGES` | on / off | NVIDIA and AMD | v0.2.21 | - |
 | `STRATA_INK_MOE_V1` | on / off | NVIDIA and AMD | v0.2.21 | - |
 | `STRATA_INK_NO_CAND` | on / off | NVIDIA and AMD | v0.2.21 | - |
+| `STRATA_INK_NO_PIPE_DEC` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_INK_NO_REMOTE_QKV5` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_INK_NO_S6K_GEMV` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_INK_OOM_RETRY` | number | NVIDIA and AMD | v0.2.21 | - |
 | `STRATA_INK_PF_TILE` | on / off | NVIDIA and AMD | v0.2.21 | - |
 | `STRATA_INK_PIN_GB` | on / off | NVIDIA and AMD | v0.2.21 | - |
