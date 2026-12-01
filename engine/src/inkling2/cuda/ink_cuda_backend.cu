@@ -221,10 +221,13 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
     }
     p.ws_pad = opt5060.pack
         ? ((in.max_slots >= 16 ? (700ull << 20) : (420ull << 20)) + p.dspark_pad)
-        : (((in.max_slots >= 8) ? (1280ull << 20)
-           : ((in.total_vram >= (20ull << 30)) ? (960ull << 20)
-            : (in.total_vram <= (13ull << 30)) ? (512ull << 20)
-                                               : (832ull << 20))) + p.dspark_pad);
+        : (((in.n_total_visits < 48)
+            ? ((in.n_total_visits <= 16) ? (256ull << 20)
+               : ((in.max_slots >= 8) ? (544ull << 20) : (480ull << 20)))
+            : ((in.max_slots >= 8) ? (1280ull << 20)
+             : ((in.total_vram >= (20ull << 30)) ? (960ull << 20)
+              : (in.total_vram <= (13ull << 30)) ? (512ull << 20)
+                                                 : (832ull << 20)))) + p.dspark_pad);
     // LCTX (PERF-LONGCTX), "K/V before experts" (STRATA_INK_KV_FIRST=1, off by default): on a card whose experts do not all fit, the K/V of the WHOLE chosen context, the
     // DSpark state of every context token and a growth margin are set aside before the experts get the rest, so the global K/V stays in VRAM (no host tail: 64K 9.9 -> 28.5 tok/s,
     // 128K 5.6 -> 23.0 on a 5060 Ti 16 GB, f-lctx RESULTS-LCTX.md section 3). The rule keeps at least 1.5 GiB for the experts; when the K/V does not fit with that, the shipped
@@ -561,7 +564,8 @@ public:
         // `--draft on`, STRATA_INK_DFLASH2_FORCE=1 and STRATA_INK_DRAFTER=dflash2 ask for it by name and are never vetoed. The COMPACT path has its own accounting (its precheck) and is skipped.
         auto plan_for = [&](bool veto) {
             strata::ink::df2_residency_veto() = veto || (remote_.role != strata::ink::InkRemoteRole::None);
-            plan_in.build_screen = (opts.enable_dspark && ((mf.m.dspark.present && strata::ink::df2_dspark_selected()) || strata::ink::df2_replaces_dspark(mf.path))) || strata::ink::ink_head_screen_wanted(gpu_id_);
+            plan_in.build_screen = (remote_.role == strata::ink::InkRemoteRole::None) &&
+                ((opts.enable_dspark && ((mf.m.dspark.present && strata::ink::df2_dspark_selected()) || strata::ink::df2_replaces_dspark(mf.path))) || strata::ink::ink_head_screen_wanted(gpu_id_));
             return plan_vram_reserve(plan_in);
         };
         draft_forced_ = opts.draft_forced || strata::ink::df2_forced_by_env();

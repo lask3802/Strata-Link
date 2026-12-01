@@ -2985,11 +2985,14 @@ struct InkCudaRunner {
             // all-VRAM load, which moved the KV split from 4352 to 4096 device tokens on an A4000: review finding B1).
             // the small compact reserve was sized with the FP8 KV: COMPACT_KV=0 (FP16 KV) left 43 MiB and crashed at the first top-k, so it takes the shipped reserve
             // DFlash 2 as the drafter (STRATA_INK_DRAFTER=dflash2): its weights, rings and scratch come out of what the K/V may take
-            const size_t df2_extra = df2_replaces_dspark(m.path) ? ((opt5060_r.compact_vram && m.all_sf4_vram) ? df2_real_bytes(max_slots)
+            const bool is_remote = (m.remote_role != InkRemoteRole::None);
+            const size_t df2_extra = (!is_remote && df2_replaces_dspark(m.path)) ? ((opt5060_r.compact_vram && m.all_sf4_vram) ? df2_real_bytes(max_slots)
                                                                                                                : ((df2_total_mib(df2_variant(vtot < (24ull << 30)), max_slots) + 180) << 20)) : 0ull;
-            const size_t ws_reserve = df2_extra + ((opt5060_r.compact_vram && opt5060_r.compact_kv && m.all_sf4_vram)
-                ? ((size_t)max_batch * (size_t)(520ull << 10) + kCompactWsConstBytes)
-                : (strata::core::ink_runner_ws_reserve_bytes(max_slots, m.man.has_dspark) + (wddm_fl / 2) + rtx_extra_res));
+            const size_t ws_reserve = is_remote
+                ? ((m.remote_role == InkRemoteRole::Main) ? (600ull << 20) : (780ull << 20))
+                : (df2_extra + ((opt5060_r.compact_vram && opt5060_r.compact_kv && m.all_sf4_vram)
+                    ? ((size_t)max_batch * (size_t)(520ull << 10) + kCompactWsConstBytes)
+                    : (strata::core::ink_runner_ws_reserve_bytes(max_slots, m.man.has_dspark) + (wddm_fl / 2) + rtx_extra_res)));
             swa_in_host = (opt5060_r.compact_vram && max_slots >= 16 && !m.ls_active);
             std::memset(swa_pinned, 0, sizeof(swa_pinned));
             n_swa_pinned = 0;
@@ -2997,7 +3000,7 @@ struct InkCudaRunner {
             const size_t avail_glob = (vfree > eff_swa_vram + sconv_bytes + ws_reserve)
                 ? (vfree - eff_swa_vram - sconv_bytes - ws_reserve) : 0u;
             const size_t per_pos_glob = (size_t)std::max(1, n_glob_g0) * max_slots * per_visit_pos
-                                      + (m.man.has_dspark ? (size_t)4096u : 0u);
+                                      + ((!is_remote && m.man.has_dspark) ? (size_t)4096u : 0u);
             int vram_fit_ctx = (n_glob_g0 > 0)
                 ? (int)std::min<size_t>((size_t)max_ctx, (avail_glob / std::max<size_t>(1, per_pos_glob)) & ~(size_t)63)
                 : max_ctx;
@@ -3079,7 +3082,8 @@ struct InkCudaRunner {
         // Allocate KV caches & ShortConv state pools on each visit's owning GPU (+ mapped pinned host tail for global visits)!
         // Under m.all_sf4_vram (opt-in STRATA_INK_RTX5060TI=1), sub-allocate all device KV + ShortConv buffers from ONE single
         // 256-byte-aligned slab to eliminate ~240 separate 2 MiB cudaMalloc rounding slabs (~240+ MiB reclaimed)!
-        const bool use_slab = m.all_sf4_vram && !m.ls_active;
+        const bool use_slab = (m.all_sf4_vram || (m.remote_role != InkRemoteRole::None && kv_dev_ctx >= max_ctx && kv_host_ctx == 0)) && !m.ls_active;
+        const bool use_act_slab = (m.all_sf4_vram || m.remote_role != InkRemoteRole::None) && !m.ls_active;
         size_t kv_slab_off = 0;
         auto kv_bump = [&](size_t bytes) -> size_t {
             const size_t o = kv_slab_off;
@@ -3205,7 +3209,7 @@ struct InkCudaRunner {
         const size_t MB = (size_t)max_batch;
         const size_t sp_cap = std::max<size_t>(std::max<size_t>((size_t)kInkAttnMaxSplits, (size_t)tree_cap * kInkAttnMaxSplits),   // #6671: a tree uses the M == 1 split count
                                                sm120_cfg(m.primary_gpu).tc_attn ? (size_t)tree_cap * (size_t)(tcattn::splits_dev(m.primary_gpu) + 1) : (size_t)0);   // TC_ATTN: the card's slices + the verify tail per head (85 on a 5090, 18 on a 5060 Ti)
-        const size_t x_bf16_elems = m.all_sf4_vram
+        const size_t x_bf16_elems = (m.all_sf4_vram || m.remote_role == InkRemoteRole::Worker)
             ? std::max<size_t>(MB * (size_t)(3 * kInkHidden), 256ull * kInkDsparkInter)
             : (MB * (size_t)std::max(kInkDsparkInter, std::max(kInkQDim, kInkHidden)));
         const size_t w_scr_elems = (m.all_sf4_vram && ink_rtx5060ti_cfg(m.primary_gpu).sm120_tc_smallm)
@@ -3223,7 +3227,7 @@ struct InkCudaRunner {
             auto al = [&](auto*& ptr, size_t n) {
                 using T = typename std::remove_pointer<typename std::remove_reference<decltype(ptr)>::type>::type;
                 const size_t bytes = n * sizeof(T);
-                if (!use_slab) {
+                if (!use_act_slab) {
                     if (pass == 1) ptr = dalloc<T>(n);
                     return;
                 }
@@ -3272,7 +3276,7 @@ struct InkCudaRunner {
             al(d_attn_pm, sp_cap * kInkHeads);
             al(d_attn_pl, sp_cap * kInkHeads);
             al(d_attn_po, sp_cap * kInkHeads * kInkHeadDim);
-            if (!(use_slab && max_slots >= 16)) {
+            if (!(use_act_slab && max_slots >= 16)) {
                 al(d_stage_k, (size_t)kInkVisits * tree_cap * kInkKVDim);
                 al(d_stage_v, (size_t)kInkVisits * tree_cap * kInkKVDim);
                 al(d_stage_sconv, (size_t)kInkVisits * tree_cap * kInkSconvCh);
@@ -3303,7 +3307,7 @@ struct InkCudaRunner {
             if (rtx5090::deep_tree_on()) al(d_tree_anc32, kInkMaxTree * kInkMaxTree);   // deep verify tree (RTX 50 fast mode)
             al(d_tree_dep, kInkMaxTree);
         };
-        if (use_slab) {
+        if (use_act_slab) {
             bind_acts(0);
             d_act_slab = dalloc<uint8_t>(act_slab_off);
         }
@@ -4027,7 +4031,8 @@ struct InkCudaRunner {
         }
         if (ti.fmt == FMT_Q8ROW) {
             const bool sm120_i8 = ink_rtx5060ti_cfg(m.primary_gpu).sm120_tc_smallm && cur_cc >= 120 && (M % 4 == 0);
-            if (M > 16 && (cur_cc == 61 || sm120_i8) && (K % 4 == 0) && (N % 4 == 0) && N_override == 0) return XC_I8;
+            const bool remote_i8 = (m.remote_role != InkRemoteRole::None && cur_cc >= 75 && (M % 4 == 0) && M <= max_batch && ink_remote_i8_tc_enabled());
+            if (M > 16 && (cur_cc == 61 || sm120_i8 || remote_i8) && (K % 4 == 0) && (N % 4 == 0) && N_override == 0) return XC_I8;
             const size_t cap = (m.all_sf4_vram || m.remote_role == InkRemoteRole::Worker)
                 ? ((size_t)kInkQDim * kInkHidden)
                 : ((size_t)kInkDsparkInter * kInkHidden);
@@ -4229,7 +4234,8 @@ struct InkCudaRunner {
             const int M_pad = (M + 3) & ~3;
             const int i8_m_cap = m.all_sf4_vram ? std::max(max_batch, 256) : max_batch;
             const bool sm120_i8 = ink_rtx5060ti_cfg(m.primary_gpu).sm120_tc_smallm && cur_cc >= 120 && (M_pad <= i8_m_cap);
-            if (M > 16 && (cur_cc == 61 || sm120_i8) && (K % 4 == 0) && (N % 4 == 0) && N_override == 0) {
+            const bool remote_i8 = (m.remote_role != InkRemoteRole::None && cur_cc >= 75 && (M % 4 == 0) && M <= max_batch && ink_remote_i8_tc_enabled());
+            if (M > 16 && (cur_cc == 61 || sm120_i8 || remote_i8) && (K % 4 == 0) && (N % 4 == 0) && N_override == 0) {
                 int8_t* x_i8 = reinterpret_cast<int8_t*>(d_x_bf16);
                 float*  x_sc = d_ctrl_gain;
                 if (!reuse_x_bf16) {
@@ -4492,7 +4498,8 @@ struct InkCudaRunner {
                     fp8_sm.run_ctrl_fp8(ci, 2, src2, d_msgs + 2 * n_hid, nw_v, d_inp2, d_ctrl_gate, M, true, st, fp8_sm.d_cat3_fp8 + 2ull * M_pad * D2);
                 }
                 in_q = d_inp0; in_k = d_inp1; in_v = d_inp2;
-            } else if (ink_rtx5060ti_cfg(m.primary_gpu).enabled) {
+            } else if (ink_rtx5060ti_cfg(m.primary_gpu).enabled ||
+                       (m.remote_role != InkRemoteRole::None && m.tinfo(p + ".controllers.attn.down_weight").fmt == FMT_Q8ROW)) {
                 k_ink_attn_res_3x_cat_rms<<<dim3(M, 4), 256, 0, st>>>(
                     stp, q_res, is_swa, *bank_stp, m.d_msg_queries[ip - m.man.c.core_start],
                     d_mixed, d_msgs, (M <= 16) ? d_ctrl_cat : nullptr, M, kInkHidden);
@@ -7245,7 +7252,9 @@ struct InkCudaRunner {
         const int V = m.man.c.vocab_unpadded;
         const auto& ui = m.tinfo("model.llm.unembed.weight");
         if (m.remote_role != InkRemoteRole::None && ui.fmt == FMT_S6_K && n_want <= 64 && ink_remote_s6k_gemv_enabled()) {
-            ink_remote_unembed_s6k(m.trunk_ptr("model.llm.unembed.weight"), d_h_src, d_logits, n_want, V, m.man.c.logit_softcap, st);
+            ink_remote_unembed_s6k(m.trunk_ptr("model.llm.unembed.weight"), d_h_src, d_logits,
+                                   reinterpret_cast<int8_t*>(d_x_bf16), d_ctrl_gain, m.sm_cc,
+                                   n_want, V, m.man.c.logit_softcap, st);
             return;
         }
         if (ui.fmt == FMT_Q8ROW && m.unembed_screen.ready) {

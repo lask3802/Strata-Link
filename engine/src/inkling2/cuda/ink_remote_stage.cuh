@@ -59,14 +59,36 @@ inline void ink_remote_pack_trunk(
         return e != nullptr && e[0] == '1';
     }();
     const bool embed_on_host = model.own_embed_head && embed_host_env;
+    const bool ctrl_q8_on = (model.remote_role == InkRemoteRole::Worker) && (model.sm_cc >= 75) && [] {
+        const char* e = std::getenv("STRATA_INK_REMOTE_CTRL_Q8");
+        return !(e && e[0] == '0');
+    }();
+    auto is_ctrl_q8_cand = [&](const std::string& nm, const TensorInfo& ti) -> bool {
+        if (!ctrl_q8_on || ti.fmt != FMT_F32) return false;
+        if (nm.find(".controllers.") == std::string::npos) return false;
+        auto ends_with = [&](const char* suf) {
+            const size_t sl = std::strlen(suf);
+            return nm.size() >= sl && nm.compare(nm.size() - sl, sl, suf) == 0;
+        };
+        if (!ends_with(".down_weight") && !ends_with(".gain_weight") && !ends_with(".forget_weight")) return false;
+        const int64_t r = ti.rows(), c = ti.cols();
+        return r > 0 && c > 0 && (r % 4) == 0 && (c % 64) == 0 && ti.bytes == (uint64_t) r * (uint64_t) c * 4ull;
+    };
 
     std::vector<std::string> names;
     names.reserve(model.man.trunk.size());
     for (const auto& kv : model.man.trunk) names.push_back(kv.first);
     std::sort(names.begin(), names.end());
 
+    struct PackItem {
+        std::string name;
+        size_t dst_off = 0;
+        bool q8_ctrl = false;
+    };
     size_t pack_bytes = 0;
-    std::vector<std::pair<std::string, size_t>> packed;
+    size_t ctrl_q8_count = 0;
+    size_t ctrl_q8_saved = 0;
+    std::vector<PackItem> packed;
     packed.reserve(names.size());
     for (const auto& nm : names) {
         const auto& ti = model.man.trunk.at(nm);
@@ -85,18 +107,56 @@ inline void ink_remote_pack_trunk(
             continue;
         }
         pack_bytes = (pack_bytes + 255ull) & ~255ull;
-        packed.push_back({nm, pack_bytes});
-        pack_bytes += (size_t) ti.bytes;
+        const bool do_q8 = is_ctrl_q8_cand(nm, ti);
+        const size_t dst_sz = do_q8
+            ? ((size_t) ti.rows() * 4u + (size_t) ti.rows() * (size_t) ti.cols())
+            : (size_t) ti.bytes;
+        if (do_q8) {
+            ++ctrl_q8_count;
+            ctrl_q8_saved += (size_t) ti.bytes - dst_sz;
+        }
+        packed.push_back({nm, pack_bytes, do_q8});
+        pack_bytes += dst_sz;
         owned_names_out.insert(nm);
     }
 
     std::vector<uint8_t> hpack(std::max<size_t>(256, pack_bytes), 0);
     for (const auto& item : packed) {
-        auto& ti = model.man.trunk.at(item.first);
-        if (ti.off + ti.bytes <= sec1.size()) {
-            std::memcpy(hpack.data() + item.second, sec1.data() + ti.off, (size_t) ti.bytes);
+        auto& ti = model.man.trunk.at(item.name);
+        if (item.q8_ctrl) {
+            const int64_t R = ti.rows();
+            const int64_t C = ti.cols();
+            const float* src = reinterpret_cast<const float*>(sec1.data() + ti.off);
+            float*  dst_sc   = reinterpret_cast<float*>(hpack.data() + item.dst_off);
+            int8_t* dst_q    = reinterpret_cast<int8_t*>(hpack.data() + item.dst_off + (size_t) R * 4u);
+            for (int64_t r = 0; r < R; ++r) {
+                const float* row = src + (size_t) r * (size_t) C;
+                float am = 0.0f;
+                for (int64_t c = 0; c < C; ++c) {
+                    const float a = std::fabs(row[c]);
+                    if (a > am) am = a;
+                }
+                const float sc  = (am > 0.0f) ? (am * (1.0f / 127.0f)) : 0.0f;
+                const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+                dst_sc[r] = sc;
+                int8_t* qr = dst_q + (size_t) r * (size_t) C;
+                for (int64_t c = 0; c < C; ++c) {
+                    int q = (int) std::lrintf(row[c] * inv);
+                    if (q > 127) q = 127;
+                    else if (q < -127) q = -127;
+                    qr[c] = (int8_t) q;
+                }
+            }
+            ti.fmt   = FMT_Q8ROW;
+            ti.bytes = (uint64_t) R * 4ull + (uint64_t) R * (uint64_t) C;
+        } else if (ti.off + ti.bytes <= sec1.size()) {
+            std::memcpy(hpack.data() + item.dst_off, sec1.data() + ti.off, (size_t) ti.bytes);
         }
-        ti.off = (uint64_t) item.second;
+        ti.off = (uint64_t) item.dst_off;
+    }
+    if (ctrl_q8_count > 0) {
+        std::fprintf(stderr, "[InkCUDA] remote-worker Q8_ROW controllers: %zu tensors packed (saved %.1f MiB VRAM)\n",
+                     ctrl_q8_count, (double) ctrl_q8_saved / 1048576.0);
     }
 
     model.trunk_bytes = hpack.size();
