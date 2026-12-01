@@ -3,6 +3,7 @@
 #include "strata/net/ink_stage_link.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -12,6 +13,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 using namespace strata::net;
 
@@ -136,8 +140,14 @@ void test_tls_loopback(StageRows want_rows) {
     }
 
     namespace fs = std::filesystem;
+    const auto uniq = std::chrono::steady_clock::now().time_since_epoch().count();
+#ifndef _WIN32
+    const long pid_tag = (long) getpid();
+#else
+    const long pid_tag = 0;
+#endif
     const fs::path tmp = fs::temp_directory_path() /
-                         ("ink_stage_test_" + std::to_string(std::rand()) + "_" +
+                         ("ink_stage_test_" + std::to_string(pid_tag) + "_" + std::to_string(uniq) + "_" +
                           std::to_string((int) want_rows));
     fs::remove_all(tmp);
     const fs::path dir_main = tmp / "main";

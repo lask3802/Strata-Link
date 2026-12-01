@@ -923,6 +923,18 @@ public:
         }
     }
 
+    bool check_connection_alive() override {
+        if (remote_.role != strata::ink::InkRemoteRole::Main) return true;
+        if (!remote_.client.connected()) { note_remote_state_lost_(); return false; }
+        std::string rerr;
+        if (!remote_.client.ping(rerr)) {
+            std::fprintf(stderr, "[InkRemote] liveness ping failed before prefix reuse: %s\n", rerr.c_str());
+            if (!remote_.client.connected()) note_remote_state_lost_();
+            return false;
+        }
+        return true;
+    }
+
     void reset_slot(int slot) override {
         if (!initialized_ || slot < 0 || slot >= max_slots_) return;
         runner_->reset_slot(slot);

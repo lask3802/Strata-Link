@@ -103,6 +103,10 @@ public:
     // Monotonically incremented whenever backend state across all slots is wiped/reset (e.g. remote worker disconnect/reconnect).
     // Always 0 on local single-node backends.
     virtual uint64_t state_epoch() const { return 0; }
+    // Probes remote peer liveness before reusing cached prefix state without an RPC (e.g. remote-stage Ping).
+    // Always true (zero-cost no-op) on local single-node backends; on remote Main, detects silent worker restart
+    // and triggers state-loss reset + state_epoch() bump so idle follow-ups recover cleanly instead of failing mid-batch.
+    virtual bool check_connection_alive() { return true; }
 
     // Load Section 1 trunk + DSpark + 3x loop-weighted Section 4 experts into device/host memory
     virtual bool init(const InkModelFile& model, const BackendOpts& opts, std::string& err) = 0;

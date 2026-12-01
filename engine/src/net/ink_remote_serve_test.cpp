@@ -7,6 +7,9 @@
 //   4. Atomic EnsureKvCap pre-check on concurrent decode + overlong prefill -> decode slot 100% bit-identical
 //   5. Reconnect re-negotiates smaller worker chunk & max_ctx cleanly
 //   6. Worker InkRemoteSlotGuard rejects out-of-sync positions over TLS 1.3 (second line of defense)
+//   7. Checkpoint restore follow-up with InkRemoteSlotGuard ON (RESUME via restore_prompt_checkpoint)
+//   8. Normal 3-turn full_match follow-up without disconnect (RESUME with InkRemoteSlotGuard ON)
+//   9. Silent idle worker restart + immediate full_match follow-up (liveness Ping wipes prefix cleanly)
 #define STB_IMAGE_IMPLEMENTATION
 #include "ink_serve.h"
 #include "strata/net/ink_remote_state.hpp"
@@ -16,6 +19,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -160,6 +164,8 @@ public:
         session_.configure_initial(mine, peer, local_max_batch_, local_max_ctx_, 0,
                                    std::max(local_max_batch_, max_slots_));
         slots_.assign(max_slots_, StatefulSlot{});
+        ckpt_slots_.assign(max_slots_, StatefulSlot{});
+        ckpt_len_.assign(max_slots_, 0);
         ckpt_valid_.assign(max_slots_, false);
         return true;
     }
@@ -169,20 +175,32 @@ public:
         return true;
     }
     void free_slot(int slot) override {
-        if (slot >= 0 && slot < max_slots_) { slots_[slot].reset(); ckpt_valid_[slot] = false; }
+        if (slot >= 0 && slot < max_slots_) { slots_[slot].reset(); ckpt_valid_[slot] = false; ckpt_len_[slot] = 0; }
     }
 
     void reset_all_local_() {
         for (int s = 0; s < max_slots_; ++s) {
             slots_[s].reset();
             ckpt_valid_[s] = false;
+            ckpt_len_[s] = 0;
         }
+    }
+
+    bool check_connection_alive() override {
+        if (!cli_.connected()) { session_.note_state_lost([&] { reset_all_local_(); }); return false; }
+        std::string rerr;
+        if (!cli_.ping(rerr)) {
+            if (!cli_.connected()) session_.note_state_lost([&] { reset_all_local_(); });
+            return false;
+        }
+        return true;
     }
 
     void reset_slot(int slot) override {
         if (slot < 0 || slot >= max_slots_) return;
         slots_[slot].reset();
         ckpt_valid_[slot] = false;
+        ckpt_len_[slot] = 0;
         std::string rerr;
         bool reconnected = false;
         if (session_.ensure_connected(cli_, hp_, [&] { reset_all_local_(); }, reconnected, rerr, 5)) {
@@ -202,6 +220,7 @@ public:
     void rollback_slot(int, int) override {}
 
     bool save_prompt_checkpoint(int slot, int seq_len) override {
+        if (slot < 0 || slot >= max_slots_ || seq_len <= 0) return false;
         if (!cli_.connected()) { session_.note_state_lost([&] { reset_all_local_(); }); return false; }
         bool ok = false;
         std::string rerr;
@@ -209,18 +228,22 @@ public:
             if (!cli_.connected()) session_.note_state_lost([&] { reset_all_local_(); });
             return false;
         }
+        ckpt_slots_[slot] = slots_[slot];
+        ckpt_len_[slot] = seq_len;
         ckpt_valid_[slot] = true;
         return true;
     }
     bool restore_prompt_checkpoint(int slot, int seq_len) override {
+        if (slot < 0 || slot >= max_slots_) return false;
         if (!cli_.connected()) { session_.note_state_lost([&] { reset_all_local_(); }); return false; }
-        if (!ckpt_valid_[slot]) return false;
+        if (!ckpt_valid_[slot] || ckpt_len_[slot] != seq_len) return false;
         bool ok = false;
         std::string rerr;
         if (!cli_.restore_ckpt(slot, seq_len, false, ok, rerr) || !ok) {
             if (!cli_.connected()) session_.note_state_lost([&] { reset_all_local_(); });
             return false;
         }
+        slots_[slot] = ckpt_slots_[slot];
         return true;
     }
 
@@ -323,6 +346,8 @@ private:
     InkStageClient cli_;
     InkRemoteMainSession session_;
     std::vector<StatefulSlot> slots_;
+    std::vector<StatefulSlot> ckpt_slots_;
+    std::vector<int> ckpt_len_;
     std::vector<bool> ckpt_valid_;
 };
 
@@ -337,18 +362,25 @@ struct StatefulWorker {
     std::atomic<int> shrink_on_next_hello_chunk{0};
     std::atomic<int> shrink_on_next_hello_ctx{0};
     std::atomic<int> max_seen_chunk{0};
+    std::atomic<int> restore_ckpt_hits{0};
     std::atomic<bool> stop{false};
     std::atomic<int> bound_port{0};
     std::vector<StatefulSlot> slots;
+    std::vector<StatefulSlot> ckpt_slots;
+    std::vector<int> ckpt_len;
+    std::vector<bool> ckpt_valid;
     InkRemoteSlotGuard guard;
     std::vector<float> step_in, step_out, pf_in0, pf_in1, pf_out0, pf_out1;
     InkStageStats stats{};
     std::thread thr;
 
-    void start() {
+    void start(int requested_port = 0) {
         stop.store(false);
         bound_port.store(0);
         slots.assign(kMaxSlots, StatefulSlot{});
+        ckpt_slots.assign(kMaxSlots, StatefulSlot{});
+        ckpt_len.assign(kMaxSlots, 0);
+        ckpt_valid.assign(kMaxSlots, false);
         guard.init(kMaxSlots);
         const int max_b = 64;
         step_in.assign((size_t)kInV * max_b * kH, 0.f);
@@ -357,7 +389,7 @@ struct StatefulWorker {
         pf_in1.assign((size_t)kInV * max_b * kH, 0.f);
         pf_out0.assign((size_t)kOutV * max_b * kH, 0.f);
         pf_out1.assign((size_t)kOutV * max_b * kH, 0.f);
-        thr = std::thread([this, max_b]() {
+        thr = std::thread([this, max_b, requested_port]() {
             InkStageBuffers buf{};
             buf.step_in = step_in.data(); buf.step_out = step_out.data();
             buf.step_in_floats = step_in.size(); buf.step_out_floats = step_out.size();
@@ -435,29 +467,50 @@ struct StatefulWorker {
                     serr = "simulated worker drop on reset_slot";
                     return false;
                 }
-                if (s >= 0 && s < kMaxSlots) slots[s].reset();
+                if (s >= 0 && s < kMaxSlots) {
+                    slots[s].reset();
+                    ckpt_valid[s] = false;
+                    ckpt_len[s] = 0;
+                }
                 guard.reset_slot(s);
                 return true;
             };
-            h.save_ckpt = [&](int, int, bool, bool& ok, std::string& serr) {
+            h.save_ckpt = [&](int s, int seq_len, bool, bool& ok, std::string& serr) {
                 if (drop_on_save_ckpt.load() > 0) {
                     drop_on_save_ckpt.fetch_sub(1);
                     serr = "simulated worker drop on save_ckpt";
                     return false;
                 }
-                ok = true;
+                if (s >= 0 && s < kMaxSlots && seq_len > 0) {
+                    ckpt_slots[s] = slots[s];
+                    ckpt_len[s] = seq_len;
+                    ckpt_valid[s] = true;
+                    ok = true;
+                } else {
+                    ok = false;
+                }
                 return true;
             };
             h.restore_ckpt = [&](int s, int seq_len, bool, bool& ok, std::string&) {
-                ok = false;
-                (void)s; (void)seq_len;
+                if (s >= 0 && s < kMaxSlots && ckpt_valid[s] && ckpt_len[s] == seq_len) {
+                    slots[s] = ckpt_slots[s];
+                    guard.on_restore_ckpt(s, seq_len);
+                    restore_ckpt_hits.fetch_add(1);
+                    ok = true;
+                } else {
+                    ok = false;
+                }
                 return true;
             };
             h.disconnected = [&]() {
-                for (auto& st : slots) st.reset();
+                for (int s = 0; s < kMaxSlots; ++s) {
+                    slots[s].reset();
+                    ckpt_valid[s] = false;
+                    ckpt_len[s] = 0;
+                }
                 guard.reset_all();
             };
-            int rc = serve_ink_stage("127.0.0.1", 0, cred, h, buf, stats, &stop, &bound_port);
+            int rc = serve_ink_stage("127.0.0.1", requested_port, cred, h, buf, stats, &stop, &bound_port);
             if (bound_port.load() == 0) bound_port.store(rc == 0 ? -2 : -1);
         });
         while (bound_port.load() == 0) std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -510,7 +563,7 @@ ServeChild spawn_child(const char* exe, const std::string& hp, const std::string
     if (pid == 0) {
         dup2(p_in[0], STDIN_FILENO);
         dup2(p_out[1], STDOUT_FILENO);
-        close(p_in[0]); close(p_in[1]); close(p_out[0]); close(p_out[1]);
+        for (int fd = 3; fd < 1024; ++fd) close(fd);
         std::string par_s = std::to_string(parallel);
         std::string ctx_s = std::to_string(max_ctx);
         char* argv_c[] = {
@@ -529,14 +582,22 @@ ServeChild spawn_child(const char* exe, const std::string& hp, const std::string
     return sc;
 }
 
+bool wait_ready(ServeChild& sc) {
+    std::string line;
+    while (sc.readline(line)) {
+        if (line.rfind("READY ", 0) == 0) return true;
+    }
+    return false;
+}
+
 void run_scenario_1_active_decode_reconnect(const char* exe, const std::string& dm,
                                             std::shared_ptr<TlsCredentials> cred_w) {
     StatefulWorker wk; wk.cred = cred_w; wk.step_delay_ms.store(25); wk.start();
     CHECK(wk.bound_port.load() > 0, "S1 worker bound");
     const std::string hp = "127.0.0.1:" + std::to_string(wk.bound_port.load());
     auto sc = spawn_child(exe, hp, dm, 4, 64);
+    CHECK(wait_ready(sc), "S1 child emitted READY");
     std::string line;
-    while (sc.readline(line) && line.rfind("READY ", 0) != 0) {}
 
     std::vector<int32_t> p0 = {1, 2, 3, 4};
     auto gt0 = ground_truth(p0, 10);
@@ -551,13 +612,13 @@ void run_scenario_1_active_decode_reconnect(const char* exe, const std::string& 
                 sc.send("BGEN 1 2 temperature=0 slot_read=1 40,41,42,43");
             }
         }
-        if (line.rfind("ERR fatal", 0) == 0) { saw_fatal = true; break; }
+        if (line.rfind("ERR fatal remote stage state reset", 0) == 0) { saw_fatal = true; break; }
         if (line.rfind("BDONE 0 ", 0) == 0) break;
     }
     int rc = sc.finish();
     wk.shutdown();
 
-    CHECK(saw_fatal, "S1: active decode interrupted by worker disconnect/reconnect must emit ERR fatal");
+    CHECK(saw_fatal, "S1: active decode interrupted by worker disconnect/reconnect must emit ERR fatal remote stage state reset");
     CHECK(rc == 1, "S1: serve process exits 1 on fatal epoch abort");
     // Every token emitted BEFORE disconnect must exactly match ground truth (zero corrupted tokens!)
     CHECK(got0.size() >= 2 && got0.size() < gt0.size(), "S1: aborted mid-stream before emitting corrupted tail");
@@ -572,8 +633,8 @@ void run_scenario_2_idle_reconnect_followup(const char* exe, const std::string& 
     CHECK(wk.bound_port.load() > 0, "S2 worker bound");
     const std::string hp = "127.0.0.1:" + std::to_string(wk.bound_port.load());
     auto sc = spawn_child(exe, hp, dm, 4, 64);
+    CHECK(wait_ready(sc), "S2 child emitted READY");
     std::string line;
-    while (sc.readline(line) && line.rfind("READY ", 0) != 0) {}
 
     // Turn 1 on slot 2 populates cached_prefix = [1,2,3,4,T0]
     std::vector<int32_t> p1 = {1, 2, 3, 4};
@@ -623,8 +684,8 @@ void run_scenario_3_narrow_window_save_ckpt(const char* exe, const std::string& 
     CHECK(wk.bound_port.load() > 0, "S3 worker bound");
     const std::string hp = "127.0.0.1:" + std::to_string(wk.bound_port.load());
     auto sc = spawn_child(exe, hp, dm, 2, 64);
+    CHECK(wait_ready(sc), "S3 child emitted READY");
     std::string line;
-    while (sc.readline(line) && line.rfind("READY ", 0) != 0) {}
 
     std::vector<int32_t> p(20);
     for (int i = 0; i < 20; ++i) p[i] = 20 + i;
@@ -633,13 +694,13 @@ void run_scenario_3_narrow_window_save_ckpt(const char* exe, const std::string& 
     bool saw_fatal = false;
     while (sc.readline(line)) {
         if (line.rfind("T ", 0) == 0) got.push_back(std::atoi(line.c_str() + 2));
-        if (line.rfind("ERR fatal", 0) == 0) { saw_fatal = true; break; }
+        if (line.rfind("ERR fatal remote stage state reset", 0) == 0) { saw_fatal = true; break; }
         if (line.rfind("DONE ", 0) == 0) break;
     }
     int rc = sc.finish();
     wk.shutdown();
 
-    CHECK(saw_fatal, "S3: disconnect on save_prompt_checkpoint must emit ERR fatal before decode");
+    CHECK(saw_fatal, "S3: disconnect on save_prompt_checkpoint must emit ERR fatal remote stage state reset before decode");
     CHECK(rc == 1, "S3: serve exits 1");
     CHECK(got.empty(), "S3: zero corrupted decode tokens emitted");
 }
@@ -650,8 +711,8 @@ void run_scenario_4_atomic_kv_cap(const char* exe, const std::string& dm,
     CHECK(wk.bound_port.load() > 0, "S4 worker bound");
     const std::string hp = "127.0.0.1:" + std::to_string(wk.bound_port.load());
     auto sc = spawn_child(exe, hp, dm, 4, 64);
+    CHECK(wait_ready(sc), "S4 child emitted READY");
     std::string line;
-    while (sc.readline(line) && line.rfind("READY ", 0) != 0) {}
 
     std::vector<int32_t> p0 = {5, 6, 7, 8};
     auto gt0 = ground_truth(p0, 8);
@@ -694,8 +755,8 @@ void run_scenario_5_reconnect_renegotiate_limits(const char* exe, const std::str
     CHECK(wk.bound_port.load() > 0, "S5 worker bound");
     const std::string hp = "127.0.0.1:" + std::to_string(wk.bound_port.load());
     auto sc = spawn_child(exe, hp, dm, 4, 64);
+    CHECK(wait_ready(sc), "S5 child emitted READY");
     std::string line;
-    while (sc.readline(line) && line.rfind("READY ", 0) != 0) {}
 
     // Idle disconnect where restarted worker advertises smaller chunk=4 and max_ctx=12
     wk.shrink_on_next_hello_chunk.store(4);
@@ -730,6 +791,157 @@ void run_scenario_5_reconnect_renegotiate_limits(const char* exe, const std::str
     CHECK(wk.max_seen_chunk.load() > 0 && wk.max_seen_chunk.load() <= 4,
           "S5: prefill respected re-negotiated micro_chunk=4");
     CHECK(got_ok == gt_ok, "S5: 8-token prompt matches ground truth after limit re-negotiation");
+}
+
+void run_scenario_7_checkpoint_restore_followup(const char* exe, const std::string& dm,
+                                                std::shared_ptr<TlsCredentials> cred_w) {
+    StatefulWorker wk; wk.cred = cred_w; wk.start();
+    CHECK(wk.bound_port.load() > 0, "S7 worker bound");
+    const std::string hp = "127.0.0.1:" + std::to_string(wk.bound_port.load());
+    auto sc = spawn_child(exe, hp, dm, 2, 64);
+    CHECK(wait_ready(sc), "S7 child emitted READY");
+    std::string line;
+
+    // Turn 1: prompt len=20 (>=16) triggers save_prompt_checkpoint at ckpt_at=19, then generates 4 tokens.
+    std::vector<int32_t> p1(20);
+    for (int i = 0; i < 20; ++i) p1[i] = 20 + i;
+    auto gt1 = ground_truth(p1, 4);
+    sc.send("GEN 4 temperature=0 " + join_ids(p1));
+    std::vector<int32_t> got1;
+    while (sc.readline(line)) {
+        if (line.rfind("T ", 0) == 0) got1.push_back(std::atoi(line.c_str() + 2));
+        if (line.rfind("DONE ", 0) == 0) break;
+    }
+    CHECK(got1 == gt1, "S7: Turn 1 matches ground truth");
+
+    // Turn 2: same 19-token prefix, DIFFERENT token at index 19 (simulating stripped thinking / branch edit).
+    // full_match == 0 (cached_prefix has len 23 with p1[19]), ckpt_match == 19 -> MUST restore_prompt_checkpoint
+    // and rewind Worker InkRemoteSlotGuard to 19 without SLOT_POS_MISMATCH!
+    std::vector<int32_t> p2(p1.begin(), p1.begin() + 19);
+    p2.push_back(99); p2.push_back(101); p2.push_back(102);
+    auto gt2 = ground_truth(p2, 5);
+    sc.send("GEN 5 temperature=0 " + join_ids(p2));
+    int resume_n = -1;
+    std::vector<int32_t> got2;
+    while (sc.readline(line)) {
+        if (line.rfind("RESUME ", 0) == 0) resume_n = std::atoi(line.c_str() + 7);
+        if (line.rfind("T ", 0) == 0) got2.push_back(std::atoi(line.c_str() + 2));
+        if (line.rfind("DONE ", 0) == 0) break;
+    }
+    sc.send("QUIT");
+    int rc = sc.finish();
+    const int ckpt_hits = wk.restore_ckpt_hits.load();
+    wk.shutdown();
+
+    CHECK(rc == 0, "S7: clean QUIT exit 0");
+    CHECK(resume_n == 19, "S7: Turn 2 resumed exact 19-token prompt checkpoint");
+    CHECK(ckpt_hits == 1, "S7: Worker restore_ckpt handler executed with InkRemoteSlotGuard ON");
+    CHECK(got2 == gt2, "S7: Turn 2 after checkpoint restore matches solo ground truth 100%");
+}
+
+void run_scenario_8_normal_multiturn_full_match(const char* exe, const std::string& dm,
+                                                std::shared_ptr<TlsCredentials> cred_w) {
+    StatefulWorker wk; wk.cred = cred_w; wk.start();
+    CHECK(wk.bound_port.load() > 0, "S8 worker bound");
+    const std::string hp = "127.0.0.1:" + std::to_string(wk.bound_port.load());
+    auto sc = spawn_child(exe, hp, dm, 2, 64);
+    CHECK(wait_ready(sc), "S8 child emitted READY");
+    std::string line;
+
+    // 3-turn normal follow-up on slot 0 using full_match RESUME with InkRemoteSlotGuard enabled.
+    std::vector<int32_t> p1 = {5, 6, 7, 8, 9};
+    auto gt1 = ground_truth(p1, 3);
+    sc.send("GEN 3 temperature=0 " + join_ids(p1));
+    std::vector<int32_t> got1;
+    while (sc.readline(line)) {
+        if (line.rfind("T ", 0) == 0) got1.push_back(std::atoi(line.c_str() + 2));
+        if (line.rfind("DONE ", 0) == 0) break;
+    }
+    CHECK(got1 == gt1, "S8: Turn 1 matches ground truth");
+
+    // Note: cached_prefix after Turn 1 is p1 + gt1[0..1] (len 7; final emitted token gt1[2] was not fed back yet).
+    std::vector<int32_t> p2 = p1;
+    p2.insert(p2.end(), gt1.begin(), gt1.end());
+    p2.push_back(70); p2.push_back(71);
+    auto gt2 = ground_truth(p2, 3);
+    sc.send("GEN 3 temperature=0 " + join_ids(p2));
+    int res2 = -1;
+    std::vector<int32_t> got2;
+    while (sc.readline(line)) {
+        if (line.rfind("RESUME ", 0) == 0) res2 = std::atoi(line.c_str() + 7);
+        if (line.rfind("T ", 0) == 0) got2.push_back(std::atoi(line.c_str() + 2));
+        if (line.rfind("DONE ", 0) == 0) break;
+    }
+    CHECK(res2 == 7, "S8: Turn 2 full_match RESUME 7 with SlotGuard ON");
+    CHECK(got2 == gt2, "S8: Turn 2 matches ground truth");
+
+    std::vector<int32_t> p3 = p2;
+    p3.insert(p3.end(), gt2.begin(), gt2.end());
+    p3.push_back(80);
+    auto gt3 = ground_truth(p3, 4);
+    sc.send("GEN 4 temperature=0 " + join_ids(p3));
+    int res3 = -1;
+    std::vector<int32_t> got3;
+    while (sc.readline(line)) {
+        if (line.rfind("RESUME ", 0) == 0) res3 = std::atoi(line.c_str() + 7);
+        if (line.rfind("T ", 0) == 0) got3.push_back(std::atoi(line.c_str() + 2));
+        if (line.rfind("DONE ", 0) == 0) break;
+    }
+    sc.send("QUIT");
+    int rc = sc.finish();
+    wk.shutdown();
+
+    CHECK(rc == 0, "S8: clean QUIT exit 0");
+    CHECK(res3 == 12, "S8: Turn 3 full_match RESUME 12 with SlotGuard ON");
+    CHECK(got3 == gt3, "S8: Turn 3 matches ground truth");
+}
+
+void run_scenario_9_idle_silent_restart_full_match(const char* exe, const std::string& dm,
+                                                   std::shared_ptr<TlsCredentials> cred_w) {
+    StatefulWorker wk; wk.cred = cred_w; wk.start();
+    const int port = wk.bound_port.load();
+    CHECK(port > 0, "S9 worker bound");
+    const std::string hp = "127.0.0.1:" + std::to_string(port);
+    auto sc = spawn_child(exe, hp, dm, 4, 64);
+    CHECK(wait_ready(sc), "S9 child emitted READY");
+    std::string line;
+
+    // Turn 1 on slot 2 populates cached_prefix = [1,2,3,4,T0]
+    std::vector<int32_t> p1 = {1, 2, 3, 4};
+    auto gt1 = ground_truth(p1, 2);
+    sc.send("BGEN 2 2 temperature=0 slot_read=1 1,2,3,4");
+    std::vector<int32_t> got1;
+    while (sc.readline(line)) {
+        if (line.rfind("BT 2 ", 0) == 0) got1.push_back(std::atoi(line.c_str() + 5));
+        if (line.rfind("BDONE 2 ", 0) == 0) break;
+    }
+    CHECK(got1 == gt1, "S9: Turn 1 matches ground truth");
+
+    // Silently shut down and restart worker on the SAME port while Main is completely idle!
+    wk.shutdown();
+    wk.start(port);
+    CHECK(wk.bound_port.load() == port, "S9 worker rebound same port");
+
+    // Immediately send a full_match follow-up on slot 2 (NO preceding reset_slot on any other slot!).
+    // check_connection_alive() Ping detects the dead socket inside prepare_req, wipes prefix, reconnects,
+    // and serves Turn 2 accurately while keeping Main alive!
+    std::vector<int32_t> p2 = {1, 2, 3, 4, gt1[0], 7, 8};
+    auto gt2 = ground_truth(p2, 4);
+    sc.send("BGEN 2 4 temperature=0 slot_read=1 " + join_ids(p2));
+    bool saw_resume = false;
+    std::vector<int32_t> got2;
+    while (sc.readline(line)) {
+        if (line.rfind("RESUME ", 0) == 0) saw_resume = true;
+        if (line.rfind("BT 2 ", 0) == 0) got2.push_back(std::atoi(line.c_str() + 5));
+        if (line.rfind("BDONE 2 ", 0) == 0) break;
+    }
+    sc.send("QUIT");
+    int rc = sc.finish();
+    wk.shutdown();
+
+    CHECK(rc == 0, "S9: Main stayed alive and exited 0 on QUIT after silent idle worker restart");
+    CHECK(!saw_resume, "S9: liveness Ping invalidated stale cached_prefix (no RESUME)");
+    CHECK(got2 == gt2, "S9: direct full_match follow-up after silent idle restart matches ground truth 100%");
 }
 #endif
 
@@ -780,6 +992,7 @@ void run_scenario_6_worker_slot_guard_over_tls(const std::string& dm, std::share
 
 int main(int argc, char** argv) {
 #ifndef _WIN32
+    std::signal(SIGPIPE, SIG_IGN);
     if (argc >= 6 && std::string(argv[1]) == "--serve-child") {
         std::string hp = argv[2], tls_dir = argv[3];
         int par = std::atoi(argv[4]), ctx = std::atoi(argv[5]);
@@ -809,7 +1022,14 @@ int main(int argc, char** argv) {
     }
 
     namespace fs = std::filesystem;
-    const fs::path tmp = fs::temp_directory_path() / ("ink_remote_serve_test_" + std::to_string(std::rand()));
+    const auto uniq = std::chrono::steady_clock::now().time_since_epoch().count();
+#ifndef _WIN32
+    const long pid_tag = (long) getpid();
+#else
+    const long pid_tag = 0;
+#endif
+    const fs::path tmp = fs::temp_directory_path() /
+                         ("ink_remote_serve_test_" + std::to_string(pid_tag) + "_" + std::to_string(uniq));
     fs::remove_all(tmp);
     const fs::path dm = tmp / "main", dw = tmp / "wk";
     std::string fpm, fpw, err;
@@ -831,6 +1051,9 @@ int main(int argc, char** argv) {
     run_scenario_3_narrow_window_save_ckpt(argv[0], dm.string(), cred_w);
     run_scenario_4_atomic_kv_cap(argv[0], dm.string(), cred_w);
     run_scenario_5_reconnect_renegotiate_limits(argv[0], dm.string(), cred_w);
+    run_scenario_7_checkpoint_restore_followup(argv[0], dm.string(), cred_w);
+    run_scenario_8_normal_multiturn_full_match(argv[0], dm.string(), cred_w);
+    run_scenario_9_idle_silent_restart_full_match(argv[0], dm.string(), cred_w);
 #endif
     run_scenario_6_worker_slot_guard_over_tls(dm.string(), cred_w);
 
@@ -839,6 +1062,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "ink_remote_serve_test: %d FAILED\n", g_fail);
         return 1;
     }
-    std::printf("ink_remote_serve_test: PASS (6/6: active-decode epoch abort, idle-reconnect prefix wipe, save_ckpt narrow window, atomic EnsureKvCap, limit re-negotiation, worker SLOT_POS_MISMATCH guard)\n");
+#ifndef _WIN32
+    std::printf("ink_remote_serve_test: PASS (9/9: active-decode epoch abort, idle-reconnect prefix wipe, save_ckpt narrow window, atomic EnsureKvCap, limit re-negotiation, worker SLOT_POS_MISMATCH guard, checkpoint restore follow-up, normal 3-turn full_match, silent idle restart full_match)\n");
+#else
+    std::printf("ink_remote_serve_test: PASS (1/1: worker SLOT_POS_MISMATCH guard; POSIX fork scenarios skipped on Windows)\n");
+#endif
     return 0;
 }

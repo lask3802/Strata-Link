@@ -769,6 +769,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         // Because prompt_ckpt_prefix is saved at prompt_len - 1 before generation, BOTH multi-turn follow-ups
         // (even if hidden thinking or stop tokens differed) AND exact repeats reuse the full prior prompt!
         int reuse = 0;
+        bool used_ckpt_rpc = false;
         if (pg.images.empty()) {
             int full_match = 0;
             if (!rq.cached_prefix.empty() && static_cast<int>(rq.cached_prefix.size()) < rq.prompt_len) {
@@ -792,6 +793,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             if (shared_match > full_match && shared_match > ckpt_match &&
                 backend.restore_shared_checkpoint(rq.slot, shared_match)) {
                 reuse = shared_match;
+                used_ckpt_rpc = true;
                 rq.cached_prefix = rq.shared_prefix;
                 // The next branch overwrites global KV after the shared boundary.
                 rq.prompt_ckpt_prefix.clear();
@@ -799,15 +801,20 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 reuse = full_match;
             } else if (ckpt_match > 0 && backend.restore_prompt_checkpoint(rq.slot, ckpt_match)) {
                 reuse = ckpt_match;
+                used_ckpt_rpc = true;
                 rq.cached_prefix = rq.prompt_ckpt_prefix;
             } else if (shared_match > 0 && shared_match > full_match &&
                        backend.restore_shared_checkpoint(rq.slot, shared_match)) {
                 reuse = shared_match;
+                used_ckpt_rpc = true;
                 rq.cached_prefix = rq.shared_prefix;
                 rq.prompt_ckpt_prefix.clear();
             } else if (full_match > 0) {
                 reuse = full_match;
             }
+        }
+        if (reuse > 0 && !used_ckpt_rpc && !backend.check_connection_alive()) {
+            reuse = 0;
         }
         if (backend.state_epoch() != last_state_epoch) {
             reuse = 0;
