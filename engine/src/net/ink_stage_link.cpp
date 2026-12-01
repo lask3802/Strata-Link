@@ -1500,7 +1500,7 @@ int serve_ink_stage(const std::string& bind_addr, int port,
     freeaddrinfo(res);
     if (lfd == kNoSock) {
         std::fprintf(stderr, "strata ink stage worker: listen on %s:%d failed: %s\n",
-                     bind_addr.empty() ? "*" : bind_addr.c_str(), port, sock_errstr(last_err));
+                     bind_addr.empty() ? "*" : bind_addr.c_str(), port, sock_errstr(last_err).c_str());
         return 1;
     }
 

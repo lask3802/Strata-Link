@@ -10,6 +10,7 @@
 #include "ink_dspark.cuh"
 #include "ink_rtx5090_bspec.cuh"
 #include "ink_runner.cuh"
+#include "ink_remote_backend.cuh"
 #include "ink_5090_draft_policy.cuh"
 #include "ink_spec.cuh"
 #include "ink_topk.cuh"
@@ -138,6 +139,9 @@ struct VramPlanIn {
     bool compact_gguf = false;  // a GGUF with the compact trunk (GSQ-RCO file): on a card of 13 GB or less the prefill chunk is 256 so that every expert fits (the plan with 512 left 212 on the host)
     const strata::ink::Sm120Cfg* sm120 = nullptr;
     const strata::ink::InkRtx5060TiCfg* c5060 = nullptr;
+    int n_swa_visits = 40;
+    int n_glob_visits = 8;
+    int n_total_visits = 48;
 };
 
 struct VramPlan {
@@ -203,9 +207,9 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
             : ((in.kv_offload_mode == 0 && in.total_vram <= (13ull << 30))
                 ? std::min(std::max(256, opts.max_ctx), 2048)
                 : std::max(256, std::min(std::max(256, opts.max_ctx), (in.max_slots == 1) ? 8192 : 4096)));
-    p.min_kv_bytes = (p.c64_host_kv ? 0ull : (size_t)40 * in.max_slots * p.swa_r * p.per_visit_pos)
-                   + (size_t)strata::ink::kInkVisits * in.max_slots * 3 * strata::ink::kInkSconvCh * 4
-                   + (size_t)8 * in.max_slots * p.init_glob * p.per_visit_pos;
+    p.min_kv_bytes = (p.c64_host_kv ? 0ull : (size_t)in.n_swa_visits * in.max_slots * p.swa_r * p.per_visit_pos)
+                   + (size_t)in.n_total_visits * in.max_slots * 3 * strata::ink::kInkSconvCh * 4
+                   + (size_t)in.n_glob_visits * in.max_slots * p.init_glob * p.per_visit_pos;
     // Include O(1) prefill ws (~114 MiB) + DSpark (~224 MiB when enabled) + activation ws (WDDM floor added inside loader!)
     // Note: unembed_screen (441 MiB) is allocated INSIDE load_from_model_file BEFORE expert packing.
     p.dspark_pad = in.build_screen ? (opt5060.pack ? (540ull << 20) : (224ull << 20)) : 0ull;
@@ -290,7 +294,7 @@ static int plan_prefill_chunk(const VramPlanIn& in, const VramPlan& p, bool all_
         if (!(auto_env && std::atoi(auto_env) == 0)) {
             // the K/V still to be allocated for every slot to reach the context stays free of the chunk's working memory (kv offload on: it is host RAM)
             const double kv_grow_mib = (in.kv_offload_mode == 1) ? 0.0
-                : (double)8 * in.max_slots * std::max(0, std::max(256, opts.max_ctx) - p.init_glob) * (double)p.per_visit_pos / 1048576.0;
+                : (double)in.n_glob_visits * in.max_slots * std::max(0, std::max(256, opts.max_ctx) - p.init_glob) * (double)p.per_visit_pos / 1048576.0;
             chunk_try = std::max(chunk_try, strata::core::ink_auto_chunk(led_loaded, in.max_slots, kv_grow_mib));
             const auto& s120 = *in.sm120;
             if (s120.fast && s120.c1_chunk_big > 0 && in.max_slots == 1 && (led_loaded - kv_grow_mib) >= (double)s120.c1_chunk_big_headroom_mib) {
@@ -308,6 +312,8 @@ public:
     ~InkCudaBackend() override { cleanup(); }
 
     const char* backend_name() const noexcept override {
+        if (remote_.role == strata::ink::InkRemoteRole::Worker) return "cuda-remote-worker";
+        if (remote_.role == strata::ink::InkRemoteRole::Main) return "cuda-remote";
         return model_.ls_active ? "cuda-ls" : (model_.ep2_active ? "cuda-ep2" : "cuda");
     }
 
@@ -427,6 +433,31 @@ public:
         spec_cfg_.beam = std::max(1, std::min(8, spec_cfg_.beam));
         spec_cfg_.log = std::getenv("STRATA_INK_SPEC_LOG") != nullptr;
         cleanup();
+        const bool want_remote_main = !opts.remote_stage.empty();
+        const bool want_remote_wk   = opts.stage_worker_port > 0;
+        if (want_remote_main && want_remote_wk) {
+            err = "--remote-stage and --stage-worker cannot be used together";
+            return false;
+        }
+        if (want_remote_main || want_remote_wk) {
+            if (!strata::net::ink_stage_range_valid(opts.stage_begin, opts.stage_end, mf.m.c.core_start, mf.m.c.core_end, mf.m.c.n_phys)) {
+                err = "invalid remote stage range [" + std::to_string(opts.stage_begin) + "," + std::to_string(opts.stage_end) +
+                      "): must enclose core [" + std::to_string(mf.m.c.core_start) + "," + std::to_string(mf.m.c.core_end) + ")";
+                return false;
+            }
+            remote_.role = want_remote_wk ? strata::ink::InkRemoteRole::Worker : strata::ink::InkRemoteRole::Main;
+            remote_.stage_begin = opts.stage_begin;
+            remote_.stage_end = opts.stage_end;
+            remote_.remote_addr = opts.remote_stage;
+            remote_.worker_port = opts.stage_worker_port;
+            remote_.stage_bind = opts.stage_bind;
+            remote_.tls_dir = opts.stage_tls_dir;
+            remote_.pack_hash = mf.pack_hash();
+            model_.configure_remote(remote_.role, remote_.stage_begin, remote_.stage_end);
+        } else {
+            remote_.role = strata::ink::InkRemoteRole::None;
+            model_.configure_remote(strata::ink::InkRemoteRole::None, 6, 18);
+        }
         int n_dev = 0;
         cudaError_t ce = cudaGetDeviceCount(&n_dev);
         if (ce != cudaSuccess || n_dev <= 0) {
@@ -513,11 +544,23 @@ public:
         plan_in.compact_gguf = mf.m.embed_host_tail && !(std::getenv("STRATA_INK_GGUF_CHUNK256") && std::getenv("STRATA_INK_GGUF_CHUNK256")[0] == '0');
         plan_in.sm120 = &strata::ink::sm120_cfg(gpu_id_);
         plan_in.c5060 = &strata::ink::ink_rtx5060ti_cfg(gpu_id_);
+        if (remote_.role != strata::ink::InkRemoteRole::None) {
+            plan_in.build_screen = false;
+            int nsw = 0, ngl = 0;
+            for (int v = 0; v < strata::ink::kInkVisits; ++v) {
+                if (!model_.own_visit[v]) continue;
+                const int ip = strata::ink::ink_visit_phys(v);
+                if (mf.m.c.is_swa[ip]) ++nsw; else ++ngl;
+            }
+            plan_in.n_swa_visits = nsw;
+            plan_in.n_glob_visits = ngl;
+            plan_in.n_total_visits = nsw + ngl;
+        }
         // RESIDENCY FIRST (strata/core/ink_draft_rule.hpp): DFlash 2 as the DEFAULT drafter is not loaded when its weights and rings would move the model from full residency to a hybrid
         // load, or cut the expert tier by 10% or more. The two plans (with and without the drafter) are compared against the free VRAM, the trunk and the expert section the loader will see.
         // `--draft on`, STRATA_INK_DFLASH2_FORCE=1 and STRATA_INK_DRAFTER=dflash2 ask for it by name and are never vetoed. The COMPACT path has its own accounting (its precheck) and is skipped.
         auto plan_for = [&](bool veto) {
-            strata::ink::df2_residency_veto() = veto;
+            strata::ink::df2_residency_veto() = veto || (remote_.role != strata::ink::InkRemoteRole::None);
             plan_in.build_screen = (opts.enable_dspark && ((mf.m.dspark.present && strata::ink::df2_dspark_selected()) || strata::ink::df2_replaces_dspark(mf.path))) || strata::ink::ink_head_screen_wanted(gpu_id_);
             return plan_vram_reserve(plan_in);
         };
@@ -759,7 +802,19 @@ public:
         }
         const double led_runner = free_mib();
 
-        if (opts.enable_dspark && model_.man.has_dspark && !model_.ls_active) {
+        if (remote_.role == strata::ink::InkRemoteRole::Main) {
+            if (!remote_.connect_main(model_, *runner_, max_slots_, eff_max_ctx_, (int)kv_dtype_, err)) {
+                return false;
+            }
+            int pipe_batch = std::max(remote_.micro_chunk, std::min(8192, remote_.micro_chunk * 8));
+            if (const char* pe = std::getenv("STRATA_INK_PIPE_BATCH"); pe && *pe) {
+                const int pv = std::atoi(pe);
+                if (pv > 0) pipe_batch = std::max(remote_.micro_chunk, pv);
+            }
+            eff_chunk_run_ = pipe_batch;
+        }
+
+        if (opts.enable_dspark && model_.man.has_dspark && !model_.ls_active && remote_.role == strata::ink::InkRemoteRole::None) {
             strata::ink::df2_model_path() = mf.path;   // where DFlash 2 looks for its sidecar weights (STRATA_INK_DRAFTER=dflash2)
             dspark_ = std::make_unique<strata::ink::InkDSpark>(*runner_);
             dspark_->adapt.on = strata::ink::sm120_cfg(gpu_id_).spec_adapt && !strata::ink::rtx5090::exact_mode_on();   // fast only; the exact form keeps the static window model
@@ -790,7 +845,7 @@ public:
         runner_->pick_cold_lane();   // STRATA_INK_EXACT unset: time the CPU lane and the copy-in lane for the cold experts once, keep the faster
 
         // Allocate snapshot buffer (3.83 MB) + selected hidden gather buffers
-        if (!model_.ls_active) {
+        if (!model_.ls_active && remote_.role == strata::ink::InkRemoteRole::None) {
             d_sconv_snap_ = strata::ink::dalloc<float>((size_t)strata::ink::kInkVisits * 3 * strata::ink::kInkSconvCh);
         }
         d_h_sel_      = strata::ink::dalloc<float>((size_t)runner_->max_batch * strata::ink::kInkHidden);
@@ -834,6 +889,12 @@ public:
     void reset_slot(int slot) override {
         if (!initialized_ || slot < 0 || slot >= max_slots_) return;
         runner_->reset_slot(slot);
+        if (remote_.role == strata::ink::InkRemoteRole::Main && remote_.client.connected()) {
+            std::string rerr;
+            if (!remote_.client.reset_slot(slot, rerr)) {
+                std::fprintf(stderr, "[InkRemote] reset_slot(%d) failed: %s\n", slot, rerr.c_str());
+            }
+        }
         snap_active_[slot] = false;
         if (slot < (int)prompt_ckpts_.size()) prompt_ckpts_[slot].valid = false;
         if (slot < (int)shared_ckpts_.size()) shared_ckpts_[slot].valid = false;
@@ -851,7 +912,7 @@ public:
         return restore_checkpoint(slot, seq_len, false);
     }
     bool supports_shared_checkpoint() const override {
-        return initialized_ && (model_.ls_active || d_sconv_snap_ != nullptr) && max_slots_ <= 8;   // (a layer split: the per-stage copies of save_checkpoint)
+        return initialized_ && (model_.ls_active || remote_.role != strata::ink::InkRemoteRole::None || d_sconv_snap_ != nullptr) && max_slots_ <= 8;   // (a layer split: the per-stage copies of save_checkpoint)
     }
     bool save_shared_checkpoint(int slot, int seq_len) override {
         return save_checkpoint(slot, seq_len, true);
@@ -883,6 +944,7 @@ public:
         constexpr int c_off[4] = {0, strata::ink::kInkKVDim, 2 * strata::ink::kInkKVDim, 2 * strata::ink::kInkKVDim + strata::ink::kInkHidden};
         constexpr int c_len[4] = {strata::ink::kInkKVDim, strata::ink::kInkKVDim, strata::ink::kInkHidden, strata::ink::kInkHidden};
         for (int v = 0; v < strata::ink::kInkVisits; ++v) {
+            if (remote_.role != strata::ink::InkRemoteRole::None && !model_.own_visit[v]) continue;
             cudaStream_t vs = visit_stream(v);
             for (int g = 0; g < 4; ++g) {
                 float* dev = runner_->d_sconv_pool[v] + (size_t)c_off[g] * 3 * runner_->max_slots + (size_t)slot * 3 * c_len[g];
@@ -894,7 +956,7 @@ public:
     }
 
     bool save_checkpoint(int slot, int seq_len, bool shared) {
-        if (!initialized_ || slot < 0 || slot >= max_slots_ || (!model_.ls_active && !d_sconv_snap_)) return false;
+        if (!initialized_ || slot < 0 || slot >= max_slots_ || (!model_.ls_active && remote_.role == strata::ink::InkRemoteRole::None && !d_sconv_snap_)) return false;
         if (seq_len <= 0 || max_slots_ > 8) return false;
         auto& ck = (shared ? shared_ckpts_ : prompt_ckpts_)[slot];
         ck.valid = false;
@@ -903,7 +965,7 @@ public:
         // 1. Copy 48-visit ShortConv state via d_sconv_snap_ -> host RAM (3.83 MB)
         const size_t sc_elems = (size_t)strata::ink::kInkVisits * 3 * strata::ink::kInkSconvCh;
         ck.sconv.resize(sc_elems);
-        if (model_.ls_active) {
+        if (model_.ls_active || remote_.role != strata::ink::InkRemoteRole::None) {
             ls_sconv_io(slot, ck.sconv.data(), true);
         } else {
             strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
@@ -919,6 +981,7 @@ public:
         {   // one allocation per array (the copies below are asynchronous into page-locked memory: the vectors must not move while they run)
             size_t nk = 0, nv = 0, nks = 0, nvs = 0;
             for (int v = 0; v < strata::ink::kInkVisits; ++v) {
+                if (remote_.role != strata::ink::InkRemoteRole::None && !model_.own_visit[v]) continue;
                 const auto& kv = runner_->kv_desc[v];
                 if (!kv.is_swa) continue;
                 if (kv.kv_fmt == 0) {
@@ -935,6 +998,7 @@ public:
             ck.swa_k.reserve(nk); ck.swa_v.reserve(nv); ck.swa_ksc.reserve(nks); ck.swa_vsc.reserve(nvs);
         }
         for (int v = 0; v < strata::ink::kInkVisits; ++v) {
+            if (remote_.role != strata::ink::InkRemoteRole::None && !model_.own_visit[v]) continue;
             const auto& kv = runner_->kv_desc[v];
             if (!kv.is_swa) continue;
             cudaStream_t vs = visit_stream(v);
@@ -1006,12 +1070,16 @@ public:
             ck.has_dspark = true;
         }
         ckpt_sync();
+        if (remote_.role == strata::ink::InkRemoteRole::Main && remote_.client.connected()) {
+            bool wk_ok = false; std::string rerr;
+            if (!remote_.client.save_ckpt(slot, seq_len, shared, wk_ok, rerr) || !wk_ok) return false;
+        }
         ck.valid = true;
         return true;
     }
 
     bool restore_checkpoint(int slot, int seq_len, bool shared) {
-        if (!initialized_ || slot < 0 || slot >= max_slots_ || (!model_.ls_active && !d_sconv_snap_)) return false;
+        if (!initialized_ || slot < 0 || slot >= max_slots_ || (!model_.ls_active && remote_.role == strata::ink::InkRemoteRole::None && !d_sconv_snap_)) return false;
         const auto& ckpts = shared ? shared_ckpts_ : prompt_ckpts_;
         if (slot >= (int)ckpts.size()) return false;
         const auto& ck = ckpts[slot];
@@ -1020,7 +1088,7 @@ public:
         if (slot == 0) tree_snap_ready_ = false;
         // 1. Restore ShortConv state
         const size_t sc_elems = (size_t)strata::ink::kInkVisits * 3 * strata::ink::kInkSconvCh;
-        if (model_.ls_active) {
+        if (model_.ls_active || remote_.role != strata::ink::InkRemoteRole::None) {
             ckpt_sync();                                // (the stage streams are idle: this request's read has not started)
             ls_sconv_io(slot, const_cast<float*>(ck.sconv.data()), false);
         } else {
@@ -1033,6 +1101,7 @@ public:
         const int start_pos = ck.swa_start;
         const int n_pos = ck.swa_len;
         for (int v = 0; v < strata::ink::kInkVisits; ++v) {
+            if (remote_.role != strata::ink::InkRemoteRole::None && !model_.own_visit[v]) continue;
             const auto& kv = runner_->kv_desc[v];
             if (!kv.is_swa) continue;
             cudaStream_t vs = visit_stream(v);
@@ -1095,6 +1164,10 @@ public:
             if (dspark_ && dspark_->df2) dspark_->df2->reset_slot(0, seq_len);   // DFlash 2: the ring is rebuilt from the next ingest on
         }
         ckpt_sync();
+        if (remote_.role == strata::ink::InkRemoteRole::Main && remote_.client.connected()) {
+            bool wk_ok = false; std::string rerr;
+            if (!remote_.client.restore_ckpt(slot, seq_len, shared, wk_ok, rerr) || !wk_ok) return false;
+        }
         return true;
     }
 
@@ -1583,6 +1656,88 @@ public:
             int s = batch.slot_ids[i];
             if (by_slot.find(s) == by_slot.end()) slot_order.push_back(s);
             by_slot[s].push_back(i);
+        }
+
+        // Remote Main execution path (Prelude on Main -> TLS 1.3 Worker [B,E) -> Coda+Head on Main)
+        if (remote_.role == strata::ink::InkRemoteRole::Main) {
+            auto build_chunks = [&](int slot, const std::vector<int>& idxs, std::vector<strata::ink::InkRemoteChunk>& out) {
+                const int total_m = (int)idxs.size();
+                int off = 0;
+                while (off < total_m) {
+                    const int M = std::min(total_m - off, remote_.micro_chunk);
+                    strata::ink::InkRemoteChunk ch;
+                    ch.slot = slot;
+                    ch.p0 = batch.pos[idxs[off]];
+                    ch.max_pos_hint = max_pos_req + 1;
+                    ch.want_taps = (taps_out != nullptr);
+                    ch.toks.resize(M);
+                    ch.is_img.assign(M, 0);
+                    for (int k = 0; k < M; ++k) {
+                        const int oi = idxs[off + k];
+                        ch.toks[k] = batch.token_ids[oi];
+                        if (batch.img_embeds && oi < (int)batch.img_embed_idx.size() && batch.img_embed_idx[oi] >= 0) {
+                            ch.is_img[k] = 1;
+                            ch.any_img = true;
+                        }
+                        if (out_row[oi] >= 0) { ch.loc_idx.push_back(k); ch.dst_rows.push_back(out_row[oi]); }
+                    }
+                    if (ch.any_img) {
+                        ch.img_flat.assign((size_t)M * strata::ink::kInkHidden, 0.0f);
+                        for (int k = 0; k < M; ++k) {
+                            if (ch.is_img[k]) {
+                                const int img_r = batch.img_embed_idx[idxs[off + k]];
+                                std::memcpy(ch.img_flat.data() + (size_t)k * strata::ink::kInkHidden,
+                                            batch.img_embeds + (size_t)img_r * strata::ink::kInkHidden,
+                                            strata::ink::kInkHidden * sizeof(float));
+                            }
+                        }
+                    }
+                    if (taps_out) ch.orig_idxs.assign(idxs.begin() + off, idxs.begin() + off + M);
+                    out.push_back(std::move(ch));
+                    off += M;
+                }
+            };
+            if (slot_order.size() == 1) {
+                std::vector<strata::ink::InkRemoteChunk> chunks;
+                build_chunks(slot_order[0], by_slot[slot_order[0]], chunks);
+                if (!remote_.run_pipelined_chunks(*runner_, chunks, emit_selected_logits, copy_host_taps, err)) return false;
+                INK_CK(cudaStreamSynchronize(runner_->st));
+                return true;
+            }
+            std::vector<int> dec_orig;
+            std::vector<int32_t> dec_toks, dec_slots, dec_pos;
+            std::vector<int> multi_slots;
+            for (int s : slot_order) {
+                const auto& idxs = by_slot[s];
+                const bool is_img = (batch.img_embeds && idxs[0] < (int)batch.img_embed_idx.size() && batch.img_embed_idx[idxs[0]] >= 0);
+                if (idxs.size() == 1 && !is_img) {
+                    dec_orig.push_back(idxs[0]);
+                    dec_toks.push_back(batch.token_ids[idxs[0]]);
+                    dec_slots.push_back(s);
+                    dec_pos.push_back(batch.pos[idxs[0]]);
+                } else {
+                    multi_slots.push_back(s);
+                }
+            }
+            if (!dec_orig.empty()) {
+                const int B = (int)dec_orig.size();
+                runner_->has_img_step = false;
+                if (!remote_.run_sync_batched(*runner_, dec_toks.data(), dec_slots.data(), dec_pos.data(), B, taps_out != nullptr, err)) return false;
+                if (taps_out) copy_host_taps(dec_orig);
+                std::vector<int> loc_idx, dst_rows;
+                for (int k = 0; k < B; ++k) {
+                    const int oi = dec_orig[k];
+                    if (out_row[oi] >= 0) { loc_idx.push_back(k); dst_rows.push_back(out_row[oi]); }
+                }
+                emit_selected_logits(loc_idx, dst_rows);
+            }
+            if (!multi_slots.empty()) {
+                std::vector<strata::ink::InkRemoteChunk> chunks;
+                for (int s : multi_slots) build_chunks(s, by_slot[s], chunks);
+                if (!remote_.run_pipelined_chunks(*runner_, chunks, emit_selected_logits, copy_host_taps, err)) return false;
+            }
+            INK_CK(cudaStreamSynchronize(runner_->st));
+            return true;
         }
 
         // Fast-path A: Single slot (prefill, M=1 decode, or DSpark verify)
@@ -2646,7 +2801,21 @@ private:
         h_logits_pin_ = strata::ink::halloc_pinned<float>((size_t)h_logits_cap_ * V);
     }
 
+    int serve_remote_worker(std::string& err) override {
+        if (!initialized_ || remote_.role != strata::ink::InkRemoteRole::Worker) {
+            err = "backend was not initialized in --stage-worker mode";
+            return 1;
+        }
+        return remote_.serve_worker(
+            model_, *runner_, max_slots_, eff_max_ctx_, (int)kv_dtype_,
+            [this](int slot) { this->reset_slot(slot); },
+            [this](int slot, int seq_len, bool shared) { return this->save_checkpoint(slot, seq_len, shared); },
+            [this](int slot, int seq_len, bool shared) { return this->restore_checkpoint(slot, seq_len, shared); },
+            err);
+    }
+
     void cleanup() {
+        remote_.free_all();
         if (bspec_)  { bspec_->free_all(); bspec_.reset(); }
         if (vit_) { vit_->release(); vit_.reset(); }
         if (dspark_) { dspark_->free_all(); dspark_.reset(); }
@@ -2687,6 +2856,7 @@ private:
     KvDtype kv_dtype_ = KvDtype::FP16;
     std::string dev_info_;
 
+    strata::ink::InkRemoteController remote_;
     strata::ink::InkCudaModel model_;
     size_t primary_mem_bytes_ = 0;
     bool vit_planned_ = false;

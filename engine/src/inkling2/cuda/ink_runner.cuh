@@ -22,6 +22,7 @@
 #include "ink_rtx5090_bspec_kernels.cuh"
 #include "ink_pdl_kernels.cuh"   // PERF-STEP: programmatic dependent launch of the decode graphs
 #include "ink_head_screen.cuh"   // PERF-STEP: INT8-screened exact top-128 of the head (STRATA_INK_HEAD_SCREEN)
+#include "ink_remote_stage.cuh"  // Strata Link multi-node remote stage (opt-in)
 
 #include "strata/artifact/strata_reader.hpp"
 #include "strata/core/ink_kv_grow.hpp"
@@ -257,6 +258,32 @@ struct InkCudaModel {
     static constexpr int kMaxStages = 4;
     bool ls_active = false;
     int  n_stages = 1;
+    InkRemoteRole remote_role = InkRemoteRole::None;
+    int  remote_begin = 6;
+    int  remote_end = 18;
+    bool own_layer[24] = {true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true};
+    bool own_visit[48] = {true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true};
+    bool own_embed_head = true;
+    void configure_remote(InkRemoteRole role, int b, int e) noexcept {
+        remote_role = role;
+        remote_begin = b;
+        remote_end = e;
+        if (role == InkRemoteRole::None) {
+            for (int i = 0; i < 24; ++i) own_layer[i] = true;
+            for (int v = 0; v < 48; ++v) own_visit[v] = true;
+            own_embed_head = true;
+            return;
+        }
+        const bool is_wk = (role == InkRemoteRole::Worker);
+        for (int i = 0; i < 24; ++i) {
+            const bool in_r = strata::net::ink_stage_worker_owns_layer(i, b, e);
+            own_layer[i] = is_wk ? in_r : !in_r;
+        }
+        for (int v = 0; v < 48; ++v) {
+            own_visit[v] = own_layer[ink_visit_phys(v)];
+        }
+        own_embed_head = !is_wk;
+    }
     int  stage_gpu[kMaxStages] = {0, -1, -1, -1};
     int  stage_cc[kMaxStages]  = {};
     int  stage_l0[kMaxStages]  = {0, 24, 24, 24};
@@ -1409,7 +1436,7 @@ struct InkCudaModel {
         // Fast zero-overhead path for single-GPU .strata v1.1!
         // The file's real kind decides, not the manifest's format string: a GGUF / safetensors file must never reach load() (the .strata reader).
         const bool is_strata_fmt = mf.is_native_strata();
-        const bool single_gpu_req = (gpu1 < 0) && (all_gpus.size() <= 1) && layer_split_spec.empty();
+        const bool single_gpu_req = (gpu1 < 0) && (all_gpus.size() <= 1) && layer_split_spec.empty() && (remote_role == InkRemoteRole::None);
         if (is_strata_fmt && single_gpu_req) {
             return load(mf.path, gpu0, build_screen, err, extra_reserve_bytes, vram_experts_gb, ram_experts_gb, ssd_experts, cpu_threads);
         }
@@ -1427,6 +1454,7 @@ struct InkCudaModel {
             gpus.push_back(gpu0);
             if (gpu1 >= 0 && gpu1 != gpu0) gpus.push_back(gpu1);
         }
+        if (remote_role != InkRemoteRole::None && gpus.size() > 1) gpus.resize(1);
 
         path = mf.path;
         primary_gpu = gpus[0];
@@ -1541,7 +1569,7 @@ struct InkCudaModel {
         man.c.situ_lb        = mf.m.c.situ_lb;
         man.c.logit_softcap  = mf.m.c.logit_softcap;
         man.c.is_swa.assign(mf.m.c.is_swa.begin(), mf.m.c.is_swa.end());
-        man.has_dspark       = (mf.m.dspark.present && df2_dspark_selected()) || df2_replaces_dspark(mf.path);   // "has a drafter": DSpark of the pack only when STRATA_INK_DRAFTER=dspark asks for it (a pack that carries it but runs without a drafter keeps no reserve for it), or DFlash 2 sidecar beside the model
+        man.has_dspark       = (remote_role == InkRemoteRole::None) && ((mf.m.dspark.present && df2_dspark_selected()) || df2_replaces_dspark(mf.path));   // "has a drafter": DSpark of the pack only when STRATA_INK_DRAFTER=dspark asks for it (a pack that carries it but runs without a drafter keeps no reserve for it), or DFlash 2 sidecar beside the model
         for (const auto& kv : mf.m.trunk) {
             TensorInfo ti;
             ti.name = kv.second.name;
@@ -1565,6 +1593,10 @@ struct InkCudaModel {
         double t0 = now_s();
         std::vector<uint8_t> sec1;
         if (!mf.read_section1(sec1, err)) return false;
+        std::unordered_set<std::string> remote_owned_trunk;
+        if (remote_role != InkRemoteRole::None) {
+            ink_remote_pack_trunk(*this, sec1, false, remote_owned_trunk);
+        } else {
         trunk_bytes = sec1.size();
         if (mf.m.embed_host_tail && !ls_active && !ep2_active) {
             // GGUF compact trunk (GSQ-RCO files, see ink_gguf_loader.h): the embedding is the last tensor; it stays in pinned mapped host RAM (0 MiB of VRAM)
@@ -1580,11 +1612,13 @@ struct InkCudaModel {
         }
         INK_CK(cudaMalloc(&d_trunk, std::max<size_t>(256, trunk_bytes)));
         if (trunk_bytes > 0) INK_CK(cudaMemcpy(d_trunk, sec1.data(), trunk_bytes, cudaMemcpyHostToDevice));
+        }
         double t_trunk = now_s() - t0;
 
         trunk_attn_fp16 = stage_trunk_attn_fp16[0];
         if (trunk_attn_fp16) {
             for (const auto& kv : man.trunk) {
+                if (remote_role != InkRemoteRole::None && remote_owned_trunk.find(kv.first) == remote_owned_trunk.end()) continue;
                 if (kv.second.fmt == FMT_BF16 && kv.first.find(".attn.") != std::string::npos) {
                     const size_t nw = (size_t)kv.second.rows() * kv.second.cols();
                     __nv_bfloat16* ptr = reinterpret_cast<__nv_bfloat16*>(d_trunk + kv.second.off);
@@ -1606,6 +1640,7 @@ struct InkCudaModel {
         std::vector<uint8_t> need_sf4_repack(n_total, 0);
         std::vector<size_t> eff_bytes(n_total, 0);
         for (int di = 0; di < n_total; ++di) {
+            if (remote_role != InkRemoteRole::None && !own_layer[di / man.c.n_experts]) { eff_bytes[di] = 0; continue; }
             const auto& e = dir[di];
             if (e.gu_code_id == FMT_GGUF_RAW) {
                 std::vector<uint8_t> tmp;
@@ -1989,6 +2024,7 @@ struct InkCudaModel {
             if (user_vram_cap < bud1) bud1 = user_vram_cap;
 
             for (uint16_t di : order) {
+                if (remote_role != InkRemoteRole::None && !own_layer[(int)di / man.c.n_experts]) { target_tier[di] = 3; continue; }
                 const size_t eb = eff_bytes[di];
                 const bool pref_p = want_peer(dir[di].expert_id);
                 if (pref_p && u1 + eb <= bud1) {
@@ -2049,11 +2085,11 @@ struct InkCudaModel {
             for (int di = 0; di < n_total; ++di) {
                 const int key = (di / E) * E + dir[di].expert_id;
                 tier_key_of_di[di] = key;
-                kb[(size_t)key] = eff_bytes[di];
+                kb[(size_t)key] = (remote_role != InkRemoteRole::None && !own_layer[di / E]) ? 0u : eff_bytes[di];
             }
             std::vector<int> ord_keys;
             ord_keys.reserve(order.size());
-            for (uint16_t di : order) ord_keys.push_back(tier_key_of_di[di]);
+            for (uint16_t di : order) if (remote_role == InkRemoteRole::None || own_layer[(int)di / E]) ord_keys.push_back(tier_key_of_di[di]);
             // pool = the bytes the static fill would have used
             std::vector<double> kw(n_total, 1.0);
             for (int key = 0; key < n_total; ++key) { const int il = key / E; if (il >= man.c.core_start && il < man.c.core_end) kw[(size_t)key] = 3.0; }
@@ -2074,9 +2110,11 @@ struct InkCudaModel {
         if (tier_mode) {
             if (hybrid.tier_alloc()) {
                 // every expert is now a host expert; the ones that start in a slot are copied into it below
-                int n_start = 0;
+                int n_start = 0, n_owned_tot = 0;
                 size_t uh2 = 0;
                 for (int di = 0; di < n_total; ++di) {
+                    if (remote_role != InkRemoteRole::None && !own_layer[di / man.c.n_experts]) continue;
+                    ++n_owned_tot;
                     if (target_tier[di] == 0) { target_tier[di] = 2; }
                     uh2 += (eff_bytes[di] + 63ull) & ~63ull;
                     if (hybrid.tier_slot_ptr(tier_key_of_di[di])) ++n_start;
@@ -2084,7 +2122,7 @@ struct InkCudaModel {
                 uh = uh2;
                 u0 = 0;
                 n_vram_experts = (size_t)n_start;
-                n_host_experts = (size_t)(n_total - n_start);
+                n_host_experts = (size_t)(n_owned_tot - n_start);
                 max_exp_b = max_body_all;
             } else {
                 tier_mode = false;
@@ -2127,6 +2165,7 @@ struct InkCudaModel {
             size_t c0 = 0, c1 = 0, ch = 0;
             size_t cs[kMaxStages] = {};
             for (int di = 0; di < n_total; ++di) {
+                if (target_tier[di] == 3) continue;
                 if (ls_active && target_tier[di] == 0) {
                     const int s = layer_owner[di / man.c.n_experts];
                     dst_off[di] = cs[s];
@@ -2145,6 +2184,7 @@ struct InkCudaModel {
 
         // Process layer-by-layer: sequential file read, then multi-threaded CPU repack for any exotic GGUF->SF4 experts!
         for (int il = 0; il < man.c.n_phys; ++il) {
+            if (remote_role != InkRemoteRole::None && !own_layer[il]) continue;
             const int E = man.c.n_experts;
             std::vector<std::vector<uint8_t>> layer_bodies(E);
             std::vector<uint32_t> layer_dn_off(E, 0);
@@ -2299,6 +2339,7 @@ struct InkCudaModel {
         double t_exp = now_s() - t1;
 
         for (int il = 0; il < man.c.n_phys; ++il) {
+            if (remote_role != InkRemoteRole::None && !own_layer[il]) { d_experts[il] = nullptr; continue; }
             const int own_gpu = ls_active ? stage_gpu[layer_owner[il]] : primary_gpu;
             INK_CK(cudaSetDevice(own_gpu));
             d_experts[il] = dalloc<InkExpertDev>(man.c.n_experts);
@@ -2314,7 +2355,7 @@ struct InkCudaModel {
         INK_CK(cudaSetDevice(primary_gpu));
 
         // 4. Preprocess msg_queries[6..17] and static_sconv[0..23] (placed on each layer's owning stage GPU!)
-        {
+        if (remote_role == InkRemoteRole::None || own_layer[man.c.core_start]) {
             const auto& ti_q  = man.get("model.llm.middle_cycle_cross_pass_queries");
             const auto& ti_kv = man.get("model.llm.middle_cycle_cross_pass_kv_queries");
             std::vector<float> h_q(24 * kInkHidden), h_kv(24 * kInkHidden);
@@ -2335,6 +2376,7 @@ struct InkCudaModel {
             INK_CK(cudaSetDevice(primary_gpu));
         }
         for (int il = 0; il < man.c.n_phys; ++il) {
+            if (remote_role != InkRemoteRole::None && !own_layer[il]) continue;
             const std::string p = "model.llm.layers." + std::to_string(il);
             const int own_s = ls_active ? layer_owner[il] : 0;
             const int own_gpu = ls_active ? stage_gpu[own_s] : primary_gpu;
@@ -2362,6 +2404,7 @@ struct InkCudaModel {
         INK_CK(cudaSetDevice(primary_gpu));
 
         // 5. Optional unembed screening index
+        if (own_embed_head) {
         const auto& ui = man.get("model.llm.unembed.weight");
         if (build_screen && (ui.fmt == FMT_BF16 || ui.fmt == FMT_S6_K)) {
             INK_CK(ink_cuda_mem_info(&vf0, &vt0, primary_gpu));
@@ -2393,7 +2436,14 @@ struct InkCudaModel {
             unembed_screen.ready    = true;
         }
 
-        if (ls_active) {
+        }
+        if (remote_role != InkRemoteRole::None) {
+            std::fprintf(stderr, "[InkCUDA] Loaded %s (%s, fmt=%s) [remote-%s L[%d,%d)]: trunk=%.2f GB (%.2fs), experts=%zu VRAM / %zu host (%.2fs, hyb=%d, tier=%d), sm120_tc=%d\n",
+                         path.c_str(), man.build.c_str(), mf.m.format.c_str(),
+                         remote_role == InkRemoteRole::Worker ? "worker" : "main", remote_begin, remote_end,
+                         (double)trunk_bytes / 1e9, t_trunk, n_vram_experts, n_host_experts, t_exp,
+                         (int)hybrid.active, (int)hybrid.tier_on, (int)sm120::available());
+        } else if (ls_active) {
             std::fprintf(stderr, "[InkCUDA] Loaded %s (%s, fmt=%s) [cuda-ls %d stages]: trunk=%.2f GB (%.2fs), experts=%zu+%zu GPU / %zu host (%.2fs, hyb=%d):",
                          path.c_str(), man.build.c_str(), mf.m.format.c_str(), n_stages, (double)trunk_bytes / 1e9, t_trunk,
                          n_vram_experts, n_peer_experts, n_host_experts, t_exp, (int)hybrid.active);
@@ -2902,7 +2952,7 @@ struct InkCudaRunner {
             tree_cap = (max_slots <= 4 && vfree > (700ull << 20)) ? kInkMaxTree : 16;
             max_batch = std::max(max_batch, tree_cap);
             const auto& opt5060_r = ink_rtx5060ti_cfg(m.primary_gpu);
-            if (!m.all_sf4_vram) {
+            if (!m.all_sf4_vram && m.remote_role == InkRemoteRole::None) {
                 if (vfree < (2200ull << 20) && max_batch > 512) {
                     max_batch = 512;
                     swa_ring = (max_slots >= 16) ? (kInkSwaWin + 32) : (kInkSwaWin + max_batch);
@@ -2916,7 +2966,7 @@ struct InkCudaRunner {
             int n_swa_g0 = 0, n_glob_g0 = 0;
             for (int v = 0; v < kInkVisits; ++v) {
                 const int ip = ink_visit_phys(v);
-                if (!m.ls_active || m.layer_owner[ip] == 0) {
+                if ((m.remote_role == InkRemoteRole::None || m.own_visit[v]) && (!m.ls_active || m.layer_owner[ip] == 0)) {
                     if (m.man.c.is_swa[ip]) ++n_swa_g0; else ++n_glob_g0;
                 }
             }
@@ -2962,7 +3012,7 @@ struct InkCudaRunner {
             // Check mapped host RAM budget for Host KV Offloading (8 global visits total!)
             const uint64_t host_avail = ink_ram_available_bytes();
             const uint64_t host_os_res = 2ull << 30;
-            const size_t per_pos_all_glob = (size_t)8 * max_slots * per_visit_pos;
+            const size_t per_pos_all_glob = (size_t)std::max(1, (m.remote_role != InkRemoteRole::None) ? n_glob_g0 : 8) * max_slots * per_visit_pos;
             const int host_fit_ctx = (host_avail > host_os_res)
                 ? (int)std::min<size_t>((size_t)max_ctx, ((size_t)(host_avail - host_os_res) / std::max<size_t>(1, per_pos_all_glob)) & ~(size_t)63)
                 : max_ctx;
@@ -3037,6 +3087,7 @@ struct InkCudaRunner {
         };
         if (use_slab) {
             for (int v = 0; v < kInkVisits; ++v) {
+                if (m.remote_role != InkRemoteRole::None && !m.own_visit[v]) continue;
                 const int ip = ink_visit_phys(v);
                 const bool swa = m.man.c.is_swa[ip] != 0;
                 const int dcap = swa ? swa_ring : kv_dev_ctx;
@@ -3067,6 +3118,7 @@ struct InkCudaRunner {
             return d_kv_slab + o;
         };
         for (int v = 0; v < kInkVisits; ++v) {
+            if (m.remote_role != InkRemoteRole::None && !m.own_visit[v]) { kv_desc[v] = {}; d_sconv_pool[v] = nullptr; continue; }
             const int ip = ink_visit_phys(v);
             const int dev = m.ls_active ? m.stage_gpu[m.layer_owner[ip]] : m.primary_gpu;
             INK_CK(cudaSetDevice(dev));
@@ -3490,7 +3542,7 @@ struct InkCudaRunner {
             int n_glob_s = 0;
             for (int v = 0; v < kInkVisits; ++v) {
                 const int ip = ink_visit_phys(v);
-                if (!m.man.c.is_swa[ip] && (!m.ls_active || m.layer_owner[ip] == s)) ++n_glob_s;
+                if (!m.man.c.is_swa[ip] && (m.remote_role == InkRemoteRole::None || m.own_visit[v]) && (!m.ls_active || m.layer_owner[ip] == s)) ++n_glob_s;
             }
             if (n_glob_s == 0) continue;
             size_t vf = 0, vt = 0;
@@ -3523,7 +3575,7 @@ struct InkCudaRunner {
                             }
                             bool all_ok = true;
                             for (int v = 0; v < kInkVisits && all_ok; ++v) {
-                                if (kv_desc[v].is_swa) continue;
+                                if (kv_desc[v].is_swa || (m.remote_role != InkRemoteRole::None && !m.own_visit[v])) continue;
                                 const int ip = ink_visit_phys(v);
                                 const int dev = m.ls_active ? m.stage_gpu[m.layer_owner[ip]] : m.primary_gpu;
                                 cudaSetDevice(dev);
@@ -3543,7 +3595,7 @@ struct InkCudaRunner {
                             cudaSetDevice(m.primary_gpu);
                             if (all_ok) {
                                 for (int v = 0; v < kInkVisits; ++v) {
-                                    if (kv_desc[v].is_swa) continue;
+                                    if (kv_desc[v].is_swa || (m.remote_role != InkRemoteRole::None && !m.own_visit[v])) continue;
                                     kv_desc[v].dev_cap  = kv_dev_ctx;
                                     kv_desc[v].host_cap = hcap;
                                     kv_desc[v].cap_pos  = kv_dev_ctx + hcap;
@@ -3577,7 +3629,7 @@ struct InkCudaRunner {
         }
 
         for (int v = 0; v < kInkVisits; ++v) {
-            if (kv_desc[v].is_swa) continue;
+            if (kv_desc[v].is_swa || (m.remote_role != InkRemoteRole::None && !m.own_visit[v])) continue;
             const int ip = ink_visit_phys(v);
             const int s  = m.ls_active ? m.layer_owner[ip] : 0;
             const int dev = m.ls_active ? m.stage_gpu[s] : m.primary_gpu;
@@ -3660,6 +3712,7 @@ struct InkCudaRunner {
         constexpr int c_off[4] = {0, kInkKVDim, 2 * kInkKVDim, 2 * kInkKVDim + kInkHidden};
         constexpr int c_len[4] = {kInkKVDim, kInkKVDim, kInkHidden, kInkHidden};
         for (int v = 0; v < kInkVisits; ++v) {
+            if (m.remote_role != InkRemoteRole::None && !m.own_visit[v]) continue;
             const int ip = ink_visit_phys(v);
             const int s = m.ls_active ? m.layer_owner[ip] : 0;
             if (m.ls_active) cudaSetDevice(m.stage_gpu[s]);
@@ -6611,7 +6664,7 @@ struct InkCudaRunner {
     void pick_cold_lane() {
         auto& h = m.hybrid;
         if (h.lane_pref != 0 || !h.active || m.n_host_experts == 0) return;   // forced lane, or nothing is cold
-        if (m.ls_active || has_img_step) {
+        if (m.ls_active || m.remote_role != InkRemoteRole::None || has_img_step) {
             std::fprintf(stderr, "[InkHybrid] cold experts: no launch probe on this configuration, computed on the CPU where they are\n");
             return;
         }

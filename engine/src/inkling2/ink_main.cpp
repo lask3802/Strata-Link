@@ -19,6 +19,8 @@
 #include "ink_serve.h"
 #include "ink_tail_kl.h"
 #include "ink_vision.h"
+#include "strata/net/stage_tls.hpp"
+#include "strata/net/ink_stage_link.hpp"
 #include "strata/core/device_error_exit.hpp"
 #include "strata/core/volta_forever.hpp"
 #if defined(__linux__) && defined(INKLING_ENABLE_HIP)
@@ -936,6 +938,7 @@ int main(int argc, char** argv) {
     bool verify_hash = false;
     bool vision_reader_given = false;
     std::string info_file, export_file, export_dir, kld_ref, dump_ref, prompt_ids_str;
+    std::string stage_keygen_dir, stage_keygen_name;
     std::string tkl_corpus, tkl_cfgs, tkl_out, tkl_only, tgen_in, tgen_out, tgen_stop, tkl_calib, turbo_preset;
     int tkl_chunk = 2048;
     int bench_prompt = 64, bench_gen = 32, spec_check_n = 0, ring_check_stride = 0, batch_check_n = 0;
@@ -1081,6 +1084,21 @@ int main(int argc, char** argv) {
             cfg.bopts.ep_split = std::atof(next().c_str());
         } else if (a == "--layer-split") {
             cfg.bopts.layer_split = next();
+        } else if (a == "--stage-keygen") {
+            stage_keygen_dir = next();
+            if (i + 1 < argc && argv[i + 1][0] != '-') stage_keygen_name = argv[++i];
+        } else if (a == "--stage-tls-dir") {
+            cfg.bopts.stage_tls_dir = next();
+        } else if (a == "--remote-stage") {
+            cfg.bopts.remote_stage = next();
+        } else if (a == "--stage-worker") {
+            cfg.bopts.stage_worker_port = std::atoi(next().c_str());
+        } else if (a == "--stage-bind") {
+            cfg.bopts.stage_bind = next();
+        } else if (a == "--stage-begin") {
+            cfg.bopts.stage_begin = std::atoi(next().c_str());
+        } else if (a == "--stage-end") {
+            cfg.bopts.stage_end = std::atoi(next().c_str());
         } else if (a == "--threads") {
             cfg.bopts.threads = std::atoi(next().c_str());
         } else if (a == "--cpu") {
@@ -1115,6 +1133,8 @@ int main(int argc, char** argv) {
                    "  --bench --native PATH [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--ep-split F] [--vram-experts-gb F] [--ram-experts-gb F] [--ssd-experts] [--vram-reserve-mib N] [--cpu-threads N] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--prompt-len N] [--gen N]\n"
                    "  --turbo | --turbo-max   opt-in router tail skip presets (answers differ slightly; CUDA and HIP; see docs/INKLING_TURBO.md)\n"
                    "  --kld-eval REF.bin --native PATH\n"
+                   "  --stage-worker PORT --native PATH [--stage-bind ADDR] [--stage-tls DIR] [--stage-begin L] [--stage-end L] [--gpu N] [--kv auto|fp16|fp8|k8v8|k8v4] [--max-context N] [--parallel 1..64]\n"
+                   "  --serve|--bench|--kld-eval ... [--remote-stage HOST:PORT] [--stage-tls DIR] [--stage-begin L] [--stage-end L]\n"
                    "  --serve --native PATH [--vision VISION] [--vision-reader auto|gpu|cpu] [--vision-idle-s N] [--dspark PATH] [--max-context N] [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--draft auto|dspark|off]\n",
                    INKLING_VERSION);
             return 0;
@@ -1205,6 +1225,16 @@ int main(int argc, char** argv) {
 
     if (mode_info) return cmd_info(info_file, cfg.vision_path, cfg.bopts.dspark_path);
     if (mode_export) return cmd_export_tokenizer(export_file, export_dir);
+    if (!stage_keygen_dir.empty()) {
+        std::string fp, kerr;
+        const std::string nm = stage_keygen_name.empty() ? strata::net::stage_host_name() : stage_keygen_name;
+        if (!strata::net::stage_keygen(stage_keygen_dir, nm, fp, kerr)) {
+            fprintf(stderr, "stage-keygen: %s\n", kerr.c_str());
+            return 1;
+        }
+        printf("stage-keygen: %s (%s)\n", nm.c_str(), fp.c_str());
+        return 0;
+    }
     if (mode_selfcheck) return cmd_selfcheck(cfg.model_path, cfg.force_cpu, verify_hash, cfg.bopts);
     if (!tkl_calib.empty()) return cmd_tail_calib(cfg.model_path, tkl_calib, tkl_cfgs, tkl_out, tkl_chunk, cfg.bopts, cfg.force_cpu);
     if (!tgen_in.empty()) return cmd_tail_gen(cfg.model_path, tgen_in, tgen_out, tgen_stop, cfg.bopts, cfg.force_cpu);
@@ -1267,6 +1297,11 @@ int main(int argc, char** argv) {
         else fprintf(stderr, "[inkling] STRATA_INK_TAIL_SKIP=%s has no effect on the %s backend (%s): answers are exact\n", ts, backend->backend_name(), terr.c_str());
     }
 
+    if (cfg.bopts.stage_worker_port > 0) {
+        const int rc = backend->serve_remote_worker(err);
+        if (rc != 0 && !err.empty()) fprintf(stderr, "stage-worker: %s\n", err.c_str());
+        return rc;
+    }
     if (mode_serve) {
         const int rc = run_serve_loop(cfg, mf, *backend);
         // QUIT: free the backend here, as the old end of main did, then leave without exit()'s own teardown (leave_after_quit, ink_serve.h)
