@@ -235,11 +235,9 @@ process, with the head (a worker started with it stops and says so).
 The K/V check covers `--kv` only, not `STRATA_KV_ROT`: no K/V bytes cross the link (the messages carry tokens, the
 hand-off rows, image positions and checkpoint ids; each side keeps its own layers' K/V and checkpoint parts).
 
-`STRATA_ROUTE_TAIL_SKIP` changes answers and its default differs by build and by card: 7 on CUDA serve since 0.1.42,
-and since 0.1.43 also on RDNA 4 (HIP), but off when 90% or more of the experts are in the GPU cache (60% on a HIP
-layer split, which a remote main counts as; `STRATA_TAIL_SKIP_MAX_CACHED` moves the line; on a remote stage
-the main process counts its own layers' experts, the nearest it can see to the whole split's). So the main process's
-rank goes in the hello and every worker uses it, as the stages of a split in one process share one rank (a worker says
+`STRATA_ROUTE_TAIL_SKIP` changes answers. It is off unless it is set, on every backend, since engine 0.1.63 (0.1.42 to
+0.1.62 turned rank 7 on by itself on CUDA and RDNA 4); `STRATA_ROUTE_TAIL_SKIP=7` turns it on. When it is set, the main
+process's rank goes in the hello and every worker uses it, as the stages of a split in one process share one rank (a worker says
 so in one line when its own differed). The other routing variables that change answers
 (`STRATA_ROUTE_PRIOR`, `STRATA_ROUTE_RESIDENT` and their kin) are not sent: set them alike on every PC.
 
