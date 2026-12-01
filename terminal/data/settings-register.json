@@ -19614,7 +19614,7 @@
    "last_date": "2026-12-01",
    "status": "rollback",
    "owner": "inkling2/cuda",
-   "note": "strata-inkling remote stage: the exact-math fused 5-projection QKV+R+Gate GEMV is on by default; =1 disables it; bypassed under STRATA_INK_EXACT=1. (engine/src/inkling2/cuda/ink_remote_opt.cuh:381)",
+   "note": "strata-inkling remote stage: the exact-math fused 5-projection QKV+R+Gate GEMV is on by default; =1 disables it; bypassed under STRATA_INK_EXACT=1. (engine/src/inkling2/cuda/ink_remote_opt.cuh:379)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -19680,7 +19680,7 @@
    "last_date": "2026-12-01",
    "status": "rollback",
    "owner": "inkling2/cuda",
-   "note": "strata-inkling remote stage: the direct FP32 S6_K unembed GEMV is on by default; =1 returns to the S6_K to BF16 dequant + GEMM path; bypassed under STRATA_INK_EXACT=1. (engine/src/inkling2/cuda/ink_remote_opt.cuh:3)",
+   "note": "strata-inkling remote stage: the direct FP32 S6_K unembed GEMV is on by default; =1 returns to the S6_K to BF16 dequant + GEMM path; bypassed under STRATA_INK_EXACT=1. (engine/src/inkling2/cuda/ink_remote_opt.cuh:4)",
    "retire_after": "",
    "retired_in": ""
   },
