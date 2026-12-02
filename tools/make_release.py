@@ -142,7 +142,9 @@ def pack(engine: Path, vision: Path, out: Path, platform: str, link: str, commit
     archs, ptx = cuda_archs(ec.get("CMAKE_CUDA_ARCHITECTURES", ""), engine)
     varchs, _ = cuda_archs(vc.get("CMAKE_CUDA_ARCHITECTURES", ""), vision)
     files = [program(engine, exe)]
-    if ec.get("STRATA_MMQ_KQUANTS", "ON").upper() != "OFF":   # on by default: the K-quant prompt kernels' library
+    # the K-quant prompt kernels' library: only a build whose cache has STRATA_MMQ_KQUANTS=ON makes one.  Since 0.2.16 the option is
+    # gone (llama.cpp's MMQ path was removed; the engine's own prompt kernels are in strata itself), so a cache without it has no library
+    if ec.get("STRATA_MMQ_KQUANTS", "OFF").upper() not in ("OFF", "0", "NO", "FALSE", ""):
         if not (engine / kq).is_file():           # a zip without it would move the user's aside (install_unpacked)
             sys.exit(f"{engine}: no {kq}, and STRATA_MMQ_KQUANTS is on")
         files.append(engine / kq)
