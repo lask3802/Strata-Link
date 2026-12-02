@@ -41,11 +41,14 @@ def build_folder(path: Path, cache: dict, cuda: str, files: dict) -> Path:
 
 def engine_build(path: Path, platform="windows", cuda="13.0.88", archs="75-real;86-real;89-real;120",
                  portable="ON", said=VERSION, kq=True) -> Path:
+    # kq=True: the build has the K-quant library and its cache option (a build before 0.2.16); False: neither (0.2.16 and later);
+    # "missing": the option is on and the library is not there
     exe, kql = ("strata.exe", "strata_kq.dll") if platform == "windows" else ("strata", "libstrata_kq.so")
-    files = {exe: b"MZ engine=" + said.encode() + b"\n rest", **({kql: b"kq"} if kq else {})}
+    files = {exe: b"MZ engine=" + said.encode() + b"\n rest", **({kql: b"kq"} if kq is True else {})}
     return build_folder(path, {"CMAKE_PROJECT_VERSION": ("STATIC", VERSION), "CMAKE_BUILD_TYPE": ("STRING", "Release"),
                                "STRATA_ENABLE_CUDA": ("BOOL", "ON"), "STRATA_PORTABLE": ("BOOL", portable),
-                               "CMAKE_CUDA_ARCHITECTURES": ("UNINITIALIZED", archs)}, cuda, files)
+                               "CMAKE_CUDA_ARCHITECTURES": ("UNINITIALIZED", archs),
+                               **({"STRATA_MMQ_KQUANTS": ("BOOL", "ON")} if kq else {})}, cuda, files)
 
 
 def vision_build(path: Path, platform="windows", cuda="13.0.88", archs="75-real;86-real;89-real;120") -> Path:
@@ -120,13 +123,20 @@ class Pack(unittest.TestCase):
                        for n in ("strata-windows-x64-cuda12.zip", "strata-windows-x64.zip"))
         self.assertEqual(sums, want)
 
+    def test_a_build_without_the_kq_option_has_no_kq_library(self):
+        # 0.2.16 and later: no STRATA_MMQ_KQUANTS in the cache, no strata_kq in the build, none in the zip
+        z = quiet(make_release.pack, engine_build(self.tmp / "e", kq=False), vision_build(self.tmp / "v"), self.out, "windows",
+                  LINK, "abc123")
+        with zipfile.ZipFile(z) as f:
+            self.assertEqual(f.namelist(), ["strata.exe", "strata-vision.exe", "BUILD.json"])
+
     def test_what_is_not_a_release_is_refused(self):
         cases = {
             "native": dict(e=dict(portable="OFF")),
             "stale binary": dict(e=dict(said="0.1.40")),
             "an unnamed arch list": dict(e=dict(archs="native")),
             "two toolkits": dict(v=dict(cuda="12.9.86")),
-            "no strata_kq": dict(e=dict(kq=False)),
+            "no strata_kq with its option on": dict(e=dict(kq="missing")),
         }
         for why, kw in cases.items():
             with self.subTest(why), tempfile.TemporaryDirectory() as d:

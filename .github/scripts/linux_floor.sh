@@ -16,6 +16,7 @@ for img in "$@"; do
       /x/strata --version && /x/strata --families || exit 1
       bad=0
       for f in /x/strata /x/libstrata_kq.so /x/strata-vision; do
+        [ -f "$f" ] || continue      # libstrata_kq.so: only a build with STRATA_MMQ_KQUANTS has one (not since 0.2.16)
         miss=$(ldd -r "$f" 2>&1 | grep -E "not found|undefined symbol" |
                grep -vE "libcuda\.so\.1 => not found|undefined symbol: cu[A-Z]" || true)
         if [ -z "$miss" ]; then echo "$f: every library and symbol version resolves"; else echo "$f:"; echo "$miss"; bad=1; fi
