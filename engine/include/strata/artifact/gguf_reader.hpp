@@ -818,10 +818,16 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     for (const Key& k : keys)
         if (!read_int(k.key, g.*k.field, k.required)) return err;
 
-    int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
+    int64_t value_length = g.head_dim, ff_shexp = g.n_ff, n_mtp = 0;
     if (!read_int("attention.value_length", value_length, false) ||
-        !read_int("expert_shared_feed_forward_length", ff_shexp, false))
+        !read_int("expert_shared_feed_forward_length", ff_shexp, false) ||
+        !read_int("nextn_predict_layers", n_mtp, false))
         return err;
+    if (n_mtp < 0 || n_mtp >= g.n_layers)
+        return p + "nextn_predict_layers = " + std::to_string(n_mtp) + " out of range for block_count = " +
+               std::to_string(g.n_layers);
+    g.n_layers -= n_mtp;
+    g.n_mtp_layers = n_mtp;
     if (value_length != g.head_dim)
         return p + "attention.value_length = " + std::to_string(value_length) + " and attention.key_length = " +
                std::to_string(g.head_dim) + ": the attention kernels use one head width for both";
@@ -853,9 +859,13 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         return p + "rope.dimension_count = " + std::to_string(g.n_rot) + " is not an even slice of the head widths";
 
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
-    // block) exactly on the full-attention layers.
+    // block) exactly on the full-attention layers.  A published GGUF with an in-file MTP tail carries one entry
+    // per block (trunk + MTP); validate the trunk entries and ignore/verify the tail entries.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
-        if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
+        const uint64_t total_blocks = (uint64_t) (g.n_layers + g.n_mtp_layers);
+        if (v->type != MetaType::ARRAY ||
+            (v->count != (uint64_t) g.n_layers && !(g.n_mtp_layers > 0 && v->count == total_blocks)) ||
+            v->items.size() != v->count)
             return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
                    " layers";
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's

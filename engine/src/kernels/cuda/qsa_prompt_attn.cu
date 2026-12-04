@@ -2101,6 +2101,11 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
                 s = wmma_f16(qh[kk], b, s);
                 if constexpr (SPLIT) s = wmma_f16(ql[kk], b, s);
             }
+            if constexpr (TR && G <= 8) {
+                // Pin WMMA results before the trimmed store guard so LLVM does not sink WMMA ops into a half-wave branch (G=8).
+#pragma unroll
+                for (int i = 0; i < 8; ++i) asm volatile("" : "+v"(s[i]));
+            }
 #pragma unroll
             for (int i = 0; i < 8; ++i) if (!TR || PA_ROW(i, half) < G) S.part[warp][PA_ROW(i, half)][nt * 16 + col] = s[i] * cd.ksc[nt];
         }
