@@ -331,6 +331,11 @@ class StrataServe(unittest.TestCase):
         self.assertTrue(K.is_strata_build(self.CFG))
         self.assertTrue(K.is_strata_build({**self.CFG, "model_name": "something", "args": ["--native", "C:/m/Qwen4-35B-A3B-Ultra.strata"]}))
         self.assertFalse(K.is_strata_build({**self.CFG, "model_name": "qwen4-35b-a3b-ud-q4_k_xl"}))
+        # A GGUF / pack / remote-stage start with generic family model_name "qwen4-35b-a3b" must never be misrouted to strata-q4-lite
+        self.assertFalse(K.is_strata_build({"arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b",
+                                            "args": ["--pack", "/p", "--native", "/m/q4.gguf", "--remote-stage", "10.0.0.2:7842"]}))
+        self.assertFalse(K.is_strata_build({"arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b",
+                                            "args": ["--native", "/m/trunk40.gguf"]}))
         self.assertFalse(K.is_strata_build({"arch": "ling32", "model_name": "ling-3.2-air-sq-96"}))
 
     def test_only_the_flags_the_engine_takes_go_to_it(self):

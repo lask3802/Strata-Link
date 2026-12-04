@@ -243,6 +243,26 @@ class Qwen4TemplateTests(unittest.TestCase):
         self.assertIn("<|im_start|>tool\n{\"temp\": 22}\n<|im_end|>\n", p_str)
         self.assertIn("<think>call weather</think><tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call><|im_end|>\n", p_str)
 
+    def test_qwen4_chat_template_kwargs_enable_and_preserve_thinking(self):
+        from serve import frontend
+        prev = frontend._FAMILY
+        try:
+            frontend.use_family("qwen4")
+            _, _, kw1 = frontend.openai_to_messages({
+                "messages": [{"role": "user", "content": "hi"}],
+                "chat_template_kwargs": {"enable_thinking": True, "preserve_thinking": True},
+            })
+            self.assertTrue(kw1.get("enable_thinking"))
+            self.assertTrue(kw1.get("preserve_thinking"))
+            _, _, kw2 = frontend.openai_to_messages({
+                "messages": [{"role": "user", "content": "hi"}],
+                "chat_template_kwargs": {"enable_thinking": False, "preserve_thinking": True},
+            })
+            self.assertFalse(kw2.get("enable_thinking"))
+            self.assertTrue(kw2.get("preserve_thinking"))
+        finally:
+            frontend.use_family(prev)
+
 
 class _ScriptedEngine(MockEngine):
     def __init__(self, tok, replies):

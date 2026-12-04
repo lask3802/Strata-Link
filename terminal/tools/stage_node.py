@@ -107,8 +107,8 @@ from urllib.parse import parse_qs, urlparse
 
 # engine flags a /start may add (the tuner's): no flag that names a file to write or read
 EXTRA_ALLOWED = {"--max-context", "--stage-bind", "--vram-reserve-mib", "--vram-reserve-later-mib", "--spec",
-                 "--kv", "--kv-resident", "--pcie-frac", "--pool-workers", "--adapt-every", "--adapt-swaps",
-                 "--adapt-decay", "--spec-min-p",
+                 "--kv", "--kv-resident", "--kv-init", "--pcie-frac", "--pool-workers", "--adapt-every",
+                 "--adapt-swaps", "--adapt-decay", "--adapt-lag", "--resident-cpu-experts", "--spec-min-p",
                  "--vision"}   # a main process that reads images needs its workers' position tables (no file named)
 PLAIN_NAME = re.compile(r"[A-Za-z0-9._-]+")   # a /start's model names: no separator, no drive, no space
 DEVICE_NAME = re.compile(r"(CON|PRN|AUX|NUL|COM\d|LPT\d)(\..*)?", re.I)   # a Windows device in any directory
@@ -675,13 +675,18 @@ class Workers:
         if req.get("end") is not None:
             args += ["--stage-end", str(int(req["end"])), "--stage-next", str(req["next"])]
         args += ["--pack", m["pack"], "--native", m["native"]] + (["--ple-gguf", m["ple_gguf"]] if m["ple_gguf"] else [])
-        args += ["--expert-profile", m["expert_profile"], "--expert-cache", str(req.get("cache", "auto")),
-                 "--prefill", str(int(req.get("prefill", 2048))), "--stage-bind", c["bind"]]
+        args += (["--expert-profile", m["expert_profile"]] if m["expert_profile"] else []) + [
+            "--expert-cache", str(req.get("cache", "auto")),
+            "--prefill", str(int(req.get("prefill", 2048))), "--stage-bind", c["bind"]]
         args += [str(a) for a in c.get("args", [])]
         if req.get("session_dir") is True:   # (node.json's folder, checked by _refusal: the caller names no path;
             args += session_args(c) or []   # before extra: an extra ending in a flag cannot take its value)
         args += extra
         env = dict(os.environ)
+        if isinstance(c.get("env"), dict):   # trusted local node.json overrides (never taken from /start HTTP req)
+            for ek, ev in c["env"].items():
+                if isinstance(ek, str) and ev is not None:
+                    env[ek] = str(ev)
         env.pop("STRATA_STAGE_TOKEN", None)
         env["STRATA_STAGE_TLS"] = str(c["_tls"])
         env["STRATA_REMOTE_TIMING"] = "1"

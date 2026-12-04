@@ -6083,7 +6083,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: PCIe probe failed -> pcie_frac default %.2f\n", base);
         }
         const char* dh_env = std::getenv("STRATA_VERIFY_DEVICE_HITS");
-        if (dh_env != nullptr && std::atoi(dh_env) != 0 && !pf_old && native_pack && o.layer_split.empty() &&
+        if (dh_env != nullptr && std::atoi(dh_env) != 0 && !pf_old && native_pack &&
+            (o.layer_split.empty() || !o.remote_stage.empty()) &&
             o.batch <= 0 && o.peer_device < 0) {
             o.pcie_frac = 0.0;
             o.pcie_frac_auto = false;
@@ -14193,8 +14194,8 @@ int main(int argc, char** argv) {
                 gap.on = [] { const char* v = std::getenv("STRATA_REMOTE_TIMING"); return v && v[0] == '1'; }();
                 // a head stage's window: stage 0's rows out of `out0`, the worker's back into `rx` (both host side).
                 // --pipeline-windows: the odd windows' head stage gets its own pair (and runs this on its job thread)
-                remote_run_of = [&remote_link, HBF](const float* out0, float* rx) -> RemoteRunFn {
-                    return [&remote_link, out0, rx, HBF](int T, const int32_t* tokens, int64_t pos0, std::string& e) {
+                remote_run_of = [&remote_link, HBF, D = g.hc * g.n_embd](const float* out0, float* rx) -> RemoteRunFn {
+                    return [&remote_link, out0, rx, HBF, D](int T, const int32_t* tokens, int64_t pos0, std::string& e) {
                         const auto t0 = Clock::now();
                         if (gap.on && gap.last.time_since_epoch().count() != 0) {
                             const double d = std::chrono::duration<double, std::milli>(t0 - gap.last).count();
@@ -14207,7 +14208,8 @@ int main(int argc, char** argv) {
                                 }
                             }
                         }
-                        const bool ok = remote_link.run(T, tokens, pos0, out0, (size_t) T * HBF, rx, (size_t) T * HBF, e);
+                        const size_t reply_w = remote_link.return_r() ? (size_t) D : (size_t) HBF;
+                        const bool ok = remote_link.run(T, tokens, pos0, out0, (size_t) T * HBF, rx, (size_t) T * reply_w, e);
                         gap.last = Clock::now();
                         return ok;
                     };
@@ -16181,6 +16183,7 @@ int main(int argc, char** argv) {
         }
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
+                            : stage_worker ? "a remote stage worker"
                             : o.pcie_mode == "dma" || o.pcie_mode == "direct" ? "--pcie-mode dma / direct"
                             : drive.d.plan == nullptr ? "no GPU plan"
                             : drive.d.pcie_num <= 0 ? "no PCIe share"
@@ -17842,6 +17845,9 @@ int main(int argc, char** argv) {
             me.kv_type = g.n_qsa_layers() > 0 ? (int32_t) ss.qsa_states[ss.qsa_primary()].kv_mode : -1;
             // the K/V element type (--kv; none without attention K/V), which both sides must store alike
             me.row_formats |= g.n_qsa_layers() > 0 ? strata::net::stage_kv_elem_bits(o.kv) : strata::net::kStageCapKvElem;
+            // Final worker (not a relay) + remote main: RunOk carries only materialized R_ (hc * n_embd floats/row)
+            if (remote_main || (stage_worker && !stage_relay))
+                me.row_formats |= strata::net::kStageCapReturnR;
             me.max_context = o.max_context;
             me.chunk = sp.chunk();
             me.handoff_floats = HBF;
@@ -17916,6 +17922,7 @@ int main(int argc, char** argv) {
                 // two in (one on the wire, one being read) and two out (one being sent back, one being written)
                 float *pf_in[2] = {nullptr, nullptr}, *pf_out[2] = {nullptr, nullptr};
                 float* pf_cur_out = nullptr;
+                int64_t pf_cur_skip = 0;
                 bool pf_ok = true;
                 for (int b = 0; b < 2; ++b)
                     pf_ok = pf_ok &&
@@ -17926,7 +17933,10 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 sp.on_chunk = [&, D](const float* R_rows, int64_t T, int64_t, std::string& e) -> bool {
-                    if (cudaMemcpy(pf_cur_out, R_rows, (size_t) (T * D) * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    const int64_t s = std::max<int64_t>(0, std::min<int64_t>(pf_cur_skip, T));
+                    if (s >= T) return true;   // skip == T: main needs 0 rows back from this chunk
+                    if (cudaMemcpy(pf_cur_out + (size_t) (s * D), R_rows + (size_t) (s * D),
+                                   (size_t) ((T - s) * D) * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
                         e = std::string("stage worker: the chunk's rows: ") + cudaGetErrorString(cudaGetLastError());
                         return false;
                     }
@@ -18152,12 +18162,17 @@ int main(int argc, char** argv) {
                 hs.commit = [&](int n_keep, std::string& e) -> bool {
                     const WkBusy busy("stage worker commit");
                     if (stage_relay && !next_link.commit(n_keep, e)) return false;   // the next worker commits meanwhile
-                    if (!ver.commit(n_keep, e) || !ver.wait_commit(e)) return false;
+                    // Launch async commit on cs_; next ver.run() runs on cs_ after it, and prefill/reset/ckpt/park/
+                    // session handlers all call ver.wait_commit(e) before touching GPU state or loaning slots.
+                    if (!ver.commit(n_keep, e)) return false;
                     // the adaptive tier on this worker's layers, every adapt_every windows (the main process has its own)
                     if (!drive.d.usage.empty() && o.adapt_every > 0 && (++wk_rounds % o.adapt_every) == 0 &&
-                        pending.empty() && !adapt(snapshot_usage())) {   // (the snapshot decays: only for a round that runs)
-                        e = "stage worker: an adaptive refill failed";
-                        return false;
+                        pending.empty()) {
+                        if (!ver.wait_commit(e)) return false;
+                        if (!adapt(snapshot_usage())) {   // (the snapshot decays: only for a round that runs)
+                            e = "stage worker: an adaptive refill failed";
+                            return false;
+                        }
                     }
                     return true;
                 };
@@ -18165,6 +18180,7 @@ int main(int argc, char** argv) {
                                  const float* rows_in, float* rows_out, std::string& e) -> bool {
                     const WkBusy busy("stage worker prompt chunk");
                     pf_cur_out = rows_out;
+                    pf_cur_skip = skip;
                     relay_skip = skip;   // a relay worker passes the main process's skip on
                     // a prompt that continues the live session comes straight after windows: their commit and the
                     // adaptive tier's swaps in flight land first (as a reset and a checkpoint restore do) - a loan
@@ -27293,6 +27309,7 @@ int main(int argc, char** argv) {
         }
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
+                            : stage_worker ? "a remote stage worker"
                             : o.pcie_mode == "dma" || o.pcie_mode == "direct" ? "--pcie-mode dma / direct"
                             : drive.d.plan == nullptr ? "no GPU plan"
                             : drive.d.pcie_num <= 0 ? "no PCIe share"

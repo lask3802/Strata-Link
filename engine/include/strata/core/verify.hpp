@@ -290,6 +290,8 @@ public:
         remote_abort_ = std::move(remote_abort);
     }
     bool remote() const { return (bool) remote_run_; }
+    /// True for a remote-stage head-only verifier (`lb_ == le_ == n_layers`): runs no layers, only the head on R_.
+    bool is_remote_head_only() const { return (bool) remote_run_ && lb_ == le_; }
 
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.
     bool commit(int n_keep, std::string& err);

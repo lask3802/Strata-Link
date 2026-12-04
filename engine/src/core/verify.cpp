@@ -2047,20 +2047,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 
     // ---- the window's inputs, from mapped staging.  With branches the steps and positions (first read by the first
     // layer's mixer) cross PCIe on side 1 beside the embedding and the first hyper-connection read.
-    copy_i32_from_mapped(tok_, m_tok_, T, cs);
-#ifdef STRATA_WITH_LOOP
-    if (loop_on && cd_omega_ != nullptr && m_cd_omega_ != nullptr)
-        copy_from_mapped(cd_omega_, m_cd_omega_, ((int64_t) T + 3) & ~3ll, cs);
-#endif
+    // Remote-stage head-only verifier (lb_ == le_ == n_layers): runs no layers (only output_hc/norm/lm_head/argmax on R_),
+    // so tok_, step_, pos_, bo_, and inj2_ are never read.
+    const bool head_only_rec = is_remote_head_only() && !batch_rec_;
     bool inputs_pending = false;
     cudaStream_t in_s = cs;
-    if (br) {
-        fork(1);
-        in_s = df_side_[1];
-        inputs_pending = true;
+    if (!head_only_rec) {
+        copy_i32_from_mapped(tok_, m_tok_, T, cs);
+#ifdef STRATA_WITH_LOOP
+        if (loop_on && cd_omega_ != nullptr && m_cd_omega_ != nullptr)
+            copy_from_mapped(cd_omega_, m_cd_omega_, ((int64_t) T + 3) & ~3ll, cs);
+#endif
+        if (br) {
+            fork(1);
+            in_s = df_side_[1];
+            inputs_pending = true;
+        }
+        copy_i32_from_mapped(step_, m_step_, (int64_t) T * kStepCount, in_s);
+        copy_i32_from_mapped(pos_, m_pos_, (int64_t) MT * (NH + NKV + IQ), in_s);
     }
-    copy_i32_from_mapped(step_, m_step_, (int64_t) T * kStepCount, in_s);
-    copy_i32_from_mapped(pos_, m_pos_, (int64_t) MT * (NH + NKV + IQ), in_s);
     // per-ROW positions of the K rows [t][NKV] and the indexer query rows [t][IQ] (for batched RoPE)
     const int32_t* pos_k = pos_ + MT * NH;
     const int32_t* pos_i = pos_ + MT * (NH + NKV);
@@ -2084,8 +2089,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (hflag_in_d_ != nullptr && !batch_rec_) wait_handoff(hflag_in_d_, 1u, herr_d_, g_split_wait_ns, cs);
 #endif
         copy_from_mapped(R_, hin, (int64_t) T * HC * N, cs);
-        copy_from_mapped(bo_, hin + (size_t) T * HC * N, (int64_t) T * N, cs);
-        copy_from_mapped(inj2_, hin + (size_t) T * (HC + 1) * N, (int64_t) T * HC, cs);
+        if (!head_only_rec) {
+            copy_from_mapped(bo_, hin + (size_t) T * HC * N, (int64_t) T * N, cs);
+            copy_from_mapped(inj2_, hin + (size_t) T * (HC + 1) * N, (int64_t) T * HC, cs);
+        }
 #ifdef STRATA_WITH_LOOP
         // a cyclic visit on a later pass: the previous pass's core output - the residual itself on the wrap into the
         // core's first stage, else relayed after the hand-off (the workspace entry overwrites R, so never an alias)
@@ -3806,8 +3813,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             return true;
         }
         copy_from_mapped(hout, R_, (int64_t) T * HC * N, cs);
-        copy_from_mapped(hout + (size_t) T * HC * N, bo_, (int64_t) T * N, cs);
-        copy_from_mapped(hout + (size_t) T * (HC + 1) * N, inj2_, (int64_t) T * HC, cs);
+        if (!(no_head_ && le_ == g.n_layers)) {   // final remote worker already folded bo_+inj2_ into R_ at layer n_layers-1
+            copy_from_mapped(hout + (size_t) T * HC * N, bo_, (int64_t) T * N, cs);
+            copy_from_mapped(hout + (size_t) T * (HC + 1) * N, inj2_, (int64_t) T * HC, cs);
+        }
         return true;
     }
 
@@ -5560,7 +5569,17 @@ bool Verifier::commit(int n_keep, std::string& err) {
 #endif
     const OnDevice on_device(device_);
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
+    // Remote-stage head-only verifier (lb_ == le_ == n_layers): owns no layers or KV/GDN state, so skip the empty GPU
+    // commit graph and sync, and only forward the one-way StageMsg::Commit to the worker.
+    if (is_remote_head_only()) {
+        if (remote_commit_ && !remote_commit_(n_keep, err)) return false;
+        return next_ == nullptr || next_->commit(n_keep, err);
+    }
     if (remote_commit_ && !remote_commit_(n_keep, err)) return false;   // remote-stage: the worker's part (one way)
+    // When next_ is a remote head-only stage, fire its one-way StageMsg::Commit BEFORE launching our local commit graph
+    // so the worker commits in parallel over the network while our GPU commits and the drafter runs.
+    const bool remote_head_next = next_ != nullptr && next_->is_remote_head_only();
+    if (remote_head_next && !next_->commit(n_keep, err)) return false;
     const Clock::time_point t0 = Clock::now();
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
@@ -5596,7 +5615,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
         // set_commit_async: no wait here - the next window runs on the same stream after it, and the drafter (its own
         // stream) reads only this window's final rows and its own K/V. h_commit_ is next written after the next window's
         // results are read, i.e. after this graph has run.  Everything else waits on commit_done_ (wait_commit).
-        if (!g_commit_async || next_ != nullptr) {
+        if (!g_commit_async || (next_ != nullptr && !remote_head_next)) {
             const cudaError_t se = cudaStreamSynchronize(cs_);
             if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
         } else {
@@ -5619,7 +5638,7 @@ bool Verifier::commit(int n_keep, std::string& err) {
     }
 #endif
     ms_commit += ms_since(t0);
-    return next_ == nullptr || next_->commit(n_keep, err);
+    return next_ == nullptr || remote_head_next || next_->commit(n_keep, err);
 }
 
 bool Verifier::commit_deferred() const {

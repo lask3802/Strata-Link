@@ -164,8 +164,14 @@ def is_strata_build(cfg: dict | None) -> bool:
     """The run config is a Qwen4 .strata build (Compact / Balanced / Ultra) that runs on strata-q4-lite: its model name or model file names one of the three builds."""
     if not is_qwen4(cfg):
         return False
+    args = [str(a) for a in (cfg.get("args") or [])]
     from strata_control import qwen4_family
-    build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
+    model = str(qwen4_family.model_arg(args) or "").lower()
+    # A GGUF / pack / remote-stage start runs on the Strata `strata` program, never the standalone `strata-q4-lite` host
+    # (even when model_name is the generic family name "qwen4-35b-a3b").
+    if "--pack" in args or "--native-dense-gguf" in args or "--remote-stage" in args or model.endswith(".gguf"):
+        return False
+    build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(args))
     return qwen4_family.uses_standalone_host(build, cfg.get("backend")) if build in qwen4_family.BUILDS else False
 
 

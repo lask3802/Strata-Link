@@ -813,12 +813,14 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     for k, v in ctk.items():
         if k == "enable_thinking" and not v:
             kwargs = dict(_OFF_KWARGS)
-        elif k == "enable_thinking" and _FAMILY == "ling32":     # Ling's default is OFF (the launcher's --thinking), so a client's `true` has to reach the template
+        elif k == "enable_thinking" and _FAMILY in ("ling32", "qwen4"):     # Ling / Qwen4 (when default effort is off): a client's `true` reaches the template
             kwargs = {"enable_thinking": True}
         elif k in ("reasoning_effort", "thinking_mode") and "enable_thinking" not in kwargs:
             kwargs.update(effort_kwargs(v))
+        elif k == "preserve_thinking" and _FAMILY == "qwen4":
+            kwargs["preserve_thinking"] = bool(v)
     if (req.get("chat_template_kwargs") or {}).get("enable_thinking") is False:
-        kwargs = dict(_OFF_KWARGS)
+        kwargs = {**dict(_OFF_KWARGS), **({"preserve_thinking": kwargs["preserve_thinking"]} if "preserve_thinking" in kwargs else {})}
     return _env_to_user(_late_system_to_user(messages)), tools, kwargs
 
 
