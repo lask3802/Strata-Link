@@ -8,12 +8,20 @@
 #include "gguf_fixture.hpp"
 
 #include "strata/artifact/gguf_split.hpp"
+#include "strata/core/native_head.hpp"
 
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <type_traits>
 #include <vector>
+
+static_assert(
+    std::is_same_v<decltype(&strata::core::NativeEmbed::load),
+                   bool (strata::core::NativeEmbed::*)(const std::vector<std::string>&, int64_t, int64_t,
+                                                       std::string&, bool)>,
+    "NativeEmbed::load must accept allow_omitted_ple_tail");
 
 namespace fs = std::filesystem;
 
@@ -220,10 +228,12 @@ int main(int argc, char** argv) {
         TempDir d;
         const fs::path s1 = d.path / ("q4-" + shard_name(1, 2));
         const fs::path s2 = d.path / ("q4-" + shard_name(2, 2));
-        std::vector<fixture::Kv> kv1 = fixture::split_keys(0, 2, 3);
+        std::vector<fixture::Kv> kv1 = fixture::split_keys(0, 2, 4);
         kv1.insert(kv1.begin(), fixture::str("general.architecture", "qwen4exp"));
         fixture::write(s1, kv1,
-                       {{"output.weight", {32, 32}, F32, 1}, {"blk.0.attn_q.weight", {32, 32}, F32, 2}});
+                       {{"token_embd.weight", {32, 32}, F32, 1},
+                        {"output.weight", {32, 32}, F32, 2},
+                        {"blk.0.attn_q.weight", {32, 32}, F32, 3}});
         // Shard 2 is missing on disk (worker without 11.5 GB PLE shard):
         // Default strict path refuses; allow_missing_tail + allow_omitted_ple_tail succeeds.
         std::string strict_err;
@@ -233,12 +243,25 @@ int main(int argc, char** argv) {
         const auto paths = strata::gguf_split_paths(s1.string(), /*allow_missing_tail=*/true);
         check(paths.size() == 1 && paths[0] == s1.string(),
               "omitted PLE tail: allow_missing_tail returns shard 1");
+        // Constructing GgufModel with default allow_omitted_ple_tail=false on {s1} must still refuse
+        // (regression guard for NativeEmbed::load / HIGH-2 follow-up lask-6185).
+        std::string default_model_err;
+        try {
+            const strata::GgufModel m_strict(paths);
+        } catch (const std::exception& e) {
+            default_model_err = e.what();
+        }
+        check(default_model_err.find("opened as a whole model") != std::string::npos,
+              "omitted PLE tail: strict GgufModel(paths) still refuses 1-of-2 without opt-in");
         std::string open_err;
         try {
             const strata::GgufModel m(paths, /*allow_omitted_ple_tail=*/true);
+            size_t emb_shard = 9;
+            const strata::TensorInfo* emb = m.find("token_embd.weight", &emb_shard);
             check(m.size() == 1 && m.find("blk.0.attn_q.weight") != nullptr &&
+                      emb != nullptr && emb_shard == 0 && m.in_bounds(*emb, emb_shard) &&
                       m.find("per_layer_token_embd.weight") == nullptr,
-                  "omitted PLE tail: GgufModel opens shard 1 when split.tensors.count == loaded + 1");
+                  "omitted PLE tail: GgufModel opens shard 1 (with token_embd) when split.tensors.count == loaded + 1");
         } catch (const std::exception& e) {
             open_err = e.what();
         }

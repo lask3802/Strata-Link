@@ -169,9 +169,10 @@ NativeEmbed::~NativeEmbed() {
 }
 
 bool NativeEmbed::load(const std::vector<std::string> &shards, int64_t n_embd,
-                       int64_t n_vocab, std::string &err) try {
+                       int64_t n_vocab, std::string &err,
+                       bool allow_omitted_ple_tail) try {
     try {
-        const strata::GgufModel model(shards);
+        const strata::GgufModel model(shards, allow_omitted_ple_tail);
         // --embd-gguf's one-tensor file (tools/embd_bf16_pack.py) says "strata-embd": only its tensor is checked
         const strata::MetaValue* arch = model.meta().get("general.architecture");
         err = arch != nullptr && arch->s == "strata-embd" ? std::string() : strata::check_engine_architecture(model.meta());
