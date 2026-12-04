@@ -96,10 +96,13 @@ class ChatTemplate:
             return False, False
         probe_msgs = [{"role": "user", "content": "x"}]
         try:
-            probe = self.template.render(messages=probe_msgs, add_generation_prompt=True, enable_thinking=False)
+            probe_off = self.template.render(messages=probe_msgs, add_generation_prompt=True, enable_thinking=False)
+            probe_on = self.template.render(messages=probe_msgs, add_generation_prompt=True)
         except Exception:
             return False, False
-        if "<|im_start|>assistant\n<think></think>" not in probe:
+        if "<|im_start|>assistant\n<think></think>" not in probe_off:
+            return False, False
+        if not probe_on.rstrip().endswith("<|im_start|>assistant\n<think>"):
             return False, False
         strict = False
         try:
@@ -202,8 +205,9 @@ IMAGE_PARTS = ("image_url", "input_image", "image")
 
 # Thinking levels.  The model's template knows low, medium and xhigh (its default; "high" means xhigh), and
 # enable_thinking=false for none.  Clients spell these many ways; everything maps onto those four.
-EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
-          "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
+EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None, "no_think": None,
+          "low": "low", "min": "low", "medium": "medium", "med": "medium", "auto": "medium", "default": "medium",
+          "high": "xhigh", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 
 
 _EFFORT_QWEN = dict(EFFORT)
@@ -314,6 +318,9 @@ def _qwen4_template_kwargs(kwargs: dict, *, strict_effort: bool = True) -> dict:
     if effort is False:
         out["enable_thinking"] = False
         out["reasoning_effort"] = "off"
+        return out
+    if effort is True:
+        out.pop("reasoning_effort", None)
         return out
     key = str(effort).strip().lower()
     if key in _QWEN4_EFFORT_MAP:

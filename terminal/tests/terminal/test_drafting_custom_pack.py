@@ -34,7 +34,7 @@ class Base(unittest.TestCase):
         (self.data / "mtp" / "rt" / "experts.bin").write_bytes(b"e" * 100)
         (self.data / "mtp" / "rt" / drafting.VOCAB_NAME).write_bytes(b"v" * 100)
         self.exe = self.root / "strata"
-        self.exe.write_bytes(b"--mtp-draft-vocab FILE (or --mtp DIR ... --draft-fallback ... selector codebooks: Q4_0 rows")
+        self.exe.write_bytes(b"--mtp-draft-vocab FILE (or --mtp DIR ... --draft-fallback ... --draft-tap ... selector codebooks: Q4_0 rows")
         self.args = ["--native", "m.gguf", "--pack", str(self.data / "packs" / "tag"), "--mtp", str(self.data / "mtp" / "rt"),
                      "--spec", "2", "--max-context", "65536"]
         patcher = mock.patch.object(drafting, "ENGINE_SERVES_DFLASH2", True)
@@ -79,8 +79,12 @@ class TheConfigsOwnPack(Base):
         self.assertIsNone(drafting.custom_family({"draft_model": "/a.pack"}))
         self.assertEqual(drafting.custom_tap({"dflash2": {"tap": "block-input"}}), "block-input")
         self.assertEqual(drafting.custom_tap({"draft_tap": "BLOCK-INPUT"}), "block-input")
+        self.assertEqual(drafting.custom_tap({"draft_tap": "block"}), "block-input")
+        self.assertEqual(drafting.custom_tap({"dflash2": {"tap": "block_input"}}), "block-input")
         self.assertIsNone(drafting.custom_tap({"dflash2": {"tap": "pooled"}}), "an unknown word is not passed to the engine")
         self.assertIsNone(drafting.custom_tap({}))
+        # Relative pack path resolves against cfg["cwd"] when set (HIGH-5)
+        self.assertEqual(drafting.custom_pack({"draft_model": "packs/q4.df2p", "cwd": "/srv/work"}), Path("/srv/work/packs/q4.df2p"))
 
     def test_pack_ready_takes_that_exact_file(self):
         path = self.pack()
@@ -165,6 +169,48 @@ class TheConfigsOwnPack(Base):
         decision = self.apply(cfg)
         self.assertEqual(decision.drafter, "dflash2")
         self.assertEqual(self.flag(cfg["args"], "--draft-model"), str(path))
+
+    def test_needs_mtp_respects_custom_pack_and_tap_aliases_and_backends(self):
+        path = self.pack()
+        # HIGH-5: needs_mtp must pass pack through so Qwen4 + custom pack does not download Flash-Next MTP
+        self.assertFalse(
+            drafting.needs_mtp("auto", model_name=Q4, backend="cuda", archs=["sm_86"], mtp_here=False, pack=path)
+        )
+        self.assertFalse(
+            drafting.needs_mtp("dflash2", model_name=Q4, backend="cuda", archs=["sm_86"], mtp_here=False, pack=path)
+        )
+        # HIGH-5: user_args `--draft-tap block` normalizes to `block-input` instead of being silently dropped
+        cfg = self.cfg(drafting="dflash2", draft_model=str(path), user_args=["--draft-tap", "block"])
+        user_args.apply(cfg)
+        d = self.apply(cfg)
+        self.assertEqual(d.drafter, "dflash2")
+        self.assertEqual(self.flag(cfg["args"], "--draft-tap"), "block-input")
+        # Unrecognized user_args `--draft-tap bogus` is forwarded so the engine rejects it instead of silently using output
+        cfg_bad = self.cfg(drafting="dflash2", draft_model=str(path), user_args=["--draft-tap", "bogus"])
+        user_args.apply(cfg_bad)
+        self.apply(cfg_bad)
+        self.assertEqual(self.flag(cfg_bad["args"], "--draft-tap"), "bogus")
+        # HIGH-5: pack header `cfg tap block-input` is auto-detected even without `draft_tap` in config
+        pack_bi = self.pack("qwen4-bi.df2p", df2p_pack(extra_cfg=("cfg tap block-input",)) if "extra_cfg" in df2p_pack.__code__.co_varnames else BYTES.replace(b"cfg taps 19,23,27,31,35\n", b"cfg taps 19,23,27,31,35\ncfg tap block-input\n", 1))
+        if b"cfg tap block-input" in pack_bi.read_bytes():
+            self.assertEqual(drafting.pack_target(self.data, pack_bi).get("tap"), "block-input")
+            cfg_auto = self.cfg(drafting="dflash2", draft_model=str(pack_bi))
+            d_auto = self.apply(cfg_auto)
+            self.assertEqual(d_auto.drafter, "dflash2")
+            self.assertEqual(self.flag(cfg_auto["args"], "--draft-tap"), "block-input")
+        # HIGH-5: block-input on Metal or an older engine binary without `--draft-tap` falls back cleanly
+        cfg_metal = self.cfg(drafting="dflash2", dflash2={"pack": str(path), "tap": "block-input"})
+        d_metal = self.apply(cfg_metal, backend="metal", archs=("apple",))
+        self.assertEqual(d_metal.drafter, "mtp")
+        self.assertNotIn("--draft-tap", cfg_metal["args"])
+        old_exe = self.root / "strata-old"
+        old_exe.write_bytes(b"--mtp-draft-vocab FILE (or --mtp DIR ... --draft-fallback ... selector codebooks: Q4_0 rows")
+        cfg_old = self.cfg(drafting="dflash2", dflash2={"pack": str(path), "tap": "block-input"})
+        d_old = drafting.apply(cfg_old, data_dir=self.data, backend="cuda", archs=["sm_86"], engine=old_exe)
+        self.assertEqual(d_old.drafter, "mtp")
+        # MEDIUM-5: non-dict `.ok` marker does not raise AttributeError
+        (path.with_name(path.name + ".ok")).write_text("[1, 2, 3]", encoding="utf-8")
+        self.assertTrue(drafting.custom_pack_ok(path))
 
 
 class ThePinnedFlowIsUnchanged(Base):

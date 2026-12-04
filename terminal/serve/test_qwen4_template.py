@@ -18,6 +18,7 @@ from serve.frontend import (  # noqa: E402
     OutputParser,
     TemplateRequestError,
     anthropic_to_messages,
+    effort_kwargs,
     openai_to_messages,
     parser_for_template,
     _qwen4_prepare_messages,
@@ -26,7 +27,15 @@ from serve.frontend import (  # noqa: E402
     thinking_enabled,
 )
 from serve import responses as responses_mod  # noqa: E402
-from serve.server import ByteTokenizer, MockEngine, Service, arch_from_tokenizer, serve  # noqa: E402
+from serve.server import (  # noqa: E402
+    ByteTokenizer,
+    MockEngine,
+    Service,
+    arch_from_tokenizer,
+    clean_shared_defaults,
+    focused_recovery_prompt,
+    serve,
+)
 from serve.toolformat import tool_format  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -339,6 +348,46 @@ class Qwen4ServiceTests(unittest.TestCase):
                 ids = svc.encode_prompt(long_msgs, None, kw, store=False)
                 got_n = svc.resolve_prefix({"messages": 1}, long_msgs, None, kw, ids)["tokens"]
                 self.assertEqual(got_n, base_n, f"prefix drifted for reasoning_effort={eff}")
+
+    def test_medium3_qwen4_detection_efforts_settings_and_recovery(self):
+        # 1) Instruct-only template always emitting closed <think></think> must NOT be detected as Qwen4
+        instruct_tpl = (
+            "{%- for m in messages -%}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{%- endfor -%}"
+            "{%- if add_generation_prompt -%}<|im_start|>assistant\n<think></think>{%- endif -%}"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "instruct.jinja"
+            p.write_text(instruct_tpl, encoding="utf-8")
+            ct_inst = ChatTemplate(p)
+            self.assertFalse(ct_inst._is_qwen4)
+
+            # 2) thinking_mode=True must not pass boolean True into Jinja
+            ct_q4 = _make_template(td)
+            rendered = ct_q4.render([{"role": "user", "content": "hi"}], thinking_mode=True)
+            self.assertIn("Reasoning effort is set to high.", rendered)
+            self.assertTrue(rendered.endswith("<|im_start|>assistant\n<think>"))
+
+            # 3) Qwen4 effort aliases accepted by effort_kwargs (no premature HTTP 400)
+            self.assertEqual(effort_kwargs("med"), {"reasoning_effort": "medium"})
+            self.assertEqual(effort_kwargs("min"), {"reasoning_effort": "low"})
+            self.assertEqual(effort_kwargs("no_think"), {"enable_thinking": False})
+            self.assertEqual(effort_kwargs("auto"), {"reasoning_effort": "medium"})
+            self.assertEqual(effort_kwargs("default"), {"reasoning_effort": "medium"})
+
+            # 4) clean_shared_defaults accepts xhigh and off when qwen4=True (and keeps rejecting xhigh for default)
+            self.assertEqual(clean_shared_defaults({"reasoning_effort": "xhigh"}, qwen4=True), {"reasoning_effort": "xhigh"})
+            self.assertEqual(clean_shared_defaults({"reasoning_effort": "off"}, qwen4=True), {"reasoning_effort": "off"})
+            with self.assertRaises(ValueError):
+                clean_shared_defaults({"reasoning_effort": "xhigh"}, hy4=False, qwen4=False)
+
+            # 5) focused_recovery_prompt rewrites Qwen4 system sentences (`xhigh.` and `high.` -> `low.`)
+            tok = ByteTokenizer()
+            for lvl in ("xhigh", "high"):
+                ids = tok.encode(f"<|im_start|>system\nReasoning effort is set to {lvl}.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n", parse_special=True)
+                rec = focused_recovery_prompt(tok, ids, [])
+                self.assertIsNotNone(rec)
+                self.assertIn("Reasoning effort is set to low.", tok.decode(rec))
+                self.assertNotIn(f"Reasoning effort is set to {lvl}.", tok.decode(rec))
 
 
 if __name__ == "__main__":

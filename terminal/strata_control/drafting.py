@@ -559,6 +559,7 @@ def gguf_facts(path: Any) -> dict[str, Any] | None:
     if len(head) < 24 or head[:4] != b"GGUF":
         return None
     facts: dict[str, Any] = {"arch": None, "layers": None, "hidden": None, "vocab": None}
+    nextn: int | None = None
     try:
         pos = 16
         (n_kv,) = struct.unpack_from("<Q", head, pos)
@@ -576,9 +577,12 @@ def gguf_facts(path: Any) -> dict[str, Any] | None:
                 if key == "general.architecture":
                     facts["arch"] = head[pos:pos + slen].decode("utf-8", "replace")
                 pos += slen
-            elif vtype in (4, 5) and (key.endswith(".block_count") or key.endswith(".embedding_length")):
+            elif vtype in (4, 5) and (key.endswith(".block_count") or key.endswith(".embedding_length") or key.endswith(".nextn_predict_layers")):
                 (value,) = struct.unpack_from("<I" if vtype == 4 else "<i", head, pos)
-                facts["layers" if key.endswith(".block_count") else "hidden"] = value
+                if key.endswith(".nextn_predict_layers"):
+                    nextn = value
+                else:
+                    facts["layers" if key.endswith(".block_count") else "hidden"] = value
                 pos += 4
             elif vtype in _GGUF_SCALAR:
                 pos += _GGUF_SCALAR[vtype]
@@ -606,6 +610,8 @@ def gguf_facts(path: Any) -> dict[str, Any] | None:
                 break
     except (struct.error, ValueError, OverflowError, MemoryError):        # a damaged header: no answer
         return None
+    if facts["layers"] is not None and nextn is not None and 0 < nextn < facts["layers"]:
+        facts["layers"] -= nextn
     return facts if facts["arch"] else None
 
 
@@ -660,6 +666,10 @@ def pack_target(data_dir: str | Path | None = None, pack: str | Path | None = No
                         want[parts[1]] = int(parts[2])
                     elif parts[1] == "taps":
                         want["taps"] = tuple(int(x) for x in parts[2].split(","))
+                    elif parts[1] == "tap":
+                        parsed_tap = normalize_tap(parts[2])
+                        if parsed_tap:
+                            want["tap"] = parsed_tap
                 except ValueError:
                     pass
         break
@@ -678,7 +688,8 @@ def file_fit(args: list[Any], data_dir: str | Path | None = None, pack: str | Pa
     if facts["arch"] != TARGET_ARCH:
         return "other"
     want = pack_target(data_dir, pack)
-    if facts["hidden"] == want["hidden"] and (facts["layers"] or 0) > max(want["taps"]) and facts["vocab"] in (None, want["vocab"]):
+    need_layers = max(want["taps"]) + (2 if want.get("tap") == "block-input" else 1)
+    if facts["hidden"] == want["hidden"] and (facts["layers"] or 0) >= need_layers and facts["vocab"] in (None, want["vocab"]):
         return "fits"
     return "family"
 
@@ -871,7 +882,11 @@ def custom_pack(cfg: dict[str, Any] | None) -> Path | None:
     if not text:
         return None
     try:
-        return Path(text).expanduser()
+        p = Path(text).expanduser()
+        cwd = str(cfg.get("cwd") or "").strip()
+        if not p.is_absolute() and cwd:
+            p = Path(cwd).expanduser() / p
+        return p
     except (OSError, ValueError):
         return None
 
@@ -889,20 +904,27 @@ def custom_family(cfg: dict[str, Any] | None) -> str | None:
 #:   block-input  the input of the NEXT layer, after its hyper-connection mix and per-stream norm, just before attention: the RadixArk/Qwen4-DFlash2
 #:                checkpoint and SGLang's DFLASH taps (vLLM captures it at layer+1, shape [tokens, hidden])
 TAP_STYLES = ("output", "block-input")
+_TAP_ALIASES = {"output": "output", "block-input": "block-input", "block_input": "block-input", "block": "block-input"}
+BLOCK_INPUT_BACKENDS = ("cuda", "hip")
+
+
+def normalize_tap(raw: Any) -> str | None:
+    """Normalize any tap spelling accepted by C++ tap_plan::parse_style (`output`, `block-input`, `block_input`, `block`) to TAP_STYLES, else None."""
+    text = str(raw or "").strip().lower()
+    return _TAP_ALIASES.get(text)
 
 
 def custom_tap(cfg: dict[str, Any] | None) -> str | None:
     """The tap style a config gives for its own pack (``"dflash2": {"tap": "block-input"}``, or ``"draft_tap"`` beside ``"draft_model"``), or None for the
-    default (output).  A word this module does not know is None too: the default tap runs, so a typo cannot end a start (the engine's ``--draft-tap``
-    refuses a word it does not know when the flag is written by hand in ``user_args``)."""
+    default (output).  Accepts the C++ aliases ``block`` and ``block_input``.  A word this module does not know is None too: the default tap runs, so a
+    typo cannot end a start (the engine's ``--draft-tap`` refuses a word it does not know when the flag is written by hand in ``user_args``)."""
     if not isinstance(cfg, dict):
         return None
     block = cfg.get("dflash2")
     raw = block.get("tap") if isinstance(block, dict) else None
     if not raw:
         raw = cfg.get("draft_tap")
-    text = str(raw or "").strip().lower()
-    return text if text in TAP_STYLES else None
+    return normalize_tap(raw)
 
 
 _PACK_MAGIC = b"DF2P"             # tools/dflash2_pack.py: "DF2P", u32 version 1, u32 index length, the index, then the tensors
@@ -910,11 +932,9 @@ _PACK_INDEX_MAX = 4 << 20         # an index of 81 tensors is ~9 KB; anything pa
 
 
 def custom_pack_ok(path: str | Path | None) -> bool:
-    """Is this the complete DF2P v1 pack a run config names: the magic, the version, an index whose every tensor lies inside the file, and (once) the
-    file's SHA-256 recorded in a marker beside it, so a start after that reads one tiny file instead of the pack (converted_ok's rule, for a file nobody
-    pinned).  The size and the hash are the person's own: there is no repository pin to compare them with, so what is checked is that the file is whole and
-    that it has not changed under the same name since it was last looked at.  Nothing is written when the marker cannot be; a missing, short, cut or
-    unreadable file is simply "no".  Never raises."""
+    """Is this the complete DF2P v1 pack a run config names: the magic, the version, an index whose every tensor lies inside the file (256-byte aligned),
+    and (when the directory is writable) the file's size/mtime/SHA-256 recorded in a `.ok` marker beside it.  Never hashes on read-only directories where
+    the marker cannot be persisted.  A missing, short, cut, misaligned or unreadable file is simply "no".  Never raises."""
     if not path:
         return False
     try:
@@ -936,21 +956,25 @@ def custom_pack_ok(path: str | Path | None) -> bool:
         for line in index.decode("utf-8", "replace").splitlines():
             parts = line.split()
             if len(parts) >= 7 and parts[0] == "t":      # t <name> <dtype> <rows> <cols> <offset> <bytes>
-                end = max(end, int(parts[5]) + int(parts[6]))
+                off, nbytes = int(parts[5]), int(parts[6])
+                if off < 0 or nbytes <= 0 or (off & 255) != 0:
+                    return False
+                end = max(end, off + nbytes)
         if end <= 0 or 12 + index_len + end > stat.st_size:
             return False
         marker = p.with_name(p.name + ".ok")
         try:
             known = json.loads(marker.read_text(encoding="utf-8"))
-            if known.get("size") == stat.st_size and known.get("mtime_ns") == stat.st_mtime_ns and known.get("sha256"):
+            if isinstance(known, dict) and known.get("size") == stat.st_size and known.get("mtime_ns") == stat.st_mtime_ns and known.get("sha256"):
                 return True
         except (OSError, ValueError):
             pass
-        digest = sha256_of(p)
-        try:
-            marker.write_text(json.dumps({"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": digest}), encoding="utf-8")
-        except OSError:
-            pass
+        if os.access(p.parent, os.W_OK):
+            try:
+                digest = sha256_of(p)
+                marker.write_text(json.dumps({"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": digest}), encoding="utf-8")
+            except OSError:
+                pass
         return True
     except (OSError, ValueError, struct.error):
         return False
@@ -1118,7 +1142,28 @@ FORM_NONE = "unsupported"        # no --draft-fallback in the engine: it cannot 
 _MARK_FILE = b"--mtp-draft-vocab FILE (or --mtp DIR"
 _MARK_DIR = b"--spec 2 or more and --mtp DIR (for DIR/draft_vocab.bin)"
 _MARK_FALLBACK = b"--draft-fallback"
+_MARK_TAP = b"--draft-tap"
 _forms: dict[tuple[str, int, int], str | None] = {}
+_tap_support: dict[tuple[str, int, int], bool | None] = {}
+
+
+def engine_supports_tap(exe: str | os.PathLike[str] | None) -> bool | None:
+    """Whether the engine binary at `exe` carries `--draft-tap` (block-input support). None when `exe` is not given or unreadable."""
+    if not exe:
+        return None
+    try:
+        path = Path(exe)
+        stat = path.stat()
+    except (OSError, ValueError):
+        return None
+    key = (str(path), stat.st_size, stat.st_mtime_ns)
+    if key not in _tap_support:
+        try:
+            with open(path, "rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+                _tap_support[key] = data.find(_MARK_TAP) >= 0
+        except (OSError, ValueError):
+            _tap_support[key] = None
+    return _tap_support[key]
 
 
 def engine_form(exe: str | os.PathLike[str] | None) -> str | None:
@@ -1153,12 +1198,17 @@ def engine_flags(pack: str | Path, vocab: str | Path | None = None, form: str | 
                  tap: str | None = None) -> tuple[str, ...]:
     """The engine arguments of a DFlash2 start: the drafter, its file, no MTP layer, the draft vocabulary, the window and the confidence. The vocabulary is
     `--mtp-draft-vocab FILE`, or for an engine that only knows `--mtp DIR` (`form` FORM_DIR) the folder that holds it: the MTP layer is still not loaded.
-    `tap`: which tensor of each target layer the pack reads (TAP_STYLES); None or ``output`` is the pinned packs' tap and adds no flag, ``block-input``
-    adds ``--draft-tap block-input`` (a config-named pack whose checkpoint was trained on the layer input)."""
+    `tap`: which tensor of each target layer the pack reads (TAP_STYLES or a C++ alias such as ``block``); None or ``output`` is the pinned packs' tap and
+    adds no flag, ``block-input`` adds ``--draft-tap block-input``.  An unrecognized non-empty value from ``user_args`` is forwarded verbatim so the engine
+    reports the error rather than silently running the wrong tap."""
     where: tuple[str, ...] = ()
     if vocab:
         where = ("--mtp", str(Path(vocab).parent)) if form == FORM_DIR else ("--mtp-draft-vocab", str(vocab))
-    extra: tuple[str, ...] = ("--draft-tap", tap) if tap in TAP_STYLES and tap != "output" else ()
+    norm_tap = normalize_tap(tap)
+    if norm_tap == "output" or not tap:
+        extra: tuple[str, ...] = ()
+    else:
+        extra = ("--draft-tap", norm_tap or str(tap).strip())
     return ("--draft", "dflash2", "--draft-model", str(pack), "--draft-fallback", "none", *where, "--spec", str(SPEC_WINDOW), "--draft-conf", f"{DRAFT_CONF:g}", *extra)
 
 
@@ -1799,10 +1849,11 @@ def needs_tuned(mode: Any, *, klass: str = "other", model_name: str | None = Non
 
 
 def needs_mtp(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, backend: str | None = None,
-              archs: Any = None, mtp_here: bool | None = None, args: list[Any] | None = None, vram_mib: float | None = None, **_ignored: Any) -> bool:
+              archs: Any = None, mtp_here: bool | None = None, args: list[Any] | None = None, vram_mib: float | None = None,
+              pack: str | Path | None = None, **_ignored: Any) -> bool:
     """Would this choice use the MTP layer, and is it not on this computer yet? (A new install fetches only the drafter it will use; this is what a later switch
     to the MTP fetches, once.)"""
-    return choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib) == "mtp" and mtp_here is False
+    return choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib, pack=pack) == "mtp" and mtp_here is False
 
 
 #: The engine options of the DFlash2 drafter; none of them goes with the MTP.
@@ -1889,11 +1940,24 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     mine = cfg.get("user_args") or []
     pinned_pack = _flag_value(mine, "--draft-model")     # the person's own drafter file, in either place: the config's keys or --draft-model in user_args
     name = cfg.get("model_name")
-    named_pack = custom_pack(cfg) or (Path(pinned_pack) if pinned_pack else None)     # a named pack is the person's assertion: the family gate does not apply
+    pinned_path: Path | None = None
+    if pinned_pack:
+        pinned_path = Path(pinned_pack).expanduser()
+        cwd = str(cfg.get("cwd") or "").strip()
+        if not pinned_path.is_absolute() and cwd:
+            pinned_path = Path(cwd).expanduser() / pinned_path
+    named_pack = custom_pack(cfg) or pinned_path     # a named pack is the person's assertion: the family gate does not apply
     fit = ""
-    if not supported_model(name, family, pack=named_pack):
+    if named_pack is not None:
+        # When the target GGUF is readable on disk, reject a custom pack whose geometry contradicts the model file.
+        fit = file_fit(args, data_dir, pack=named_pack)
+        if fit in ("family", "other"):
+            asked = normalize(cfg.get("drafting"))
+            cfg["args"] = strip_draft_flags(args)
+            return Decision(asked, "mtp" if mtp_ready(args) else "off", NOT_SUPPORTED if mtp_ready(args) else NONE_HERE)
+    elif not supported_model(name, family):
         # the name is not one setup writes: what the FILE is decides (a renamed Flash-Next file, a hand-written config, a feed model under its own name); Coder, NVFP4 and Swift stay out by name
-        fit = file_fit(args, data_dir, pack=named_pack) if family is None and not _EXCLUDED_NAME.search(str(name or "")) else ""
+        fit = file_fit(args, data_dir) if family is None and not _EXCLUDED_NAME.search(str(name or "")) else ""
         if fit == "fits":
             name = known_name_of_file(args) or FILE_FITS_AS        # a file that is exactly a known set gets that set's table entry; any other the general defaults
     if not supported_model(name, family, named=normalize(cfg.get("drafting")) == "dflash2", pack=named_pack):     # another model: its drafting is not this choice's business (Swift, NVFP4, Qwen3.6, the Coder under Auto...)
@@ -1917,11 +1981,20 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     mode = cfg.get("drafting")
     if cfg.get("mtp") is False and normalize(mode) == "auto":
         mode = "off"                                          # "Draft layer (MTP)" turned off by the person, and no drafter chosen since: no drafter
-    tap = custom_tap(cfg) or (_flag_value(mine, "--draft-tap") or None)     # which tensor of each target layer the pack reads (block-input for a Qwen4-style checkpoint)
+    raw_user_tap = _flag_value(mine, "--draft-tap")
+    pack_tap = pack_target(data_dir, named_pack).get("tap") if named_pack is not None else None
+    tap = custom_tap(cfg) or (normalize_tap(raw_user_tap) or raw_user_tap if raw_user_tap else None) or pack_tap     # which tensor of each target layer the pack reads (block-input for a Qwen4-style checkpoint)
+    tap_blocked = (
+        normalize_tap(tap) == "block-input"
+        and (
+            (backend is not None and str(backend).strip().lower() not in BLOCK_INPUT_BACKENDS)
+            or engine_supports_tap(engine) is False
+        )
+    )
     slot_drafts = slot_drafts_by_default(mode, backend=backend, archs=archs, vram_mib=vram_mib, args=args, slots=slots, split=split,
-                                         drafter_here=vocab is not None and form != FORM_NONE and (pack_ready(None, named_pack) if named_pack is not None else drafter_ready(data_dir, name, backend)))
+                                         drafter_here=vocab is not None and form != FORM_NONE and not tap_blocked and (pack_ready(None, named_pack) if named_pack is not None else drafter_ready(data_dir, name, backend)))
     decision = decide(mode, model_name=name, family=family, data_dir=data_dir, backend=backend, archs=archs,
-                      mtp_here=mtp_here, blocked=blocked_by(strip_draft_flags(args), split=split, slots=slots, named=normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts) or form == FORM_NONE,
+                      mtp_here=mtp_here, blocked=blocked_by(strip_draft_flags(args), split=split, slots=slots, named=normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts) or form == FORM_NONE or tap_blocked,
                       vocab_here=vocab is not None, args=strip_mtp_flags(strip_draft_flags(args)), vram_mib=vram_mib,
                       slots_none=slots_draft_nothing(args, slots), pack=named_pack, tap=tap,     # request slots with no --batch-mtp draft nothing: say that, not "DFlash2 isn't available in this mode" (MTP slot drafts keep that line)
                       mtp_dropped=batch_mtp_dropped(args, slots, stages))                # --batch-mtp on a layer split with pipelined groups: the engine drops it, same line

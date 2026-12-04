@@ -114,6 +114,81 @@ class TrunkView(unittest.TestCase):
             np.testing.assert_array_equal(np.asarray(t["blk.0.hc_attn_down.weight"].data), hc[:LR])
             np.testing.assert_array_equal(np.asarray(t["blk.0.hc_attn_inject.weight"].data), hc[LR:])
 
+    def test_multi_mtp_empty_array_missing_shard_and_noop(self):
+        import struct
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Multi-MTP (n_mtp=2) filters BOTH blk.2.* and blk.3.*, and empty array metadata does not crash
+            src = Path(td) / "multi.gguf"
+            out = Path(td) / "multi_out.gguf"
+            w0 = gguf.GGUFWriter(str(src), arch="qwen4exp")
+            for k, v in {**META, "qwen4exp.block_count": 4, "qwen4exp.nextn_predict_layers": 2}.items():
+                w0.add_key_value(k, v, gguf.GGUFValueType.UINT32)
+            w0.add_tensor("blk.0.plain.weight", np.ones((3, N), dtype=np.float32))
+            w0.add_tensor("blk.2.mtp0.weight", np.ones((2, N), dtype=np.float32))
+            w0.add_tensor("blk.3.mtp1.weight", np.ones((2, N), dtype=np.float32))
+            w0.write_header_to_file(); w0.write_kv_data_to_file(); w0.write_tensors_to_file(); w0.close()
+            # Inject an empty string array `general.tags = []` (as emitted by llama.cpp) into the raw GGUF header
+            repl = struct.pack("<Q", len(b"general.tags")) + b"general.tags" + struct.pack("<IIQ", 9, 8, 0)
+            r0 = gguf.GGUFReader(str(src))
+            kv_end = r0.tensors[0].field.offset
+            old_off = r0.data_offset
+            old_kv_cnt = int(r0.fields["GGUF.kv_count"].contents())
+            mm0 = getattr(getattr(r0, "data", None), "_mmap", None)
+            if mm0 is not None:
+                mm0.close()
+            b0 = bytearray(src.read_bytes())
+            struct.pack_into("<Q", b0, 16, old_kv_cnt + 1)
+            pos = kv_end
+            for _ in range(3):
+                nlen = struct.unpack_from("<Q", b0, pos)[0]; pos += 8 + nlen
+                ndim = struct.unpack_from("<I", b0, pos)[0]; pos += 4 + 8 * ndim + 4 + 8
+            head_new = bytes(b0[:kv_end]) + repl + bytes(b0[kv_end:pos])
+            pad_new = (-len(head_new)) % 32
+            src.write_bytes(head_new + b"\0" * pad_new + bytes(b0[old_off:]))
+
+            argv = sys.argv
+            sys.argv = ["qwen4_split_gguf.py", "--gguf", str(src), "--out", str(out)]
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(SPLIT.main(), 0)
+            finally:
+                sys.argv = argv
+            r = gguf.GGUFReader(str(out))
+            names = {t.name for t in r.tensors}
+            self.assertIn("blk.0.plain.weight", names)
+            self.assertNotIn("blk.2.mtp0.weight", names)
+            self.assertNotIn("blk.3.mtp1.weight", names)
+            self.assertNotIn("general.tags", r.fields)
+
+            # 2) n_mtp == 0 and no merged tensors exits 0 early without creating output file
+            noop_out = Path(td) / "noop.gguf"
+            sys.argv = ["qwen4_split_gguf.py", "--gguf", str(out), "--out", str(noop_out)]
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(SPLIT.main(), 0)
+            finally:
+                sys.argv = argv
+            self.assertFalse(noop_out.exists())
+
+            # 3) Missing trunk shard in a 3-shard split fails cleanly instead of silently truncating
+            trunc = Path(td) / "big-00001-of-00003.gguf"
+            trunc_out = Path(td) / "trunc_out.gguf"
+            w = gguf.GGUFWriter(str(trunc), arch="qwen4exp")
+            for k, v in META.items():
+                w.add_key_value(k, v, gguf.GGUFValueType.UINT32)
+            w.add_key_value("split.count", 3, gguf.GGUFValueType.UINT32)
+            w.add_key_value("split.no", 0, gguf.GGUFValueType.UINT32)
+            w.add_key_value("split.tensors.count", 10, gguf.GGUFValueType.UINT32)
+            w.add_tensor("blk.0.plain.weight", np.ones((3, N), dtype=np.float32))
+            w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
+            sys.argv = ["qwen4_split_gguf.py", "--gguf", str(trunc), "--out", str(trunc_out)]
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(SPLIT.main(), 1)
+            finally:
+                sys.argv = argv
+            self.assertFalse(trunc_out.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -153,7 +153,8 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
         a = raw_bf16(f, "candidate_selector." + n)
         add("candidate_selector." + n, "bf16", a.shape, a.tobytes())
 
-    if cfg.get("hidden_size") == 2048 and dc.get("target_layer_ids") == [19, 23, 27, 31, 35]:
+    is_qwen4 = cfg.get("hidden_size") == 2048 and dc.get("target_layer_ids") == [19, 23, 27, 31, 35]
+    if is_qwen4:
         src_label = "RadixArk/Qwen4-35B-A3B-Dflash2"
     else:
         src_label = "incoai/Qwen3.8-Flash-Next-DFlash2 a22a1744"
@@ -164,6 +165,9 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
         "mask_token": dc["mask_token_id"], "rank": dc["selector_rank"], "top_k": dc["selector_top_k"], "taps": dc["target_layer_ids"],
         "vocab": cfg["vocab_size"], "source": src_label,
     }
+    tap_style = dc.get("tap_style") or ("block-input" if is_qwen4 else None)
+    if tap_style and tap_style != "output":
+        meta["tap"] = tap_style
     # offsets: relative to the end of the (padded) index; 256-byte aligned
     off = 0
     for t in tensors:

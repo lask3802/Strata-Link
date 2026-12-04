@@ -344,7 +344,11 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
         if len(t.shape) > 2:
             print("tensor %s has %d dimensions; the index holds two" % (t.name, len(t.shape)))
             return 1
-        parts = fused_parts(name, t.shape, md)
+        try:
+            parts = fused_parts(name, t.shape, md)
+        except ValueError as exc:
+            problems.append(str(exc))
+            continue
         whole = [(name, int(t.shape[0]), int(t.shape[1]) if len(t.shape) > 1 else 0, 0)]
         for pname, ne0, ne1, rstart in (parts if parts is not None else whole):
             is_part = parts is not None
@@ -446,6 +450,35 @@ def write_index(out, rows, src, served, n_extra, publish=True):
           % (len(rows), served, n_extra, at / 2**30))
 
 
+def _tensor_views(gguf_file, tensor_map: dict, mm) -> dict:
+    """Map canonical tensor names (including split parts of merged Qwen4 tensors) -> (tensor, rstart, rcount, is_part)."""
+    views = {}
+    md = getattr(gguf_file, "metadata", None) or {}
+    for tname, t in tensor_map.items():
+        parts = fused_parts(tname, t.shape, md)
+        if parts is not None:
+            for pname, _ne0, ne1, rstart in parts:
+                views[pname] = (t, rstart, ne1, True)
+        else:
+            ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
+            views[tname] = (t, 0, ne1, False)
+    return views
+
+
+def _view_bytes(mm, gguf_file, view) -> np.ndarray:
+    t, rstart, rcount, is_part = view
+    raw = tensor_bytes(mm, gguf_file, t)
+    if not is_part:
+        return raw
+    rb = raw.nbytes // int(t.shape[1])
+    return raw[rstart * rb:(rstart + rcount) * rb]
+
+
+def _view_shape(view) -> list[int]:
+    t, _rstart, rcount, is_part = view
+    return [int(t.shape[0]), rcount] if is_part else list(t.shape)
+
+
 def index_from_base(a, src, base, out, g, T, mm) -> int:
     base_src = pathlib.Path(json.loads((base / "manifest.json").read_text(encoding="utf-8"))["source"]["shard1"])
     if not base_src.exists():
@@ -454,17 +487,24 @@ def index_from_base(a, src, base, out, g, T, mm) -> int:
     bg = G.GGUFFile(base_src)
     BT = {t.name: t for t in bg.tensors}
     bmm = np.memmap(base_src, dtype=np.uint8, mode="r")
+    try:
+        src_views = _tensor_views(g, T, mm)
+        base_views = _tensor_views(bg, BT, bmm)
+    except ValueError as exc:
+        print(str(exc))
+        return 1
     header, rows = read_index(base / "index.txt")
     new_rows, extra = [], []
     served = 0
     for name, f in rows.items():
-        t, bt = T.get(name), BT.get(name)
-        if t is None or bt is None:
+        sv, bv = src_views.get(name), base_views.get(name)
+        if sv is None or bv is None:
             print("tensor %s missing from one of the models" % name)
             return 1
+        t, bt = sv[0], bv[0]
         if t.type_name in FLOAT and bt.type_name in FLOAT:
-            if t.type_name != bt.type_name or t.shape != bt.shape or \
-                    not np.array_equal(tensor_bytes(mm, g, t), tensor_bytes(bmm, bg, bt)):
+            if t.type_name != bt.type_name or _view_shape(sv) != _view_shape(bv) or \
+                    not np.array_equal(_view_bytes(mm, g, sv), _view_bytes(bmm, bg, bv)):
                 print("float tensor %s differs from the base model; this pack cannot reuse its dense.bin" % name)
                 return 1
             new_rows.append(list(f))
@@ -472,9 +512,10 @@ def index_from_base(a, src, base, out, g, T, mm) -> int:
             if t.type_name != "BF16":
                 print("unexpected float type %s for %s" % (t.type_name, name))
                 return 1
-            nbytes = t.expected_bytes()
+            raw_b = _view_bytes(mm, g, sv).tobytes()
+            nbytes = len(raw_b)
             off = sum(len(b) + (-len(b)) % ALIGN for b in extra)
-            extra.append(tensor_bytes(mm, g, t).tobytes())
+            extra.append(raw_b)
             # file 3 = extra.bin, raw BF16 (index kind 4)
             new_rows.append([name, "3", "4", str(off), str(nbytes), "0", str(nbytes), f[7], f[8]] + ["0"] * 10)
         else:

@@ -27,21 +27,39 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import argparse
+import re
+import shutil
 from pathlib import Path
 
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 from _paths import gguf_lib  # noqa: E402
 gguf = gguf_lib()
 import strata_quants as quants  # noqa: E402
 import mtp_pack as MTP_PACK  # noqa: E402
+import qwen4_intake as INTAKE  # noqa: E402
 
 
 Q8_0_ID = int(gguf.GGMLQuantizationType.Q8_0)
 Q4_0_ID = int(gguf.GGMLQuantizationType.Q4_0)
 IQ4_NL_ID = int(gguf.GGMLQuantizationType.IQ4_NL)
+_SHARD_RE = re.compile(r"^(.*-)(\d{5})-of-(\d{5})(\.gguf)$")
+
+
+def _shards_of(path: Path) -> list[Path]:
+    """Every existing shard of the split model `path` belongs to, shard 1 first."""
+    m = _SHARD_RE.match(path.name)
+    if not m:
+        return [path]
+    n = int(m.group(3))
+    if n < 1:
+        return [path]
+    candidates = [path.parent / f"{m.group(1)}{k:05d}-of-{m.group(3)}{m.group(4)}" for k in range(1, n + 1)]
+    existing = [p for p in candidates if p.is_file()]
+    return existing if existing else [path]
 
 
 def _dequant_f32(t, expected_shape: tuple[int, ...]) -> np.ndarray:
@@ -110,17 +128,41 @@ def _expert_type_id(fmt: str) -> int:
     return {"iq4_nl": IQ4_NL_ID, "q4_0": Q4_0_ID, "q8_0": Q8_0_ID}[fmt]
 
 
-def build_mtp_rt(src_gguf: Path, out_dir: Path, experts_fmt: str = "iq4_nl") -> dict:
-    r = gguf.GGUFReader(str(src_gguf))
+def build_mtp_rt(
+    src_gguf: Path,
+    out_dir: Path,
+    experts_fmt: str = "iq4_nl",
+    draft_vocab: Path | None = None,
+) -> dict:
+    shards = _shards_of(src_gguf)
+    readers = []
     try:
-        return _build_mtp_rt_from_reader(r, out_dir, experts_fmt=experts_fmt)
+        for sp in shards:
+            readers.append(gguf.GGUFReader(str(sp)))
+        return _build_mtp_rt_from_readers(readers, out_dir, experts_fmt=experts_fmt, draft_vocab=draft_vocab)
     finally:
-        mm = getattr(getattr(r, "data", None), "_mmap", None)
-        if mm is not None:
-            mm.close()
+        for r in readers:
+            mm = getattr(getattr(r, "data", None), "_mmap", None)
+            if mm is not None:
+                mm.close()
 
 
-def _build_mtp_rt_from_reader(r, out_dir: Path, experts_fmt: str = "iq4_nl") -> dict:
+def _build_mtp_rt_from_reader(
+    r,
+    out_dir: Path,
+    experts_fmt: str = "iq4_nl",
+    draft_vocab: Path | None = None,
+) -> dict:
+    return _build_mtp_rt_from_readers([r], out_dir, experts_fmt=experts_fmt, draft_vocab=draft_vocab)
+
+
+def _build_mtp_rt_from_readers(
+    readers: list,
+    out_dir: Path,
+    experts_fmt: str = "iq4_nl",
+    draft_vocab: Path | None = None,
+) -> dict:
+    r = readers[0]
     meta = {k: f.contents() for k, f in r.fields.items() if not k.startswith("GGUF.")}
     arch = meta.get("general.architecture")
     if arch != "qwen4exp":
@@ -135,17 +177,20 @@ def _build_mtp_rt_from_reader(r, out_dir: Path, experts_fmt: str = "iq4_nl") -> 
     b = f"blk.{trunk}."
 
     N = int(meta[p + "embedding_length"])
-    FF = int(meta[p + "expert_feed_forward_length"])
+    FF = int(meta.get(p + "expert_feed_forward_length") or (512 if N == 2048 else 640))
     FF_SH = int(meta.get(p + "expert_shared_feed_forward_length") or FF)
     NE = int(meta[p + "expert_count"])
-    HC = int(meta[p + "hyper_connection.count"])
-    LR = int(meta[p + "hyper_connection.low_rank"])
+    HC = int(meta.get(p + "hyper_connection.count") or 4)
+    LR = int(meta.get(p + "hyper_connection.low_rank") or (256 if N == 2048 else 320))
     NH = int(meta[p + "attention.head_count"])
     NKV = int(meta[p + "attention.head_count_kv"])
-    HD = int(meta[p + "attention.key_length"])
+    HD = int(meta.get(p + "attention.key_length") or 256)
     HC_DIM = HC * N
 
-    tens = {t.name: t for t in r.tensors}
+    tens = {}
+    for rd in readers:
+        for t in rd.tensors:
+            tens[t.name] = t
 
     def req(suffix: str):
         full = b + suffix
@@ -253,10 +298,25 @@ def _build_mtp_rt_from_reader(r, out_dir: Path, experts_fmt: str = "iq4_nl") -> 
         if src_g_type != src_u_type:
             raise ValueError(f"native experts require gate_type == up_type, got {src_g_type} vs {src_u_type}")
         gu_type, d_type = src_g_type, src_d_type
+        cuda_lists = INTAKE.BACKEND_LISTS["cuda"]
+        if (
+            gu_type not in cuda_lists["gu"]
+            or d_type not in cuda_lists["down"]
+            or gu_type not in cuda_lists["is_iq"]
+            or d_type not in cuda_lists["is_iq"]
+        ):
+            raise ValueError(
+                f"native expert pair ({INTAKE.type_name(gu_type)}, {INTAKE.type_name(d_type)}) is not supported "
+                f"by native_expert_supported; use --experts iq4_nl, q4_0, or q8_0"
+            )
         gu_enum = gguf.GGMLQuantizationType(gu_type)
         d_enum = gguf.GGMLQuantizationType(d_type)
         gu_blk, gu_bsz = gguf.GGML_QUANT_SIZES[gu_enum]
         d_blk, d_bsz = gguf.GGML_QUANT_SIZES[d_enum]
+        if N % gu_blk != 0 or FF % d_blk != 0:
+            raise ValueError(
+                f"native expert dims ({N}, {FF}) not divisible by block sizes ({gu_blk}, {d_blk})"
+            )
         gu_row = (N // gu_blk) * gu_bsz
         d_row = (FF // d_blk) * d_bsz
         blob_bytes = 2 * FF * gu_row + N * d_row
@@ -312,6 +372,22 @@ def _build_mtp_rt_from_reader(r, out_dir: Path, experts_fmt: str = "iq4_nl") -> 
         encoding="utf-8",
     )
 
+    # 3. Draft vocabulary (optional explicit path, else shipped data/draft_vocab.bin so --mtp works standalone)
+    vocab_dst = out_dir / "draft_vocab.bin"
+    vocab_copied = False
+    if draft_vocab is not None:
+        src_v = Path(draft_vocab)
+        if not src_v.is_file():
+            raise FileNotFoundError(f"draft vocab file not found: {src_v}")
+        if src_v.resolve() != vocab_dst.resolve():
+            shutil.copyfile(src_v, vocab_dst)
+        vocab_copied = True
+    elif not vocab_dst.is_file():
+        shipped_v = ROOT / "data" / "draft_vocab.bin"
+        if shipped_v.is_file():
+            shutil.copyfile(shipped_v, vocab_dst)
+            vocab_copied = True
+
     return {
         "trunk": trunk,
         "dense_tensors": len(entries),
@@ -321,12 +397,14 @@ def _build_mtp_rt_from_reader(r, out_dir: Path, experts_fmt: str = "iq4_nl") -> 
         "gu_type": gu_type,
         "d_type": d_type,
         "blob_bytes": blob_bytes,
+        "draft_vocab": vocab_dst.is_file(),
+        "draft_vocab_copied": vocab_copied,
     }
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--gguf", required=True, help="Qwen4 MTP sidecar GGUF or model shard 1 containing blk.<trunk>.*")
+    ap.add_argument("--gguf", required=True, help="Qwen4 MTP sidecar GGUF or any shard of the model containing blk.<trunk>.*")
     ap.add_argument("--out", required=True, help="Output runtime directory for --mtp")
     ap.add_argument(
         "--experts",
@@ -334,11 +412,22 @@ def main(argv: list[str] | None = None) -> int:
         default="iq4_nl",
         help="Routed expert storage format for experts.bin (default: iq4_nl for low VRAM footprint)",
     )
+    ap.add_argument(
+        "--draft-vocab",
+        default=None,
+        help="Optional draft_vocab.bin to copy into --out (defaults to terminal/data/draft_vocab.bin when present)",
+    )
     a = ap.parse_args(argv)
-    info = build_mtp_rt(Path(a.gguf), Path(a.out), experts_fmt=a.experts)
+    info = build_mtp_rt(
+        Path(a.gguf),
+        Path(a.out),
+        experts_fmt=a.experts,
+        draft_vocab=Path(a.draft_vocab) if a.draft_vocab else None,
+    )
     print(
         f"wrote {a.out}: blk.{info['trunk']} -> experts.bin {info['experts_bytes']} B [{info['experts_desc']}], "
         f"dense.bin {info['dense_bytes']} B ({info['dense_tensors']} tensors)"
+        + (", draft_vocab.bin" if info.get("draft_vocab") else "")
     )
     return 0
 

@@ -190,6 +190,58 @@ class Qwen4MtpRtTest(unittest.TestCase):
             self.assertIn(f"n_ff {FF}\n", meta_txt)
             self.assertIn(f"blob_bytes {expected_blob}\n", meta_txt)
 
+    def test_draft_vocab_multishard_and_native_guard(self):
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Explicit --draft-vocab is copied into output dir
+            src = Path(td) / "mtp.gguf"
+            write_synthetic_qwen4_mtp(src)
+            fake_vocab = Path(td) / "my_vocab.bin"
+            fake_vocab.write_bytes(b"VOCAB1234")
+            out = Path(td) / "rt-vocab"
+            info = MTP_RT.build_mtp_rt(src, out, experts_fmt="iq4_nl", draft_vocab=fake_vocab)
+            self.assertTrue(info["draft_vocab"])
+            self.assertEqual((out / "draft_vocab.bin").read_bytes(), b"VOCAB1234")
+
+            # 2) Multi-shard GGUF: metadata in shard 1, MTP tensors in shard 2
+            s1 = Path(td) / "split-00001-of-00002.gguf"
+            s2 = Path(td) / "split-00002-of-00002.gguf"
+            r_src = gguf.GGUFReader(str(src))
+            w1 = gguf.GGUFWriter(str(s1), arch="qwen4exp")
+            for k, f in r_src.fields.items():
+                if k.startswith("GGUF.") or k == "general.architecture":
+                    continue
+                w1.add_key_value(k, f.contents(), gguf.GGUFValueType(f.types[0]))
+            w1.add_key_value("split.count", 2, gguf.GGUFValueType.UINT32)
+            w1.add_key_value("split.no", 0, gguf.GGUFValueType.UINT32)
+            w1.write_header_to_file(); w1.write_kv_data_to_file(); w1.write_tensors_to_file(); w1.close()
+            w2 = gguf.GGUFWriter(str(s2), arch="qwen4exp")
+            w2.add_key_value("split.count", 2, gguf.GGUFValueType.UINT32)
+            w2.add_key_value("split.no", 1, gguf.GGUFValueType.UINT32)
+            for t in r_src.tensors:
+                w2.add_tensor(t.name, t.data, raw_dtype=t.tensor_type)
+            w2.write_header_to_file(); w2.write_kv_data_to_file(); w2.write_tensors_to_file(); w2.close()
+            out_ms = Path(td) / "rt-multishard"
+            info_ms = MTP_RT.build_mtp_rt(s1, out_ms, experts_fmt="iq4_nl")
+            self.assertEqual(info_ms["trunk"], TRUNK)
+            self.assertEqual(info_ms["dense_tensors"], 26)
+
+            # 3) Unsupported native expert type (F32) is rejected by native_expert_supported guard
+            bad = Path(td) / "bad_f32_exp.gguf"
+            wb = gguf.GGUFWriter(str(bad), arch="qwen4exp")
+            for k, f in r_src.fields.items():
+                if k.startswith("GGUF.") or k == "general.architecture":
+                    continue
+                wb.add_key_value(k, f.contents(), gguf.GGUFValueType(f.types[0]))
+            for t in r_src.tensors:
+                if t.name.endswith("_exps.weight"):
+                    shape = tuple(int(x) for x in reversed(t.shape))
+                    wb.add_tensor(t.name, np.zeros(shape, dtype=np.float32))
+                else:
+                    wb.add_tensor(t.name, t.data, raw_dtype=t.tensor_type)
+            wb.write_header_to_file(); wb.write_kv_data_to_file(); wb.write_tensors_to_file(); wb.close()
+            with self.assertRaisesRegex(ValueError, "native_expert_supported"):
+                MTP_RT.build_mtp_rt(bad, Path(td) / "rt-bad", experts_fmt="native")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,11 +17,14 @@ alone, with those tensors apart.  This tool writes one GGUF that is exactly that
     python tools/qwen4_split_gguf.py --gguf model-00001-of-00002.gguf --out model-trunk40.gguf
 
 The output is a normal single-shard GGUF.  Use it as `--native` (and `--native-dense-gguf` where that is wanted);
-`--ple-gguf` keeps pointing at the original shard 1 so the PLE table is still found in shard 2.
+point `--ple-gguf` at the original PLE shard (`*-00002-of-00002.gguf`, e.g.
+`Qwen4-35B-A3B-PLE-IQ4_NL-00002-of-00002.gguf`) so the PLE table is read directly without duplicating shard 1's
+trunk tensors.
 """
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from pathlib import Path
 
@@ -31,6 +34,25 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from _paths import gguf_lib  # noqa: E402
 gguf = gguf_lib()
+
+_BLK_RE = re.compile(r"^blk\.(\d+)\.")
+_SHARD_RE = re.compile(r"^(.*-)(\d{5})-of-(\d{5})(\.gguf)$")
+
+
+def shards_of(path: Path) -> list[Path]:
+    """Every shard path in split order (shard 1 first), or [path] for a single-shard file."""
+    m = _SHARD_RE.match(path.name)
+    if not m:
+        return [path]
+    n = int(m.group(3))
+    if n < 1:
+        return [path]
+    return [path.parent / f"{m.group(1)}{k:05d}-of-{m.group(3)}{m.group(4)}" for k in range(1, n + 1)]
+
+
+def _is_dropped_block(name: str, trunk: int) -> bool:
+    m = _BLK_RE.match(name)
+    return m is not None and int(m.group(1)) >= trunk
 
 
 def merged_splits(meta: dict) -> dict:
@@ -72,73 +94,121 @@ def merged_splits(meta: dict) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--gguf", required=True, help="the model's shard 1")
+    ap.add_argument("--gguf", required=True, help="the model's shard 1 (or any shard of a split model)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     src = Path(a.gguf)
-    r = gguf.GGUFReader(str(src))
-    meta = {k: f.contents() for k, f in r.fields.items() if not k.startswith("GGUF.")}
-    arch = meta.get("general.architecture")
-    if arch != "qwen4exp":
-        print("this is %r, not a qwen4exp file" % (arch,))
+    shard_paths = shards_of(src)
+    if not shard_paths[0].is_file():
+        print("missing metadata shard 1: %s" % shard_paths[0])
         return 1
-    p = "qwen4exp."
-    block_count = int(meta[p + "block_count"])
-    n_mtp = int(meta.get(p + "nextn_predict_layers", 0) or 0)
-    trunk = block_count - n_mtp
-    if n_mtp <= 0:
-        print("the file has no in-file MTP block (block_count %d); nothing to cut" % block_count)
-    splits = merged_splits(meta)
-    drop_prefix = "blk.%d." % trunk
+    readers = []
+    try:
+        r = gguf.GGUFReader(str(shard_paths[0]))
+        readers.append(r)
+        meta = {k: f.contents() for k, f in r.fields.items() if not k.startswith("GGUF.")}
+        arch = meta.get("general.architecture")
+        if arch != "qwen4exp":
+            print("this is %r, not a qwen4exp file" % (arch,))
+            return 1
+        p = "qwen4exp."
+        block_count = int(meta[p + "block_count"])
+        n_mtp = int(meta.get(p + "nextn_predict_layers", 0) or 0)
+        trunk = block_count - n_mtp
+        splits = merged_splits(meta)
 
-    w = gguf.GGUFWriter(a.out, arch="qwen4exp")
-    w.data_alignment = r.alignment
-    written = 0
-    for key, f in r.fields.items():
-        # The output is one shard: split.count / split.no / split.tensors.count of the source would make the
-        # engine and the packer look for shards beside it.
-        if key.startswith("GGUF.") or key == "general.architecture" or key.startswith("split."):
-            continue
-        vtype = gguf.GGUFValueType(f.types[0])
-        subtype = gguf.GGUFValueType(f.types[1]) if len(f.types) > 1 else None
-        val = f.contents()
-        if key == p + "block_count":
-            val = trunk
-        elif key == p + "nextn_predict_layers":
-            continue
-        elif key in (p + "attention.compress_ratios", p + "attention.recurrent_layers"):
-            val = list(val)[:trunk]
-        w.add_key_value(key, val, vtype, subtype)
+        split_count = int(meta.get("split.count", 1) or 1)
+        split_tensors_count = int(meta.get("split.tensors.count", 0) or 0)
+        missing_shards: list[tuple[int, Path]] = []
+        for idx, sp in enumerate(shard_paths[1:], start=2):
+            if sp.is_file():
+                readers.append(gguf.GGUFReader(str(sp)))
+            else:
+                missing_shards.append((idx, sp))
 
-    for t in r.tensors:
-        if t.name.startswith(drop_prefix) or t.name == "per_layer_token_embd.weight":
-            continue
-        data = t.data
-        if t.name in splits:
-            rows = int(t.shape[1]) if len(t.shape) > 1 else 1
-            if rows <= 0:
-                print("%s: no output rows" % t.name)
+        all_tensors = [t for rd in readers for t in rd.tensors]
+        has_ple = any(t.name == "per_layer_token_embd.weight" for t in all_tensors)
+        if split_count > 1 and missing_shards:
+            # Allow omitting only the trailing single-tensor PLE shard when all other tensors are loaded.
+            only_last_missing = (
+                len(missing_shards) == 1
+                and missing_shards[0][0] == split_count
+                and len(readers) == split_count - 1
+            )
+            ple_tail_ok = (
+                only_last_missing
+                and (
+                    split_tensors_count <= 0
+                    or len(all_tensors) >= split_tensors_count
+                    or (not has_ple and len(all_tensors) + 1 == split_tensors_count)
+                )
+            )
+            if not ple_tail_ok:
+                names = ", ".join(str(sp) for _, sp in missing_shards)
+                print("missing model shard(s) containing trunk tensors: %s" % names)
                 return 1
-            # row_bytes counts BYTES: a quantized tensor's view is already uint8, an F32/BF16 one is not.
-            row_bytes = data.nbytes // rows
-            flat = data.reshape(-1).view(np.uint8)
-            for name, r0, r1 in splits[t.name]:
-                part = np.ascontiguousarray(flat[r0 * row_bytes:r1 * row_bytes]).reshape(r1 - r0, row_bytes)
-                w.add_tensor(name, part, raw_dtype=t.tensor_type)
-                written += 1
-        else:
-            w.add_tensor(t.name, data, raw_dtype=t.tensor_type)
-            written += 1
-        if written % 64 == 0:
-            print("%d tensors" % written, flush=True)
 
-    w.write_header_to_file()
-    w.write_kv_data_to_file()
-    w.write_tensors_to_file()
-    w.close()
-    print("wrote %s: %d tensors, trunk %d (+%d MTP left out), %d splits"
-          % (a.out, written, trunk, n_mtp, sum(len(v) for v in splits.values())))
-    return 0
+        has_merged = any(t.name in splits for t in all_tensors)
+        if n_mtp <= 0 and not has_merged:
+            print("the file has no in-file MTP block (block_count %d) and no merged tensors; nothing to cut" % block_count)
+            return 0
+
+        w = gguf.GGUFWriter(a.out, arch="qwen4exp")
+        w.data_alignment = r.alignment
+        written = 0
+        for key, f in r.fields.items():
+            # The output is one shard: split.count / split.no / split.tensors.count of the source would make the
+            # engine and the packer look for shards beside it.
+            if key.startswith("GGUF.") or key == "general.architecture" or key.startswith("split."):
+                continue
+            vtype = gguf.GGUFValueType(f.types[0])
+            subtype = gguf.GGUFValueType(f.types[1]) if len(f.types) > 1 else None
+            val = f.contents()
+            if vtype == gguf.GGUFValueType.ARRAY and len(val) == 0:
+                continue
+            if key == p + "block_count":
+                val = trunk
+            elif key == p + "nextn_predict_layers":
+                continue
+            elif key in (p + "attention.compress_ratios", p + "attention.recurrent_layers"):
+                val = list(val)[:trunk]
+            w.add_key_value(key, val, vtype, subtype)
+
+        for t in all_tensors:
+            if _is_dropped_block(t.name, trunk) or t.name == "per_layer_token_embd.weight":
+                continue
+            data = t.data
+            if t.name in splits:
+                rows = int(t.shape[1]) if len(t.shape) > 1 else 1
+                expected_rows = splits[t.name][-1][2]
+                if rows != expected_rows:
+                    print("%s: merged output rows %d != expected %d" % (t.name, rows, expected_rows))
+                    return 1
+                # row_bytes counts BYTES: a quantized tensor's view is already uint8, an F32/BF16 one is not.
+                row_bytes = data.nbytes // rows
+                flat = data.reshape(-1).view(np.uint8)
+                for name, r0, r1 in splits[t.name]:
+                    part = np.ascontiguousarray(flat[r0 * row_bytes:r1 * row_bytes]).reshape(r1 - r0, row_bytes)
+                    w.add_tensor(name, part, raw_dtype=t.tensor_type)
+                    written += 1
+            else:
+                w.add_tensor(t.name, data, raw_dtype=t.tensor_type)
+                written += 1
+            if written % 64 == 0:
+                print("%d tensors" % written, flush=True)
+
+        w.write_header_to_file()
+        w.write_kv_data_to_file()
+        w.write_tensors_to_file()
+        w.close()
+        print("wrote %s: %d tensors, trunk %d (+%d MTP left out), %d splits"
+              % (a.out, written, trunk, n_mtp, sum(len(v) for v in splits.values())))
+        return 0
+    finally:
+        for rd in readers:
+            mm = getattr(getattr(rd, "data", None), "_mmap", None)
+            if mm is not None:
+                mm.close()
 
 
 if __name__ == "__main__":

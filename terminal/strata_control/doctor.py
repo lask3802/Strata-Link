@@ -375,6 +375,15 @@ def inspect(config_path: Path | None, *, profile_id: str | None = None, live: bo
         # for a later switch to the MTP. Its absence then does not make the model unusable (strata_control/drafting.py loads the drafter that is there).
         components.append(_item(arg.lstrip("-"), _location(raw, cfg, config_path, active_engine_dir=active_engine_dir), kind, required=not (arg == "--mtp" and not _drafter_needs_mtp(cfg))))
 
+    try:
+        from strata_control import drafting as _drafting
+        custom_df2 = _drafting.custom_pack(cfg)
+        if custom_df2 is not None and _drafter_is_dflash2(cfg) and "--draft-model" not in args:
+            pack_path = _location(str(custom_df2), cfg, config_path, active_engine_dir=active_engine_dir)
+            components.append(_item("dflash2/pack", pack_path, "file", required=not _drafting.mtp_ready(args)))
+    except Exception:                                    # noqa: BLE001 - diagnostic only
+        pass
+
     vision = cfg.get("vision")
     if isinstance(vision, dict):
         for key in ("exe", "mmproj", "model"):
