@@ -578,10 +578,10 @@ inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
 // and a tensor name present in two shards (GGUF has no index to say which one is meant).
 class GgufModel {
 public:
-    explicit GgufModel(const std::vector<std::string>& paths) {
+    explicit GgufModel(const std::vector<std::string>& paths, bool allow_omitted_ple_tail = false) {
         if (paths.empty()) throw std::runtime_error("GGUF: a model needs at least one shard");
         for (const auto& p : paths) shards_.push_back(std::make_unique<GgufFile>(p));
-        validate_split();
+        validate_split(allow_omitted_ple_tail);
         for (size_t i = 0; i < shards_.size(); ++i)
             for (const auto& t : shards_[i]->tensors()) {
                 const auto ins = index_.emplace(t.name, std::make_pair(i, &t));
@@ -622,34 +622,46 @@ public:
     }
 
 private:
-    void validate_split() const {
+    void validate_split(bool allow_omitted_ple_tail = false) const {
         const size_t n = shards_.size();
         const MetaValue* count0 = shards_[0]->get("split.count");
-        if (n == 1) {
+        const bool omitted_tail = allow_omitted_ple_tail && count0 && count0->u == (uint64_t) n + 1 && n >= 1;
+        if (n == 1 && !omitted_tail) {
             if (count0 && count0->u > 1)
                 throw std::runtime_error("GGUF: " + shards_[0]->path() + " is shard 1 of " + std::to_string(count0->u) +
                                          ", but it was opened as a whole model");
             return;
         }
+        const uint64_t expected_count = omitted_tail ? count0->u : (uint64_t) n;
         if (!shards_[0]->get("general.architecture"))
             throw std::runtime_error("GGUF: " + shards_[0]->path() + " has no general.architecture; the first shard "
                                      "of a split model carries the metadata");
         const MetaValue* total = shards_[0]->get("split.tensors.count");
         uint64_t tensors = 0;
+        bool has_ple = false;
         for (size_t i = 0; i < n; ++i) {
             const GgufFile& g = *shards_[i];
             const MetaValue* count = g.get("split.count");
             const MetaValue* no = g.get("split.no");
             const MetaValue* tc = g.get("split.tensors.count");
-            if (!count || !no || count->u != n || no->u != i || (total && (!tc || tc->u != total->u)))
+            if (!count || !no || count->u != expected_count || no->u != i || (total && (!tc || tc->u != total->u)))
                 throw std::runtime_error("GGUF: " + g.path() + " does not declare itself shard " + std::to_string(i + 1) +
-                                         " of " + std::to_string(n) + " of this model (split.count / split.no / "
+                                         " of " + std::to_string(expected_count) + " of this model (split.count / split.no / "
                                          "split.tensors.count)");
             tensors += g.tensors().size();
+            for (const auto& t : g.tensors())
+                if (t.name == "per_layer_token_embd.weight") has_ple = true;
         }
-        if (total && tensors != total->u)
+        if (omitted_tail) {
+            if (has_ple || (total && tensors + 1 != total->u))
+                throw std::runtime_error("GGUF: omitted final shard " + std::to_string(expected_count) + " of " +
+                                         std::to_string(expected_count) + " is not a single-tensor PLE table (loaded " +
+                                         std::to_string(tensors) + " tensors, split.tensors.count is " +
+                                         std::to_string(total ? total->u : 0) + ")");
+        } else if (total && tensors != total->u) {
             throw std::runtime_error("GGUF: the " + std::to_string(n) + " shards hold " + std::to_string(tensors) +
                                      " tensors, but split.tensors.count is " + std::to_string(total->u));
+        }
     }
 
     std::vector<std::unique_ptr<GgufFile>> shards_;
@@ -818,10 +830,20 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     for (const Key& k : keys)
         if (!read_int(k.key, g.*k.field, k.required)) return err;
 
-    int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
+    int64_t value_length = g.head_dim, ff_shexp = g.n_ff, n_mtp = 0;
     if (!read_int("attention.value_length", value_length, false) ||
         !read_int("expert_shared_feed_forward_length", ff_shexp, false))
         return err;
+    if (const MetaValue* v = f.get(p + "nextn_predict_layers")) {
+        if (!v->is_num() || v->type == MetaType::F32 || v->type == MetaType::F64 || v->type == MetaType::BOOL)
+            return p + "nextn_predict_layers is not an integer";
+        n_mtp = (int64_t) v->u;
+    }
+    if (n_mtp < 0 || n_mtp >= g.n_layers)
+        return p + "nextn_predict_layers = " + std::to_string(n_mtp) + " out of range for block_count = " +
+               std::to_string(g.n_layers);
+    g.n_layers -= n_mtp;
+    g.n_mtp_layers = n_mtp;
     if (value_length != g.head_dim)
         return p + "attention.value_length = " + std::to_string(value_length) + " and attention.key_length = " +
                std::to_string(g.head_dim) + ": the attention kernels use one head width for both";
@@ -853,9 +875,13 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         return p + "rope.dimension_count = " + std::to_string(g.n_rot) + " is not an even slice of the head widths";
 
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
-    // block) exactly on the full-attention layers.
+    // block) exactly on the full-attention layers.  A published GGUF with an in-file MTP tail carries one entry
+    // per block (trunk + MTP); validate the trunk entries and ignore/verify the tail entries.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
-        if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
+        const uint64_t total_blocks = (uint64_t) (g.n_layers + g.n_mtp_layers);
+        if (v->type != MetaType::ARRAY ||
+            (v->count != (uint64_t) g.n_layers && !(g.n_mtp_layers > 0 && v->count == total_blocks)) ||
+            v->items.size() != v->count)
             return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
                    " layers";
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's

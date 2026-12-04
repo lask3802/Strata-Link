@@ -235,8 +235,18 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     ck(cudaMemcpy(nw.data(), d_new, nw.size() * 4, cudaMemcpyDeviceToHost), "down");
     {   // a hash of the new kernel's output bits (bitwise A/B of two builds / switches)
         uint64_t hh = 1469598103934665603ull;
-        for (float x : nw) { uint32_t u; std::memcpy(&u, &x, 4); hh = (hh ^ u) * 1099511628211ull; }
+        size_t nonfinite = 0;
+        for (float x : nw) {
+            if (!std::isfinite(x)) ++nonfinite;
+            uint32_t u;
+            std::memcpy(&u, &x, 4);
+            hh = (hh ^ u) * 1099511628211ull;
+        }
         std::printf("NEWHASH %016llx\n", (unsigned long long) hh);
+        if (nonfinite) {
+            std::printf("FAIL: new kernel produced %zu non-finite values\n", nonfinite);
+            return 1;
+        }
     }
     // 1. FP64 reference on a sample of queries
     double err_old = 0, err_new = 0, err_im = 0, ref_scale = 0;

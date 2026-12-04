@@ -200,10 +200,15 @@ def focused_recovery_prompt(tok, ids, generated):
     head = ids[:ids.index(end[0])]
     if not tok.decode(head).startswith("<|im_start|>system\n"):
         return None
-    old, new = tok.encode(HIGH_EFFORT, parse_special=False), tok.encode(LOW_EFFORT, parse_special=False)
-    for i in range(len(head) - len(old) + 1):
-        if head[i:i + len(old)] == old:
-            return ids[:i] + new + ids[i + len(old):] + list(generated)
+    for old_s, new_s in (
+        (HIGH_EFFORT, LOW_EFFORT),
+        ("Reasoning effort is set to xhigh.", "Reasoning effort is set to low."),
+        ("Reasoning effort is set to high.", "Reasoning effort is set to low."),
+    ):
+        old, new = tok.encode(old_s, parse_special=False), tok.encode(new_s, parse_special=False)
+        for i in range(len(head) - len(old) + 1):
+            if head[i:i + len(old)] == old:
+                return ids[:i] + new + ids[i + len(old):] + list(generated)
     return None
 
 

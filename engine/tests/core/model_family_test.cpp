@@ -52,9 +52,11 @@ struct Dims {
 // Qwen3.6-35B-A3B (unsloth/Qwen3.6-35B-A3B-MTP-GGUF, every quant) and Qwen3.8-Flash-Next, as their files say
 const Dims kQwen36 = {41, 2048, 16, 2, 256, 256, 8, 512, 512, 4, 128, 16, 32, 4096, 4, 1, 0, 0, 0, 0};
 const Dims kFlashNext = {48, 2560, 24, 2, 256, 512, 10, 640, 640, 4, 128, 16, 48, 6144, 4, 0, 4, 320, 4, 128};
+const Dims kQwen4_35B = {41, 2048, 16, 2, 256, 256, 8, 512, 512, 4, 128, 16, 32, 4096, 4, 1, 4, 256, 4, 128};
 // tiny models of each family for the layout checks (every tensor F32, a few KB)
 const Dims kTiny36 = {5, 64, 2, 1, 16, 4, 2, 32, 32, 4, 8, 2, 4, 32, 4, 1, 0, 0, 0, 0};
 const Dims kTinyFlash = {8, 64, 2, 1, 16, 4, 2, 32, 32, 4, 8, 2, 4, 32, 4, 0, 2, 8, 2, 8};
+const Dims kTinyQwen4Mtp = {5, 64, 2, 1, 16, 4, 2, 32, 32, 4, 8, 2, 4, 32, 4, 1, 2, 8, 2, 8};
 
 std::vector<Kv> metadata(const char* arch, const Dims& d, uint64_t vocab) {
     const std::string p = std::string(arch) + ".";
@@ -78,6 +80,7 @@ std::vector<Kv> metadata(const char* arch, const Dims& d, uint64_t vocab) {
     if (std::string(arch) == "qwen35moe") {
         kv.push_back(fixture::u32(p + "nextn_predict_layers", d.nextn));
     } else {
+        if (d.nextn > 0) kv.push_back(fixture::u32(p + "nextn_predict_layers", d.nextn));
         kv.push_back(fixture::u32(p + "hyper_connection.count", d.hc));
         kv.push_back(fixture::u32(p + "hyper_connection.low_rank", d.hc_lr));
         kv.push_back(fixture::u32(p + "attention.indexer.head_count", d.idx_heads));
@@ -90,7 +93,7 @@ std::vector<Kv> metadata(const char* arch, const Dims& d, uint64_t vocab) {
 }
 
 /// The tensors the layout table of `g` names, as F32 fixtures.
-std::vector<Tensor> tensors_of(const strata::core::ModelGeometry& g) {
+std::vector<Tensor> tensors_of(const strata::core::ModelGeometry& g, bool fused = false) {
     std::vector<Tensor> ts;
     uint8_t seed = 1;
     auto add = [&](const std::string& name, const std::vector<int64_t>& shape) {
@@ -99,7 +102,7 @@ std::vector<Tensor> tensors_of(const strata::core::ModelGeometry& g) {
     };
     for (const auto& w : strata::core::global_tensors(g)) add(w.name, w.shape);
     for (int64_t l = 0; l < g.n_layers + g.n_mtp_layers; ++l)
-        for (const auto& w : strata::core::layer_tensors(g, l)) add("blk." + std::to_string(l) + "." + w.name, w.shape);
+        for (const auto& w : strata::core::layer_tensors(g, l, fused)) add("blk." + std::to_string(l) + "." + w.name, w.shape);
     return ts;
 }
 
@@ -109,7 +112,7 @@ bool geometry_of(const fs::path& p, strata::core::ModelGeometry& g, int64_t& k, 
 }
 
 std::string layout_error(const fs::path& dir, const char* arch, const Dims& d, uint64_t vocab,
-                         void (*mutate)(std::vector<Tensor>&)) {
+                         void (*mutate)(std::vector<Tensor>&), bool fused = false) {
     const fs::path meta = dir / "meta.gguf";
     fixture::write(meta, metadata(arch, d, vocab), {});
     strata::core::ModelGeometry g;
@@ -139,7 +142,7 @@ std::string layout_error(const fs::path& dir, const char* arch, const Dims& d, u
         g.idx_key_dim = (int64_t) d.idx_key;
         g.n_vocab = (int64_t) vocab;
     }
-    std::vector<Tensor> ts = tensors_of(g);
+    std::vector<Tensor> ts = tensors_of(g, fused);
     if (mutate) mutate(ts);
     const fs::path model = dir / (std::string(arch) + "-tiny.gguf");
     fixture::write(model, metadata(arch, d, vocab), ts);
@@ -192,10 +195,12 @@ int main(int argc, char** argv) {
     std::printf("model_family_test\n");
     TempDir d;
     {
+        const bool is_q4_lite = std::string(strata::core::kGeometryName) == "q4_lite";
+        const Dims& kCompiled = is_q4_lite ? kQwen4_35B : kFlashNext;
         // the guards
         const fs::path q36 = d.path / "q36.gguf", fn = d.path / "fn.gguf", other = d.path / "other.gguf";
         fixture::write(q36, metadata("qwen35moe", kQwen36, 8), {});
-        fixture::write(fn, metadata("qwen4exp", kFlashNext, 8), {});
+        fixture::write(fn, metadata("qwen4exp", kCompiled, 8), {});
         fixture::write(other, {fixture::str("general.architecture", "llama")}, {});
         const strata::GgufFile a(q36.string()), b(fn.string()), c(other.string());
         check(strata::model_family(a) == strata::ModelFamily::Qwen35Moe &&
@@ -218,10 +223,12 @@ int main(int argc, char** argv) {
               "a qwen35moe file without ssm.time_step_rank is refused, naming the key");
     }
     {
+        const bool is_q4_lite = std::string(strata::core::kGeometryName) == "q4_lite";
+        const Dims& kCompiled = is_q4_lite ? kQwen4_35B : kFlashNext;
         // the geometry of the real models, from their metadata values
         const fs::path q36 = d.path / "q36g.gguf", fn = d.path / "fng.gguf";
         fixture::write(q36, metadata("qwen35moe", kQwen36, 248320), {});
-        fixture::write(fn, metadata("qwen4exp", kFlashNext, 248320), {});
+        fixture::write(fn, metadata("qwen4exp", kCompiled, 248320), {});
         strata::core::ModelGeometry g;
         int64_t k = 0;
         std::string err;
@@ -241,22 +248,62 @@ int main(int argc, char** argv) {
         check(!strata::core::compiled_geometry_mismatch(g).empty(), "Qwen3.6 does not match the compiled kernels");
         strata::core::ModelGeometry f;
         const bool okf = geometry_of(fn, f, k, err);
-        const strata::core::ModelGeometry c;
-        check(okf && strata::core::compiled_geometry_mismatch(f).empty() && k == 10 && f.n_expert == c.n_expert &&
+        const strata::core::ModelGeometry c = strata::core::kCompiledGeometry;
+        check(okf && strata::core::compiled_geometry_mismatch(f).empty() && k == c.n_expert_used && f.n_expert == c.n_expert &&
                   f.ssm_conv_channels == c.ssm_conv_channels && f.n_vocab == c.n_vocab && f.hc_dim() == c.hc_dim(),
-              "Flash-Next's metadata gives exactly the compiled geometry");
-        Dims coder = kFlashNext;
+              "compiled qwen4exp metadata gives exactly the compiled geometry");
+        Dims coder = kCompiled;
         coder.experts = 256;
         const fs::path cp = d.path / "coder.gguf";
         fixture::write(cp, metadata("qwen4exp", coder, 8), {});
         check(geometry_of(cp, f, k, err) && f.n_expert == 256 && strata::core::compiled_geometry_mismatch(f).empty(),
-              "the Coder's 256 experts are a run-time size, not a kernel mismatch");
+              "256 experts are a run-time size, not a kernel mismatch");
         Dims wrong = kQwen36;
         wrong.inner = 4000;
         const fs::path wp = d.path / "wrong.gguf";
         fixture::write(wp, metadata("qwen35moe", wrong, 8), {});
         check(!geometry_of(wp, f, k, err) && err.find("ssm.inner_size") != std::string::npos,
               "an inconsistent ssm.inner_size is refused");
+        // Explicit nextn_predict_layers = 0 must be accepted (HIGH-4 regression guard for flash_next / stripped qwen4exp)
+        {
+            std::vector<Kv> kv0 = metadata("qwen4exp", kCompiled, 8);
+            bool replaced = false;
+            for (auto& kv : kv0) {
+                if (kv.key == "qwen4exp.nextn_predict_layers") {
+                    kv = fixture::u32("qwen4exp.nextn_predict_layers", 0);
+                    replaced = true;
+                } else if (kv.key == "qwen4exp.block_count" && kCompiled.nextn > 0) {
+                    kv = fixture::u32("qwen4exp.block_count", kCompiled.block_count - kCompiled.nextn);
+                }
+            }
+            if (!replaced) kv0.push_back(fixture::u32("qwen4exp.nextn_predict_layers", 0));
+            const fs::path z0 = d.path / "nextn0.gguf";
+            fixture::write(z0, kv0, {});
+            strata::core::ModelGeometry g0;
+            int64_t k0 = 0;
+            std::string e0;
+            check(geometry_of(z0, g0, k0, e0) && g0.n_mtp_layers == 0 &&
+                      g0.n_layers == (int64_t) (kCompiled.block_count - kCompiled.nextn),
+                  "explicit qwen4exp.nextn_predict_layers = 0 is accepted" + (e0.empty() ? std::string() : ": " + e0));
+        }
+        // Out-of-range nextn_predict_layers >= block_count is still refused
+        {
+            std::vector<Kv> kvb = metadata("qwen4exp", kCompiled, 8);
+            bool replaced = false;
+            for (auto& kv : kvb)
+                if (kv.key == "qwen4exp.nextn_predict_layers") {
+                    kv = fixture::u32("qwen4exp.nextn_predict_layers", kCompiled.block_count);
+                    replaced = true;
+                }
+            if (!replaced) kvb.push_back(fixture::u32("qwen4exp.nextn_predict_layers", kCompiled.block_count));
+            const fs::path zb = d.path / "nextn_bad.gguf";
+            fixture::write(zb, kvb, {});
+            strata::core::ModelGeometry gb;
+            int64_t kb = 0;
+            std::string eb;
+            check(!geometry_of(zb, gb, kb, eb) && eb.find("nextn_predict_layers") != std::string::npos,
+                  "out-of-range nextn_predict_layers >= block_count is refused");
+        }
     }
     {
         // the layout tables
@@ -265,6 +312,9 @@ int main(int argc, char** argv) {
         const std::string ef = layout_error(d.path, "qwen4exp", kTinyFlash, 16, nullptr);
         check(ef.empty(), "a complete qwen4exp file passes its layout (hyper-connections, indexer)" +
                               (ef.empty() ? std::string() : ": " + ef));
+        const std::string eq4 = layout_error(d.path, "qwen4exp", kTinyQwen4Mtp, 16, nullptr, /*fused=*/true);
+        check(eq4.empty(), "a fused qwen4exp file with in-file MTP block passes its layout" +
+                               (eq4.empty() ? std::string() : ": " + eq4));
         std::string e = layout_error(d.path, "qwen35moe", kTiny36, 16, [](std::vector<Tensor>& ts) {
             for (auto& t : ts)
                 if (t.name == "blk.1.ssm_conv1d.weight") t.shape[1] += 1;

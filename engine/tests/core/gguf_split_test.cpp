@@ -8,12 +8,20 @@
 #include "gguf_fixture.hpp"
 
 #include "strata/artifact/gguf_split.hpp"
+#include "strata/core/native_head.hpp"
 
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <type_traits>
 #include <vector>
+
+static_assert(
+    std::is_same_v<decltype(&strata::core::NativeEmbed::load),
+                   bool (strata::core::NativeEmbed::*)(const std::vector<std::string>&, int64_t, int64_t,
+                                                       std::string&, bool)>,
+    "NativeEmbed::load must accept allow_omitted_ple_tail");
 
 namespace fs = std::filesystem;
 
@@ -214,6 +222,65 @@ int main(int argc, char** argv) {
             first_ok = g && m.in_bounds(*g, 2);
         } catch (...) {}
         check(truncated && first_ok, "a truncated shard: its last tensor is out of bounds, the others are not");
+    }
+    // Omitted trailing single-tensor PLE shard (--stage-worker without --ple-gguf, HIGH-2)
+    {
+        TempDir d;
+        const fs::path s1 = d.path / ("q4-" + shard_name(1, 2));
+        const fs::path s2 = d.path / ("q4-" + shard_name(2, 2));
+        std::vector<fixture::Kv> kv1 = fixture::split_keys(0, 2, 4);
+        kv1.insert(kv1.begin(), fixture::str("general.architecture", "qwen4exp"));
+        fixture::write(s1, kv1,
+                       {{"token_embd.weight", {32, 32}, F32, 1},
+                        {"output.weight", {32, 32}, F32, 2},
+                        {"blk.0.attn_q.weight", {32, 32}, F32, 3}});
+        // Shard 2 is missing on disk (worker without 11.5 GB PLE shard):
+        // Default strict path refuses; allow_missing_tail + allow_omitted_ple_tail succeeds.
+        std::string strict_err;
+        try { strata::gguf_split_paths(s1.string()); } catch (const std::exception& e) { strict_err = e.what(); }
+        check(strict_err.find("missing model shard") != std::string::npos,
+              "omitted PLE tail: default gguf_split_paths still refuses missing shard 2");
+        const auto paths = strata::gguf_split_paths(s1.string(), /*allow_missing_tail=*/true);
+        check(paths.size() == 1 && paths[0] == s1.string(),
+              "omitted PLE tail: allow_missing_tail returns shard 1");
+        // Constructing GgufModel with default allow_omitted_ple_tail=false on {s1} must still refuse
+        // (regression guard for NativeEmbed::load / HIGH-2 follow-up lask-6185).
+        std::string default_model_err;
+        try {
+            const strata::GgufModel m_strict(paths);
+        } catch (const std::exception& e) {
+            default_model_err = e.what();
+        }
+        check(default_model_err.find("opened as a whole model") != std::string::npos,
+              "omitted PLE tail: strict GgufModel(paths) still refuses 1-of-2 without opt-in");
+        std::string open_err;
+        try {
+            const strata::GgufModel m(paths, /*allow_omitted_ple_tail=*/true);
+            size_t emb_shard = 9;
+            const strata::TensorInfo* emb = m.find("token_embd.weight", &emb_shard);
+            check(m.size() == 1 && m.find("blk.0.attn_q.weight") != nullptr &&
+                      emb != nullptr && emb_shard == 0 && m.in_bounds(*emb, emb_shard) &&
+                      m.find("per_layer_token_embd.weight") == nullptr,
+                  "omitted PLE tail: GgufModel opens shard 1 (with token_embd) when split.tensors.count == loaded + 1");
+        } catch (const std::exception& e) {
+            open_err = e.what();
+        }
+        check(open_err.empty(), "omitted PLE tail: no error" + (open_err.empty() ? std::string() : ": " + open_err));
+        // If missing tail shard had > 1 tensor (split.tensors.count == 5, loaded == 2), still refused!
+        const fs::path b1 = d.path / ("bad-" + shard_name(1, 2));
+        std::vector<fixture::Kv> kvb = fixture::split_keys(0, 2, 5);
+        kvb.insert(kvb.begin(), fixture::str("general.architecture", "qwen4exp"));
+        fixture::write(b1, kvb,
+                       {{"output.weight", {32, 32}, F32, 1}, {"blk.0.attn_q.weight", {32, 32}, F32, 2}});
+        std::string bad_err;
+        try {
+            const strata::GgufModel mb({b1.string()}, /*allow_omitted_ple_tail=*/true);
+        } catch (const std::exception& e) {
+            bad_err = e.what();
+        }
+        check(bad_err.find("single-tensor PLE") != std::string::npos,
+              "omitted PLE tail: refuses when omitted tail shard held >1 tensor");
+        (void) s2;
     }
     std::printf(g_fail ? "gguf_split_test: %d FAILED\n" : "gguf_split_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
