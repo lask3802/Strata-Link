@@ -212,7 +212,26 @@ int main() {
     CHECK(strata::cc_of(12, 0, true) == 120);
     // sm_100 and the older cards get nothing from this file; the sm_86 / sm_60 tables are unchanged by the flag
     CHECK(nv_default_env(10, 0, false).empty());
+#ifdef STRATA_Q4_OPT
+    {
+        unset("STRATA_SM75_PERF");
+        const auto t75 = nv_default_env(7, 5, false);
+        CHECK(t75.size() == 15);
+        CHECK(find(t75, "STRATA_SIDE_MIXER") && *find(t75, "STRATA_SIDE_MIXER") == "2");
+        CHECK(find(t75, "STRATA_EXP_MODE") && *find(t75, "STRATA_EXP_MODE") == "8");
+        CHECK(find(t75, "STRATA_QFUSE") && *find(t75, "STRATA_QFUSE") == "1");
+        CHECK(find(t75, "STRATA_SMALL_UNR") && *find(t75, "STRATA_SMALL_UNR") == "3");
+        CHECK(find(t75, "STRATA_NO_MMVQ_ROWS2") && *find(t75, "STRATA_NO_MMVQ_ROWS2") == "1");
+        CHECK(nv_default_env(7, 5, true).empty());
+        put("STRATA_SM75_PERF", "0");
+        CHECK(nv_default_env(7, 5, false).empty());
+        put("STRATA_SM75_PERF", "1");
+        CHECK(nv_default_env(7, 5, false).size() == 15);
+        unset("STRATA_SM75_PERF");
+    }
+#else
     CHECK(nv_default_env(7, 5, false).empty());
+#endif
     {
         const auto a = nv_default_env(8, 6, false), b = nv_default_env(8, 6, true);
         CHECK(!a.empty() && a == b);               // STRATA_DEFAULTS=026 does not touch the 2026-10 sm_86 table
@@ -223,7 +242,11 @@ int main() {
         CHECK(!find(a, "STRATA_ADAPT_NOWAIT"));
         CHECK(find(a, "STRATA_ADAPT_LAG") && *find(a, "STRATA_ADAPT_LAG") == "2");
         CHECK(find(a, "STRATA_GR_UP75") && *find(a, "STRATA_GR_UP75") == "1");
+#ifdef STRATA_Q4_OPT
+        CHECK(find(a, "STRATA_QFUSE") && *find(a, "STRATA_QFUSE") == "1");
+#else
         CHECK(!find(a, "STRATA_QFUSE"));   // #6583: opt-in on sm_86 (conflicts with GR_UP75 + 1-token self_commit)
+#endif
         CHECK(find(p, "STRATA_ADAPT_NOWAIT") && *find(p, "STRATA_ADAPT_NOWAIT") == "1");
         CHECK(find(p, "STRATA_ADAPT_LAG") && *find(p, "STRATA_ADAPT_LAG") == "2");
         // sm_86 <= 13 GiB (RTX 3060/3070/3080) gets ADAPT_FETCH=2 (not under 026); 16 GiB (A4000) gets neither; > 16 GiB (3090/A6000) gets VERIFY_DEVICE_HITS=1

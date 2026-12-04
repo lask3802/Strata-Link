@@ -173,6 +173,34 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_TOPK_SAMPLE", "1"},
             {"STRATA_SELECT_LONG", "1"},
         };
+#ifdef STRATA_Q4_OPT
+    } else if (mj == 7 && mn == 5) {
+        // Turing (RTX 2080 Ti / RTX 20xx / T4, sm_75) on Qwen4-35B-A3B (q4_lite CUDA build only):
+        // Measured on RTX 2080 Ti 11 GB (UD-IQ3_XXS + MTP, --kv int8 --spec 4, 16K):
+        //   single-GPU code_py 96.2 -> 121.8 tok/s (+26.6%), ctx_4096 98.5 -> 115.1 tok/s (+16.8%);
+        //   dual-node (2080 Ti Main + 3080 Worker, K=20..22, bf16 link): 146.4 -> 162.4 tok/s (+10.9%),
+        //   128K Needle-in-a-Haystack exact PASS.
+        // STRATA_SM75_PERF=0, STRATA_Q4_OPT=0, or STRATA_DEFAULTS=026 leaves the table out; every other
+        // geometry (flash_next / Inkling / HIP / SYCL / Metal) leaves STRATA_Q4_OPT undefined (unchanged).
+        if (!strata::core::q4_opt_enabled() || off("STRATA_SM75_PERF") || defaults026) return t;
+        t = {
+            {"STRATA_ADAPT_LAG", "2"},
+            {"STRATA_CPU_IQ_ALL_EXACT1", "1"},
+            {"STRATA_SIDE_MIXER", "2"},
+            {"STRATA_ATTN_DAILY", "1"},
+            {"STRATA_QSA_ROWS", "1"},
+            {"STRATA_B6_MMVQ_ROWS", "1"},
+            {"STRATA_DEQUANT_SIDE", "1"},
+            {"STRATA_LFUSE", "1"},
+            {"STRATA_QFUSE", "1"},
+            {"STRATA_SMALL_UNR", "3"},
+            {"STRATA_PLE_COMPACT", "1"},
+            {"STRATA_PLE_COPY_STREAM", "1"},
+            {"STRATA_NO_MMVQ_ROWS2", "1"},
+            {"STRATA_EXP_MODE", "8"},
+            {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
+        };
+#endif
     } else if (mj == 6 && mn == 0) {
         if (off("STRATA_SM60_PERF")) return t;
         t = {
@@ -257,11 +285,12 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
         // paths they replace (24 of 24 greedy answers were identical on the Spark; no KL run), so the line does not say "exact".
         const bool sm120 = mj == 12 && mn == 0;
         const bool sm70 = mj == 7 && (mn == 0 || mn == 2);
+        const bool sm75 = mj == 7 && mn == 5;
         // ADAPT_FETCH (a card of 16 GiB or less) is not bit-exact either: the line then says so and names its own way back
         std::fprintf(stderr, "strata: %s: %zu %sspeed switches on by default (%s=0 turns them off%s; a switch you set is kept%s): ",
-                     sm86 ? "sm_86 (Ampere)" : sm89 ? "sm_89 (Ada)" : sm121 ? "sm_121 (GB10)" : sm120 ? "sm_120 (Blackwell)" : sm70 ? "sm_70 (Volta)" : "sm_60 (Pascal)", set.size(), sm121 || fetch_set ? "" : "exact ",
-                     sm86 ? "STRATA_SM86_PERF" : sm89 ? "STRATA_SM89_PERF" : sm121 ? "STRATA_SM121_PERF" : sm120 ? "STRATA_SM120_PERF" : sm70 ? "STRATA_SM70_PERF" : "STRATA_SM60_PERF",
-                     sm89 || sm121 || sm120 || sm70 ? ", as does STRATA_DEFAULTS=026" : "",
+                     sm86 ? "sm_86 (Ampere)" : sm89 ? "sm_89 (Ada)" : sm121 ? "sm_121 (GB10)" : sm120 ? "sm_120 (Blackwell)" : sm70 ? "sm_70 (Volta)" : sm75 ? "sm_75 (Turing)" : "sm_60 (Pascal)", set.size(), sm121 || fetch_set ? "" : "exact ",
+                     sm86 ? "STRATA_SM86_PERF" : sm89 ? "STRATA_SM89_PERF" : sm121 ? "STRATA_SM121_PERF" : sm120 ? "STRATA_SM120_PERF" : sm70 ? "STRATA_SM70_PERF" : sm75 ? "STRATA_SM75_PERF" : "STRATA_SM60_PERF",
+                     sm89 || sm121 || sm120 || sm70 || sm75 ? ", as does STRATA_DEFAULTS=026" : "",
                      fetch_set ? "; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off" : "");
         for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);
         std::fprintf(stderr, "\n");
