@@ -94,52 +94,6 @@ FORM = {
 NATIVE_PLE_KEY = {"Q2_0", "Q8_0", "IQ3_XXS", "IQ4_XS"}
 KIND = {"BF16": "4", "F16": "5", "F32": "2"}
 
-# Qwen4-35B-A3B merged weights ([A|B] along output dim ne1; llama.cpp qwen4exp create_merged). Each part becomes
-# its own index row in the engine's separate form; NativeDense serves quantized native parts as row-range views
-# of the merged GGUF tensor, and pack parts are dequantized from their row range.
-FUSED = {
-    "attn_qkv_gate.weight": ("attn_qkv.weight", "attn_gate.weight"),
-    "ssm_beta_alpha.weight": ("ssm_beta.weight", "ssm_alpha.weight"),
-    "hc_attn_down_inject.weight": ("hc_attn_down.weight", "hc_attn_inject.weight"),
-    "hc_ffn_down_inject.weight": ("hc_ffn_down.weight", "hc_ffn_inject.weight"),
-}
-
-
-def trunk_layers(md: dict) -> int | None:
-    """block_count minus nextn_predict_layers for the file's architecture, or None if block_count is absent."""
-    arch = md.get("general.architecture") or "qwen4exp"
-    p = str(arch) + "."
-    if p + "block_count" not in md:
-        return None
-    n = int(md[p + "block_count"])
-    mtp = int(md.get(p + "nextn_predict_layers", 0) or 0)
-    return n - mtp if 0 < mtp < n else n
-
-
-def is_nextn(name: str, n_trunk: int | None) -> bool:
-    """A blk.<l>. tensor of the in-file MTP block (l >= trunk count): packed as the drafter, not the trunk."""
-    return n_trunk is not None and name.startswith("blk.") and int(name.split(".")[1]) >= n_trunk
-
-
-def fused_parts(name: str, shape, md: dict):
-    """[(part_name, ne0, ne1, row_start)] for a merged weight, or None for an ordinary tensor."""
-    suf = re.sub(r"^blk\.\d+\.", "", name)
-    if suf not in FUSED or len(shape) != 2:
-        return None
-    arch = md.get("general.architecture") or "qwen4exp"
-    p = str(arch) + "."
-    gi = lambda k, d: int(md.get(p + k, d))
-    state, kh, vh = gi("ssm.state_size", 128), gi("ssm.group_count", 16), gi("ssm.time_step_rank", 48)
-    conv_ch, value_dim = 2 * state * kh + state * vh, state * vh
-    hc, hc_lr = gi("hyper_connection.count", 4), gi("hyper_connection.low_rank", 320)
-    w0, w1 = {"attn_qkv_gate.weight": (conv_ch, value_dim), "ssm_beta_alpha.weight": (vh, vh),
-              "hc_attn_down_inject.weight": (hc_lr, hc), "hc_ffn_down_inject.weight": (hc_lr, hc)}[suf]
-    if w0 + w1 != int(shape[1]):
-        raise ValueError(f"{name}: merged width {shape[1]} != the geometry's {w0}+{w1}")
-    pre = name[:len(name) - len(suf)]
-    a, b = FUSED[suf]
-    return [(pre + a, int(shape[0]), w0, 0), (pre + b, int(shape[0]), w1, w0)]
-
 
 def form_of(name: str):
     return FORM.get(re.sub(r"^blk\.\d+\.", "", name))
@@ -322,44 +276,28 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
     return "2", data, len(data), rec
 
 
-def _model_meta(model: Model) -> dict:
-    files = getattr(model, "files", None)
-    if files:
-        return files[0].metadata
-    for g, *_ in model.where.values():
-        if getattr(g, "metadata", None):
-            return g.metadata
-    return {}
-
-
 def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     """Every non-expert tensor of the model: the floats the engine reads from the pack into dense.bin in the form it
     reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
-    md = _model_meta(model)
-    n_trunk = trunk_layers(md)
+    if any(n.endswith(".attn_qkv_gate.weight") for n in model.where):
+        print("this GGUF uses llama.cpp's merged tensors (attn_qkv_gate / ssm_beta_alpha / hc_*_down_inject); "
+              "write the trunk view with terminal/tools/qwen4_split_gguf.py and pack that file")
+        return 1
     todo, problems = [], []
     for name, (g, t, mm, p) in model.where.items():
-        if is_expert(t.name) or t.name in NOT_IN_PACK or is_nextn(t.name, n_trunk):
+        if is_expert(t.name) or t.name in NOT_IN_PACK:
             continue
-        if len(t.shape) > 2:
-            print("tensor %s has %d dimensions; the index holds two" % (t.name, len(t.shape)))
+        if len(t.shape) > 3:
+            print("tensor %s has %d dimensions; the index holds three" % (t.name, len(t.shape)))
             return 1
-        try:
-            parts = fused_parts(name, t.shape, md)
-        except ValueError as exc:
-            problems.append(str(exc))
-            continue
-        whole = [(name, int(t.shape[0]), int(t.shape[1]) if len(t.shape) > 1 else 0, 0)]
-        for pname, ne0, ne1, rstart in (parts if parts is not None else whole):
-            is_part = parts is not None
-            # quantized: served from the GGUF unless the engine reads it from the pack (FORM), which takes
-            # --compat-bf16 to dequantize - except the native PLE key encodings
-            form = form_of(pname)
-            native = t.type_name not in FLOAT and (form is None or (
-                pname == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY))
-            if t.type_name not in FLOAT and not native and not compat_bf16:
-                problems.append(f"{pname} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
-            todo.append((pname, g, t, mm, p, native, rstart, ne1, is_part))
+        # quantized: served from the GGUF unless the engine reads it from the pack (FORM), which takes
+        # --compat-bf16 to dequantize - except the native PLE key encodings
+        form = form_of(name)
+        native = t.type_name not in FLOAT and (form is None or (
+            name == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY))
+        if t.type_name not in FLOAT and not native and not compat_bf16:
+            problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
+        todo.append((name, g, t, mm, p, native))
     # refused before anything is written: the previous pack stays as it was
     if problems:
         for m in problems[:8]:
@@ -371,17 +309,17 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     served = 0
     converted, records = [], []
     with open(out / "dense.bin.tmp", "wb") as fo:
-        for name, g, t, mm, p, native, rstart, rcount, is_part in todo:
+        for name, g, t, mm, p, native in todo:
             ne0 = int(t.shape[0])
-            ne1 = rcount if is_part else (int(t.shape[1]) if len(t.shape) > 1 else 0)
+            ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
+            # Use zero for an absent third dimension, as for absent ne1.
+            ne2 = int(t.shape[2]) if len(t.shape) > 2 else 0
             if native:
                 served += 1
-                rows.append([name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), "8", "0", "32"] + ["0"] * 7)
+                rows.append([t.name, "0", "0", "0", "0", "0", "0", str(ne0), str(ne1), str(ne2), "8", "0", "32"]
+                            + ["0"] * 7)
                 continue
             raw = tensor_bytes(mm, g, t)
-            if is_part:
-                rb = raw.nbytes // int(t.shape[1])
-                raw = raw[rstart * rb:(rstart + rcount) * rb]
             try:
                 got = convert(name, t.type_name, raw, compat_bf16)
             except ValueError as e:
@@ -398,8 +336,8 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
                 records.append(rec)
                 if "--compat-bf16" in rec["method"]:          # the rounding the flag allowed
                     converted.append({"name": name, "source_type": t.type_name, "bytes": len(data)})
-            rows.append([name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
-                         "0", "0", "1"] + ["0"] * 7)
+            rows.append([t.name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
+                         str(ne2), "0", "0", "1"] + ["0"] * 7)
             fo.write(data)
             pad = (-len(data)) % ALIGN
             fo.write(b"\0" * pad)
@@ -439,8 +377,15 @@ def write_index(out, rows, src, served, n_extra, publish=True):
     for r in rows:
         r[5] = str(at)
         at += (int(r[6]) + ALIGN - 1) // ALIGN * ALIGN
+    # Emit pack format v4 only when a tensor needs ne2 so 2-D packs remain compatible.
+    version = 4 if any(len(r) >= 20 and int(r[9]) != 0 for r in rows) else 3
+    if version == 3:
+        # Drop an all-zero ne2 column rather than writing a v4 file no model needs: an engine that reads only
+        # v3 then keeps working on a pack that has nothing new in it.
+        rows = [r[:9] + r[10:] if len(r) >= 20 else r for r in rows]
     with open(out / "index.txt.tmp", "w", encoding="utf-8", newline="\n") as fo:
-        fo.write("# strata pack index v3 -- generated by tools/iq_pack.py (native experts) from %s\n" % src.name)
+        fo.write("# strata pack index v%d -- generated by tools/iq_pack.py (native experts) from %s\n"
+                 % (version, src.name))
         fo.write("# align %d pool %d tensors %d\n" % (ALIGN, at, len(rows)))
         for r in rows:
             fo.write(" ".join(r) + "\n")
@@ -448,35 +393,6 @@ def write_index(out, rows, src, served, n_extra, publish=True):
         (out / "index.txt.tmp").replace(out / "index.txt")
     print("index.txt: %d tensors, %d served natively, %d in extra.bin, arena %.2f GiB"
           % (len(rows), served, n_extra, at / 2**30))
-
-
-def _tensor_views(gguf_file, tensor_map: dict, mm) -> dict:
-    """Map canonical tensor names (including split parts of merged Qwen4 tensors) -> (tensor, rstart, rcount, is_part)."""
-    views = {}
-    md = getattr(gguf_file, "metadata", None) or {}
-    for tname, t in tensor_map.items():
-        parts = fused_parts(tname, t.shape, md)
-        if parts is not None:
-            for pname, _ne0, ne1, rstart in parts:
-                views[pname] = (t, rstart, ne1, True)
-        else:
-            ne1 = int(t.shape[1]) if len(t.shape) > 1 else 0
-            views[tname] = (t, 0, ne1, False)
-    return views
-
-
-def _view_bytes(mm, gguf_file, view) -> np.ndarray:
-    t, rstart, rcount, is_part = view
-    raw = tensor_bytes(mm, gguf_file, t)
-    if not is_part:
-        return raw
-    rb = raw.nbytes // int(t.shape[1])
-    return raw[rstart * rb:(rstart + rcount) * rb]
-
-
-def _view_shape(view) -> list[int]:
-    t, _rstart, rcount, is_part = view
-    return [int(t.shape[0]), rcount] if is_part else list(t.shape)
 
 
 def index_from_base(a, src, base, out, g, T, mm) -> int:
@@ -487,24 +403,17 @@ def index_from_base(a, src, base, out, g, T, mm) -> int:
     bg = G.GGUFFile(base_src)
     BT = {t.name: t for t in bg.tensors}
     bmm = np.memmap(base_src, dtype=np.uint8, mode="r")
-    try:
-        src_views = _tensor_views(g, T, mm)
-        base_views = _tensor_views(bg, BT, bmm)
-    except ValueError as exc:
-        print(str(exc))
-        return 1
     header, rows = read_index(base / "index.txt")
     new_rows, extra = [], []
     served = 0
     for name, f in rows.items():
-        sv, bv = src_views.get(name), base_views.get(name)
-        if sv is None or bv is None:
+        t, bt = T.get(name), BT.get(name)
+        if t is None or bt is None:
             print("tensor %s missing from one of the models" % name)
             return 1
-        t, bt = sv[0], bv[0]
         if t.type_name in FLOAT and bt.type_name in FLOAT:
-            if t.type_name != bt.type_name or _view_shape(sv) != _view_shape(bv) or \
-                    not np.array_equal(_view_bytes(mm, g, sv), _view_bytes(bmm, bg, bv)):
+            if t.type_name != bt.type_name or t.shape != bt.shape or \
+                    not np.array_equal(tensor_bytes(mm, g, t), tensor_bytes(bmm, bg, bt)):
                 print("float tensor %s differs from the base model; this pack cannot reuse its dense.bin" % name)
                 return 1
             new_rows.append(list(f))
@@ -512,10 +421,9 @@ def index_from_base(a, src, base, out, g, T, mm) -> int:
             if t.type_name != "BF16":
                 print("unexpected float type %s for %s" % (t.type_name, name))
                 return 1
-            raw_b = _view_bytes(mm, g, sv).tobytes()
-            nbytes = len(raw_b)
+            nbytes = t.expected_bytes()
             off = sum(len(b) + (-len(b)) % ALIGN for b in extra)
-            extra.append(raw_b)
+            extra.append(tensor_bytes(mm, g, t).tobytes())
             # file 3 = extra.bin, raw BF16 (index kind 4)
             new_rows.append([name, "3", "4", str(off), str(nbytes), "0", str(nbytes), f[7], f[8]] + ["0"] * 10)
         else:
@@ -543,25 +451,46 @@ def expert_layout(model: Model, src: pathlib.Path):
     shards do not start their data section at the same byte, so one role's data_start must not be used for
     another's (per-role data_start as in #255, gopinath87607)."""
     T = {n: w[1] for n, w in model.where.items()}
-    n_trunk = trunk_layers(_model_meta(model))
-    exps = [n for n in T if n.startswith("blk.") and n.endswith("_exps.weight") and not is_nextn(n, n_trunk)]
+    meta = model.files[0].metadata
+    exps = [n for n in T if n.startswith("blk.") and n.endswith("_exps.weight")]
+    # An in-file MTP block is not a routing layer of the trunk: the engine's table has exactly n_layers entries
+    # (Qwen4-35B-A3B: block_count 41, nextn_predict_layers 1 -> 40).  Its experts come from the drafter, if any.
+    n_mtp = int(meta.get("qwen4exp.nextn_predict_layers", 0) or 0)
+    if n_mtp > 0:
+        trunk = int(meta["qwen4exp.block_count"]) - n_mtp
+        exps = [n for n in exps if int(n.split(".")[1]) < trunk]
     if not exps:
         return "the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)"
-    n_layers = 1 + max(int(n.split(".")[1]) for n in exps)
-    n_expert = int(T["blk.0.ffn_gate_inp.weight"].shape[1])   # router rows = experts kept (pruned models ship < 512)
-    if any(int(T["blk.%d.ffn_gate_inp.weight" % l].shape[1]) != n_expert for l in range(n_layers)):
+    # Enumerate routing blocks after the dense prefix.
+    blocks = sorted({int(n.split(".")[1]) for n in exps})
+    block_base = blocks[0]
+    # "layer" as ever, where every block routes experts (every model packed before hy4-flash); "block" where the dense prefix makes the two differ
+    noun = "layer" if block_base == 0 else "block"
+    if blocks != list(range(block_base, block_base + len(blocks))):
+        return "the blocks that route experts are not contiguous (%s); native_experts.txt cannot index them" % (
+            ",".join(str(b) for b in blocks))
+    routers = ["blk.%d.ffn_gate_inp.weight" % b for b in blocks]
+    missing = [n for n in routers if n not in T]
+    if missing:
+        return "no router for %s" % ", ".join(missing)
+    n_expert = int(T[routers[0]].shape[1])   # router rows = experts kept (pruned models ship < 512)
+    if any(int(T[n].shape[1]) != n_expert for n in routers):
         return "the routers disagree on the expert count; a per-layer pruned model cannot be packed"
     layout, lines, offset, n_split = [], [], 0, 0
-    for l in range(n_layers):
-        names = ["blk.%d.ffn_%s_exps.weight" % (l, r) for r in ROLES]
+    for b in blocks:
+        # `l` is this block's EXPERT ORDINAL - the line's first column, which the engine requires contiguous
+        # from 0 - while `b` is its block, which names its tensors. The two are equal for a model where every
+        # block routes experts, i.e. for every model packed before hy4-flash.
+        l = b - block_base
+        names = ["blk.%d.ffn_%s_exps.weight" % (b, r) for r in ROLES]
         if any(n not in T for n in names):
-            return "layer %d: missing %s" % (l, ", ".join(n for n in names if n not in T))
+            return "%s %d: missing %s" % (noun, b, ", ".join(n for n in names if n not in T))
         ts = [T[n] for n in names]
         if any(t.expected_bytes() is None or len(t.shape) != 3 or int(t.shape[2]) != n_expert for t in ts):
-            return "layer %d: an expert tensor is not [*, *, %d] of whole blocks" % (l, n_expert)
+            return "%s %d: an expert tensor is not [*, *, %d] of whole blocks" % (noun, b, n_expert)
         per = [t.expected_bytes() // n_expert for t in ts]
         if per[0] != per[1] or ts[0].type_name != ts[1].type_name:
-            return "layer %d: gate and up differ in type" % l
+            return "%s %d: gate and up differ in type" % (noun, b)
         blob = per[0] + per[1] + per[2]
         nvfp4 = ts[0].type_name == "NVFP4" or ts[2].type_name == "NVFP4"
         if nvfp4:
@@ -570,8 +499,8 @@ def expert_layout(model: Model, src: pathlib.Path):
             # moves whole blobs (the arena, the device cache, the prefill staging, a second GPU) moves the scales
             # with the weights; the gate/up kernels read it. See tools/nvfp4_convert.py.
             # a mixed expert (e.g. NVFP4 gate/up + Q8_0 down) has the tail too, with 1.0 for the other projection
-            if any(t.type_name == "NVFP4" and "blk.%d.ffn_%s_exps.scale" % (l, r) not in T for t, r in zip(ts, ROLES)):
-                return "layer %d: NVFP4 experts without their .scale tensors" % l
+            if any(t.type_name == "NVFP4" and "blk.%d.ffn_%s_exps.scale" % (b, r) not in T for t, r in zip(ts, ROLES)):
+                return "%s %d: NVFP4 experts without their .scale tensors" % (noun, b)
             blob += NVFP4_TAIL
         layout.append((l, ts[0].type_id, ts[2].type_id, offset, blob, ts))
         ws = [model.where[n] for n in names]
@@ -702,6 +631,22 @@ def read_json(path: pathlib.Path):
         return None
 
 
+def engram_token_map(model):
+    """hy4-flash's `engram.token_map` as a numpy array, or None for a model without one.
+
+    The map compresses the vocabulary for the Engram lookup; its tail is the identity. It is returned rather
+    than written here so the caller decides the file name and the atomic rename.
+    """
+    # Any shard may carry the metadata; the first that has the key wins (check_split already made sure the
+    # shards agree).  gguf_reader keeps arrays WHOLE - unlike the engine's C++ reader, which samples the first
+    # 64 elements - which is the reason this conversion happens here at all.
+    for g in model.files:
+        values = g.metadata.get("hy_v4_flash.engram.token_map")
+        if values:
+            return np.atleast_1d(np.asarray(values, dtype=np.int64))
+    return None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--gguf", required=True, help="the model's shard 1")
@@ -821,6 +766,16 @@ def main() -> int:
     if not (out / "tokenizer" / "vocab.json").exists() or not (out / "tokenizer" / "chat_template.jinja").exists():
         subprocess.run([sys.executable, str(HERE / "strata_tokenizer.py"), "--gguf", str(src), "--out", str(out)],
                        check=True)   # writes <out>/tokenizer/
+
+    # Store the Engram token remapping in the pack for runtime lookup.
+    tmap = engram_token_map(model)
+    if tmap is not None:
+        mtmp = out / "engram_token_map.bin.tmp"
+        mtmp.write_bytes(tmap.astype("<i4").tobytes())
+        mtmp.replace(out / "engram_token_map.bin")
+        print("engram token map: %d entries -> engram_token_map.bin" % len(tmap))
+    else:
+        (out / "engram_token_map.bin").unlink(missing_ok=True)   # a previous model's, packed into this folder
 
     # ---- the experts.  native_experts.txt is written to a temporary name and renamed only when every layer is
     # in: a stop part-way (a layer split across shards, #171) left a partial native_experts.txt that the next setup

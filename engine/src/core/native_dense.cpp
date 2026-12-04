@@ -46,7 +46,7 @@ bool in_range(const std::string& name) {
 }
 int64_t gguf_trunk_layers(const strata::GgufFile& gguf) {
     const auto* arch = gguf.get("general.architecture");
-    if (!arch) return -1;
+    if (!arch || arch->s != "qwen4exp") return -1;
     const std::string p = arch->s + ".";
     const auto* bc = gguf.get(p + "block_count");
     if (!bc || !bc->is_num()) return -1;
@@ -212,7 +212,15 @@ bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
         return include_ple_key && (tensor.type == 42 || tensor.type == 18 || tensor.type == 23 || tensor.type == 8);
     static const char* suffixes[] = {".attn_qkv.weight", ".attn_gate.weight", ".attn_qkv_gate.weight", ".ssm_out.weight",
         ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight",
-        ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight"};
+        ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight",
+        // Include the split MLA query and KV projection weights.
+        ".attn_q_a.weight", ".attn_q_b.weight", ".attn_kv_a_mqa.weight",
+        ".ffn_gate.weight", ".ffn_up.weight", ".ffn_down.weight",
+        ".ffn_routed_down.weight", ".ffn_routed_up.weight",
+        ".hc_attn_fn.weight", ".hc_ffn_fn.weight",
+        ".indexer.attn_q_b.weight", ".indexer.attn_k.weight", ".indexer.proj.weight",
+        ".indexer_compressor_gate.weight", ".indexer_compressor_value.weight",
+        ".engram_kv.weight", ".nextn.eh_proj.weight"};
     for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
     return false;
 }
@@ -437,7 +445,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             const auto* tensors = gguf.get("split.tensors.count");
             if (gguf.get("general.architecture") && (!number || number->u == 0)) {
                 // splitter may copy general.architecture into every shard (Huihui abliterated re-split)
-                err = strata::check_engine_architecture(gguf);
+                // Validate that the file can be read before selecting the execution backend.
+                err = strata::check_architecture(gguf);
                 if (!err.empty()) return false;
                 have_architecture = true;
                 if (count && number && tensors && number->u == 0 && count->u > 1) {
@@ -589,7 +598,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         }
                     }
                     if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: the dense formats as held, and the packed copies
-                        strata::core::manifest::instance().tensors("dense", strata::ggml_type_name((uint32_t) tensor.type), 1, bytes);
+                        strata::core::manifest::instance().tensors("dense", strata::gguf_type_name((uint32_t) tensor.type), 1, bytes);
                         if (packed) strata::core::manifest::instance().tensors("dense_packed_copy", "Q8_0", 1, bytes);
                     }
                     pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data), std::move(packed), do_inplace});

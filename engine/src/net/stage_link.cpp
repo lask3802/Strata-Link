@@ -84,7 +84,7 @@ size_t stage_rows_bytes(StageRows f, size_t rows, size_t width) {
 }
 
 // the K/V element types a hello names, by their id in row_formats' bits 16-23 (0: none)
-constexpr const char* kKvElems[] = {"", "fp16", "int8", "q4_0", "k8v4"};
+constexpr const char* kKvElems[] = {"", "fp16", "int8", "q4_0", "k8v4", "fp8"};
 
 uint32_t stage_kv_elem_bits(const std::string& kv) {
     for (uint32_t i = 1; i < sizeof kKvElems / sizeof *kKvElems; ++i)

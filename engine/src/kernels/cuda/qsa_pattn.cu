@@ -277,7 +277,7 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
                                                          const float* __restrict__ blocks, int n_kv_heads, int n_chunks,
                                                          float* __restrict__ attn) {
     constexpr int NT = 64;
-    static_assert(G % 4 == 0 && (G * CHUNK) % NT == 0, "aligned float4 weight rows and whole transpose passes");
+    static_assert((G * CHUNK) % NT == 0, "whole transpose passes");
     static_assert(PS_BLK % 2 == 0 && (G * CHUNK) % 2 == 0, "aligned int64 row indices in every chunk");
     const int kvh = blockIdx.x, z = blockIdx.y;
     const int t = threadIdx.x;
@@ -333,19 +333,29 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
         const auto fold4 = [&](int cl, uint32_t codes, float sc) {
             const float v0 = (float) (int8_t) (codes & 0xFF) * sc, v1 = (float) (int8_t) ((codes >> 8) & 0xFF) * sc;
             const float v2 = (float) (int8_t) ((codes >> 16) & 0xFF) * sc, v3 = (float) (int8_t) (codes >> 24) * sc;
-            const float v[4] = {v0, v1, v2, v3};
-            const float4* w4 = reinterpret_cast<const float4*>(spt[cl]);
+            float ww[G];
+            if constexpr (G == 12) {   // Flash-Next: the three float4 loads this kernel has always had
+                const float4* w4 = reinterpret_cast<const float4*>(spt[cl]);
+                const float4 w0 = w4[0], w1 = w4[1], w2 = w4[2];
+                const float t12[12] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w, w2.x, w2.y, w2.z, w2.w};
 #pragma unroll
-            for (int h = 0; h < G; h += 4) {
-                const float4 w = w4[h / 4];
+                for (int h = 0; h < 12; ++h) ww[h] = t12[h];
+            } else if constexpr (G % 4 == 0) {   // aligned vector loads (q4_lite: G = 8 -> two float4 loads)
+                const float4* w4 = reinterpret_cast<const float4*>(spt[cl]);
 #pragma unroll
-                for (int d = 0; d < 4; ++d) {
-                    a[d][h]     = fmaf(w.x, v[d], a[d][h]);
-                    a[d][h + 1] = fmaf(w.y, v[d], a[d][h + 1]);
-                    a[d][h + 2] = fmaf(w.z, v[d], a[d][h + 2]);
-                    a[d][h + 3] = fmaf(w.w, v[d], a[d][h + 3]);
+                for (int h = 0; h < G; h += 4) {
+                    const float4 w = w4[h / 4];
+                    ww[h] = w.x; ww[h + 1] = w.y; ww[h + 2] = w.z; ww[h + 3] = w.w;
                 }
+            } else {                             // other widths: plain loads, any G
+#pragma unroll
+                for (int h = 0; h < G; ++h) ww[h] = spt[cl][h];
             }
+            const float v[4] = {v0, v1, v2, v3};
+#pragma unroll
+            for (int h = 0; h < G; ++h)
+#pragma unroll
+                for (int d = 0; d < 4; ++d) a[d][h] = fmaf(ww[h], v[d], a[d][h]);
         };
         const auto vld = [&](int cl, uint32_t& codes, float& sc) {
             const long long r = srow[cl];
@@ -430,7 +440,7 @@ bool qsa_pattn_batch_any_arch(const float* q, const QsaAttnPools& pools, const i
     if (n_q <= 0) return true;
     if constexpr (G != 8 && G != 12) return false;
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
-        !pools.page_table || pools.k_q == nullptr || pools.v_q == nullptr || pools.k_q4 != nullptr ||
+        !pools.page_table || qsa_pools_fp8(pools) || pools.k_q == nullptr || pools.v_q == nullptr || pools.k_q4 != nullptr ||
         pools.v_q4 != nullptr || !pools.k_scale || !pools.v_scale)
         return false;
     const cudaStream_t st = (cudaStream_t) stream;

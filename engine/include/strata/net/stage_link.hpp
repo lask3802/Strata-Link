@@ -156,7 +156,7 @@ inline constexpr uint32_t kStageCapPark = 1u << 30;
 inline constexpr uint32_t kStageCapSession = 1u << 29;
 /// The 128-bit token of a session file's worker half (SessionPut / SessionGet): all zeros is no token.
 using StageToken = std::array<uint64_t, 2>;
-/// the row_formats bits for a K/V element type as --kv names it (fp16, int8, q4_0, k8v4); 0 for another name
+/// the row_formats bits for a K/V element type as --kv names it (fp16, int8, q4_0, k8v4, fp8); 0 for another name
 uint32_t stage_kv_elem_bits(const std::string& kv);
 /// both hellos carry their K/V element type
 bool stage_kv_elem_both(const StageHello& a, const StageHello& b);

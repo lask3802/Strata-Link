@@ -23,14 +23,15 @@ bool rdna_gr_enabled();
 void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
                         unsigned long long* sb = nullptr, int si = 0);
 void rdna_gr_init();
+void rdna_gr_mark_bad(int dev);
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
 namespace {
 
-constexpr int N = (int) strata::core::kCompiledGeometry.n_embd;
-constexpr int HC = (int) strata::core::kCompiledGeometry.hc;
+constexpr int N = (int) (strata::core::kCompiledGeometry.n_embd >= 512 ? strata::core::kCompiledGeometry.n_embd : 2560);
+constexpr int HC = (int) (strata::core::kCompiledGeometry.hc > 0 ? strata::core::kCompiledGeometry.hc : 4);
 constexpr int D = N * HC;
-constexpr int LR = (int) strata::core::kCompiledGeometry.hc_lr;
+constexpr int LR = (int) (strata::core::kCompiledGeometry.hc_lr >= 32 ? strata::core::kCompiledGeometry.hc_lr : 320);
 constexpr int PR = LR + HC;
 constexpr int LU = LR / 32;
 constexpr int H = N / 2;
@@ -38,13 +39,21 @@ constexpr int TH = 256, WV = TH / 32;
 constexpr int HQ = H / 8 / 32;
 constexpr int UC = 16;
 constexpr int UB = N / UC;
-static_assert(HC == 4 && N % (2 * 8 * 32) == 0 && N % UC == 0 && LR % 32 == 0,
-              "rdna_gr geometry invariants");
-static_assert((LR / (2 * WV) + 1) * 2 * HC >= UB,
-              "rdna_gr_fused grid must cover all up blocks");
+constexpr bool kRdnaGrShapeOk = strata::core::kCompiledGeometry.hc == 4 &&
+                                (strata::core::kCompiledGeometry.n_embd % 512) == 0 &&
+                                strata::core::kCompiledGeometry.hc_lr >= 32 &&
+                                (strata::core::kCompiledGeometry.hc_lr % 32) == 0 &&
+                                (LR / (2 * WV) + 1) * 2 * HC >= UB;
+static_assert(HQ >= 1 && 32 * HQ * 8 == H, "the down read needs whole 32x8 blocks per half stream");
+static_assert(H % 4 == 0, "the down read loads float4");
+static_assert(LR % 32 == 0, "up reads LR / 8 uint4 per lane pair");
+static_assert(LR % (2 * WV) == 0, "the a8 inject row is rg = LR / (RW * WV)");
+static_assert(N % UC == 0, "up covers N in UC columns");
+static_assert(8 * UC <= TH, "T * UC lanes fit a block, the threads read one token each up to 8");
 
 unsigned* g_gr_bar[64] = {};
 int g_gr_can_fuse[64] = {};   // 0 unknown, 1 no, 2 yes
+int g_gr_off[64] = {};        // set by the verifier's check (fused_gr_check): the read disagreed, the default one runs
 
 struct RdnaGr {
     FusedGrArgs a[kFusedGrMaxT];
@@ -531,7 +540,7 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
     if (sb) gpu_stamp(sb, si, st);
     if (m.a[0].s_down != nullptr && m.a[0].s_up != nullptr) {
         const bool fused_req = gr_fused_requested();
-        constexpr int kFusedBlocks = (LR / (2 * WV) + 1) * 2 * HC;  // 168 blocks
+        constexpr int kFusedBlocks = (LR / (2 * WV) + 1) * 2 * HC;  // 136 on q4_lite, 168 on Flash-Next
         if (fused_req && m.bar != nullptr && sb == nullptr && dev >= 0 && dev < 64) {
             if (g_gr_can_fuse[dev] == 0) {
                 int cus = 0, per = 0;
@@ -563,16 +572,18 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
 }  // namespace
 
 bool rdna_gr_enabled() {
+    if constexpr (!kRdnaGrShapeOk) return false;
     static const int env = [] {
         if (const char* v = std::getenv("STRATA_GR_RDNA")) return v[0] == '1' ? 1 : 0;
         if (const char* f = std::getenv("STRATA_HIP_FAST_DEC")) return f[0] == '1' ? 2 : 0;
         return 0;
     }();
     if (env == 0) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return env == 1;
+    if (g_gr_off[dev]) return false;
     if (env == 1) return true;
     static int arch_ok[64] = {};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
     if (arch_ok[dev] == 0) {
         cudaDeviceProp p{};
         arch_ok[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
@@ -591,6 +602,11 @@ void rdna_gr_init() {
         if (cudaMemset(bar, 0, 64) == cudaSuccess) g_gr_bar[dev] = bar;
         else cudaFree(bar);
     }
+}
+
+// fused_gr_check found the rdna read disagreeing with the plain read on this card: the default read runs instead.
+void rdna_gr_mark_bad(int dev) {
+    if (dev >= 0 && dev < 64) g_gr_off[dev] = 1;
 }
 
 void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
@@ -623,6 +639,7 @@ void rdna_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* s
 bool rdna_gr_enabled() { return false; }
 void rdna_gr_read_multi(const FusedGrArgs*, int, float*, void*, unsigned long long*, int) {}
 void rdna_gr_init() {}
+void rdna_gr_mark_bad(int) {}
 
 #endif
 

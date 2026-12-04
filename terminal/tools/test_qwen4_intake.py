@@ -376,11 +376,11 @@ class SyntheticSets(unittest.TestCase):
         self.assertTrue(any("Q2_K" in b for b in v["blockers"]), v["blockers"])
 
     def test_an_unknown_pre_tokenizer_is_case_c(self):
-        r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "pre", lambda fs: fs[0]["metadata"].__setitem__("tokenizer.ggml.pre", "qwen99")),
+        r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "pre", lambda fs: fs[0]["metadata"].__setitem__("tokenizer.ggml.pre", "qwen5")),
                     build_tokenizer=True)
         v = r["verdict"]
         self.assertEqual(v["case"], "C")
-        self.assertTrue(any("'qwen99'" in b and "pre" in b for b in v["blockers"]), v["blockers"])
+        self.assertTrue(any("'qwen5'" in b and "pre" in b for b in v["blockers"]), v["blockers"])
 
     def test_qwen4_pre_tokenizer_uses_qwen35_with_ignore_merges(self):
         r = analyse(files_for("fn_unsloth_ud_q4_k_xl", "pre-qwen4", lambda fs: fs[0]["metadata"].__setitem__("tokenizer.ggml.pre", "qwen4")),

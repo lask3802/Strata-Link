@@ -50,7 +50,6 @@ void native_gdn_set_enabled(bool v) { g_gdn.store(v, std::memory_order_relaxed);
 bool native_gdn_enabled() { return g_gdn.load(std::memory_order_relaxed); }
 void native_router_set_enabled(bool v) { g_router.store(v, std::memory_order_relaxed); }
 bool native_router_enabled() { return g_router.load(std::memory_order_relaxed); }
-bool native_router_topk_supported(int n_expert, int k) { return n_expert == 512 && k == 10; }
 void native_qsa_set_enabled(bool v) { g_qsa.store(v, std::memory_order_relaxed); }
 bool native_qsa_enabled() { return g_qsa.load(std::memory_order_relaxed); }
 void native_qsa_indexer_set_enabled(bool v) { g_qsa_indexer.store(v, std::memory_order_relaxed); }

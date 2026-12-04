@@ -205,6 +205,60 @@ __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict
     const float inverse_selected_sum = 1.0f / selected_sum;
     if (lane < K) weights[lane] = selected * inverse_selected_sum;
 }
+#ifdef STRATA_Q4_OPT
+// qwen4-opt (alesha-pro/Strata 0d42d69f1a): the 256 / 8 router of the q4_lite shape without the full softmax.  Top-K on the logits (exp is monotonic, the 1 / sum
+// over all experts cancels in the renormalisation), then the softmax of the K selected logits only: 8 expf instead of 256.  The same experts as route_topk, the
+// weights within fp32 rounding of it.  A separate kernel: route_topk (Qwen3.6, the Coder) keeps its bits.
+template <int NE, int K>
+__launch_bounds__(256, 1)
+__global__ void route_topk_logits(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
+                                  int n_tok) {
+    static_assert(NE % 32 == 0 && K <= 32, "experts in whole warps, at most 32 picks");
+    constexpr int V = NE / 32;
+    const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
+    if (tk >= n_tok) return;
+    logits += (size_t) tk * NE; ids += (size_t) tk * K; weights += (size_t) tk * K;
+    const int lane = threadIdx.x;
+    float values[V];
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        values[i] = logits[lane + i * 32];
+        if (__isnanf(values[i])) values[i] = -FLT_MAX;
+    }
+    float sel_logit = -FLT_MAX;
+    float top0_logit = -FLT_MAX;
+#pragma unroll
+    for (int rank = 0; rank < K; ++rank) {
+        float best = values[0];
+        int expert = lane;
+#pragma unroll
+        for (int i = 1; i < V; ++i) {
+            if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
+        }
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) {
+            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+        }
+        if (rank == 0) top0_logit = best;
+        if ((expert & 31) == lane) {
+#pragma unroll
+            for (int i = 0; i < V; ++i) {
+                if (lane + i * 32 == expert) values[i] = -INFINITY;   // unrolled register mask: no dynamic values[expert / 32] local-memory spill
+            }
+            ids[rank] = expert;
+        }
+        if (rank == lane) sel_logit = best;
+    }
+    const float w_raw = (lane < K) ? expf(sel_logit - top0_logit) : 0.0f;
+    float selected_sum = w_raw;
+#pragma unroll
+    for (int mask = 16; mask; mask >>= 1) selected_sum += __shfl_xor_sync(0xffffffffu, selected_sum, mask, 32);
+    selected_sum = max(selected_sum, 6.103515625e-5f);
+    if (lane < K) weights[lane] = w_raw / selected_sum;
+}
+#endif
 bool valid(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
     return p && address % 4 == 0 && bytes <= UINTPTR_MAX - address;
@@ -249,6 +303,17 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
+#ifdef STRATA_Q4_OPT
+void native_router_topk_logits(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream) {
+    if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * 256 * 4) || !valid(ids, (size_t) n_tok * 8 * 4) ||
+        !valid(weights, (size_t) n_tok * 8 * 4))
+        throw std::invalid_argument("native_router_topk_logits: a stream and aligned [n,256] / [n,8] buffers");
+    route_topk_logits<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, n_tok < 8 ? n_tok : 8), 0, static_cast<cudaStream_t>(stream)>>>(
+        logits, ids, weights, n_tok);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+#endif
 
 // STRATA_ROUTE_RESIDENT (EXPERIMENTAL, opt-in, changes the output): residency-biased routing for 512 x 10.
 // After the top-10: for the ranks lo..hi a non-resident expert is replaced by the best resident expert not already
@@ -262,30 +327,29 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
 // (a swap changes the set already picked), but the scan is coalesced (lane j reads f = j, j + 32, ...) and reduced
 // within the warp.  The bits are unchanged: a strictly greater logit wins, the smallest expert index breaks ties,
 // and the softmax is the same expression.
-template <int NE, int K>
 __global__ void route_resident_k(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
                                  const int32_t* __restrict__ res, int n_tok, float margin, int lo, int hi,
                                  unsigned long long* __restrict__ stats) {
     const int t = blockIdx.x;
     if (t >= n_tok) return;
     const int lane = (int) threadIdx.x;
-    const float* l = logits + (size_t) t * NE;
-    int32_t* id = ids + (size_t) t * K;
-    int32_t my[K];
-    for (int r = 0; r < K; ++r) my[r] = id[r];
+    const float* l = logits + (size_t) t * 512;
+    int32_t* id = ids + (size_t) t * 10;
+    int32_t my[10];
+    for (int r = 0; r < 10; ++r) my[r] = id[r];
     int swaps = 0, tail = 0, before = 0;
     if (lane == 0)
-        for (int r = 0; r < K; ++r) before += res[my[r]] < 0;
-    for (int r = lo; r <= hi && r < K; ++r) {
+        for (int r = 0; r < 10; ++r) before += res[my[r]] < 0;
+    for (int r = lo; r <= hi && r < 10; ++r) {
         const int e = my[r];
         if (res[e] >= 0) continue;                      // already resident: uniform across the warp
         if (lane == 0) ++tail;
         float bv = -INFINITY;
         int bi = -1;
-        for (int f = lane; f < NE; f += 32) {
+        for (int f = lane; f < 512; f += 32) {
             if (res[f] < 0) continue;
             bool used = false;
-            for (int q = 0; q < K; ++q) used |= my[q] == f;
+            for (int q = 0; q < 10; ++q) used |= my[q] == f;
             if (used) continue;
             if (l[f] > bv) { bv = l[f]; bi = f; }
         }
@@ -300,17 +364,17 @@ __global__ void route_resident_k(const float* __restrict__ logits, int32_t* __re
     }
     int after = 0;
     if (lane == 0)
-        for (int r = 0; r < K; ++r) after += res[my[r]] < 0;
+        for (int r = 0; r < 10; ++r) after += res[my[r]] < 0;
     const int sw = __shfl_sync(0xffffffffu, swaps, 0);
     if (sw) {
         float m = -INFINITY;
-        for (int r = 0; r < K; ++r) m = fmaxf(m, l[my[r]]);
-        float ex[K], sum = 0.0f;
-        for (int r = 0; r < K; ++r) { ex[r] = expf(l[my[r]] - m); sum += ex[r]; }
-        for (int r = 0; r < K; ++r) weights[(size_t) t * K + r] = ex[r] / sum;
+        for (int r = 0; r < 10; ++r) m = fmaxf(m, l[my[r]]);
+        float ex[10], sum = 0.0f;
+        for (int r = 0; r < 10; ++r) { ex[r] = expf(l[my[r]] - m); sum += ex[r]; }
+        for (int r = 0; r < 10; ++r) weights[(size_t) t * 10 + r] = ex[r] / sum;
     }
     if (lane == 0) {
-        for (int r = 0; r < K; ++r) id[r] = my[r];
+        for (int r = 0; r < 10; ++r) id[r] = my[r];
         if (stats) {
             atomicAdd(stats + 0, (unsigned long long) tail);
             atomicAdd(stats + 1, (unsigned long long) sw);
@@ -322,20 +386,7 @@ __global__ void route_resident_k(const float* __restrict__ logits, int32_t* __re
 void native_route_resident(const float* logits, int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, float margin,
                            int rank_lo, int rank_hi, unsigned long long* stats, void* stream) {
     if (!stream || n_tok < 1 || !res_layer) throw std::invalid_argument("native_route_resident: bad arguments");
-    route_resident_k<512, 10><<<(unsigned) n_tok, 32, 0, static_cast<cudaStream_t>(stream)>>>(
-        logits, ids, weights, res_layer, n_tok, margin, rank_lo, rank_hi, stats);
-    const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
-}
-void native_route_resident_topk(const float* logits, int32_t* ids, float* weights, const int32_t* res_layer, int n_expert, int k,
-                                int n_tok, float margin, int rank_lo, int rank_hi, unsigned long long* stats, void* stream) {
-    if (n_expert == 512 && k == 10) {
-        native_route_resident(logits, ids, weights, res_layer, n_tok, margin, rank_lo, rank_hi, stats, stream);
-        return;
-    }
-    if (!stream || n_tok < 1 || !res_layer || !native_router_topk_supported(n_expert, k))
-        throw std::invalid_argument("native_route_resident_topk: bad arguments");
-    route_resident_k<256, 8><<<(unsigned) n_tok, 32, 0, static_cast<cudaStream_t>(stream)>>>(
+    route_resident_k<<<(unsigned) n_tok, 32, 0, static_cast<cudaStream_t>(stream)>>>(
         logits, ids, weights, res_layer, n_tok, margin, rank_lo, rank_hi, stats);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
