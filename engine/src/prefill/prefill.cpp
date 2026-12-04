@@ -1826,7 +1826,6 @@ bool Prefill::reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int
     tap_layers_ = layers;
     tap_cap_ = cap_rows;
     tap_block_ = block_input;
-    if (tap_dev_ != nullptr) return true;
     size_t mine = 0;   // a layer split's stage keeps the taps of the layers it runs (the others arrive from the other stages)
     const auto style = tap_block_ ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output;
     for (int r : layers) {
@@ -1834,12 +1833,21 @@ bool Prefill::reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int
         if (l >= stage_lb_ && (stage_le_ < 0 || l < stage_le_)) ++mine;
     }
     if (mine == 0) return true;
-    if (cudaMalloc((void**) &tap_dev_, (size_t) cap_rows * mine * (size_t) n_embd * 4) != cudaSuccess) {
+    const size_t need_bytes = (size_t) cap_rows * mine * (size_t) n_embd * 4;
+    if (tap_dev_ != nullptr) {
+        if (need_bytes <= tap_dev_bytes_) return true;
+        cudaFree(tap_dev_);
+        tap_dev_ = nullptr;
+        tap_dev_bytes_ = 0;
+    }
+    if (cudaMalloc((void**) &tap_dev_, need_bytes) != cudaSuccess) {
         (void) cudaGetLastError();
         tap_dev_ = nullptr;
+        tap_dev_bytes_ = 0;
         err = "the prompt staging of the DFlash2 taps does not fit in VRAM";
         return false;
     }
+    tap_dev_bytes_ = need_bytes;
     return true;
 #else
     (void) layers; (void) cap_rows; (void) n_embd; (void) block_input;
@@ -1853,6 +1861,8 @@ void Prefill::clear_taps() {
         cudaFree(tap_dev_);
         tap_dev_ = nullptr;
     }
+    tap_dev_bytes_ = 0;
+    tap_block_ = false;
     tap_layers_.clear();
     on_taps = nullptr;
 }
@@ -9154,19 +9164,34 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     // each sub-chunk's tapped rows (positions >= tap_first_) go to their place in the staging, and the super-chunk's rows are handed to
     // on_taps, in position order, once all its layers are done
     std::vector<int> tap_slot;
-    const bool tap_on = !tap_layers_.empty() && on_taps && segs.size() == 1 && LB == 0 && LE == L && tap_cap_ > 0;
+    size_t lm_tap_count = 0;
+    bool tap_on = !tap_layers_.empty() && on_taps && segs.size() == 1 && LB == 0 && LE == L && tap_cap_ > 0;
     if (tap_on) {
-        if (tap_dev_ == nullptr &&
-            cudaMalloc((void**) &tap_dev_, (size_t) tap_cap_ * tap_layers_.size() * (size_t) g.n_embd * 4) != cudaSuccess) {
-            (void) cudaGetLastError();
-            tap_dev_ = nullptr;
-            err = "prefill: the DFlash2 tap staging does not fit in VRAM";
-            return false;
-        }
         tap_slot.assign((size_t) g.n_layers, -1);
         const auto lm_style = tap_block_ ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output;
         const auto lm_taps = strata::core::tap_plan::stage_layers(tap_layers_, lm_style, 0, (int) g.n_layers, (int) g.n_layers);
-        for (size_t i = 0; i < lm_taps.size(); ++i) tap_slot[(size_t) lm_taps[i]] = (int) i;
+        lm_tap_count = lm_taps.size();
+        for (size_t i = 0; i < lm_tap_count; ++i) tap_slot[(size_t) lm_taps[i]] = (int) i;
+        if (lm_tap_count == 0) {
+            tap_on = false;
+        } else {
+            const size_t need_bytes = (size_t) tap_cap_ * lm_tap_count * (size_t) g.n_embd * 4;
+            if (tap_dev_ != nullptr && need_bytes > tap_dev_bytes_) {
+                cudaFree(tap_dev_);
+                tap_dev_ = nullptr;
+                tap_dev_bytes_ = 0;
+            }
+            if (tap_dev_ == nullptr) {
+                if (cudaMalloc((void**) &tap_dev_, need_bytes) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    tap_dev_ = nullptr;
+                    tap_dev_bytes_ = 0;
+                    err = "prefill: the DFlash2 tap staging does not fit in VRAM";
+                    return false;
+                }
+                tap_dev_bytes_ = need_bytes;
+            }
+        }
     } else if (!tap_layers_.empty()) {
         err = "prefill (layer-major): the DFlash2 taps are not supported for this read";
         return false;
@@ -9285,8 +9310,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         const int64_t lo = std::min<int64_t>(T, std::max<int64_t>(0, tap_s0 - t0));
                         if (lo < T)
                             strata::kernels::df2_tap_rows(m.R + lo * D,
-                                                          tap_dev_ + (size_t) (t0 + lo - tap_s0) * tap_layers_.size() * (size_t) N + (size_t) tap_slot[(size_t) (l - 1)] * (size_t) N,
-                                                          (int64_t) tap_layers_.size() * N, N, (int) HC, (int) (T - lo), cs);
+                                                          tap_dev_ + (size_t) (t0 + lo - tap_s0) * lm_tap_count * (size_t) N + (size_t) tap_slot[(size_t) (l - 1)] * (size_t) N,
+                                                          (int64_t) lm_tap_count * N, N, (int) HC, (int) (T - lo), cs);
                     }
 #endif
                 }
@@ -9442,8 +9467,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         const int64_t lo = std::min<int64_t>(T, std::max<int64_t>(0, tap_s0 - t0));
                         if (lo < T)
                             strata::kernels::df2_tap_rows(m.mixed + lo * N,
-                                                          tap_dev_ + (size_t) (t0 + lo - tap_s0) * tap_layers_.size() * (size_t) N + (size_t) tap_slot[(size_t) l] * (size_t) N,
-                                                          (int64_t) tap_layers_.size() * N, N, 1, (int) (T - lo), cs);
+                                                          tap_dev_ + (size_t) (t0 + lo - tap_s0) * lm_tap_count * (size_t) N + (size_t) tap_slot[(size_t) l] * (size_t) N,
+                                                          (int64_t) lm_tap_count * N, N, 1, (int) (T - lo), cs);
                     }
 #endif
                     if (half == 0 && !core::is_qsa_layer(g, l)) {

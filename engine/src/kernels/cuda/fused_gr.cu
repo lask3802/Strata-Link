@@ -5069,23 +5069,27 @@ __global__ void __launch_bounds__(THREADS) persist_kernel(PArgs f) {
     // (C) the up projection, a thread pair per row (block b: columns 32 b .. 32 b + 31 of all four streams), then the
     // epilogue as gr_up_kernel
     {
+        constexpr int HALF_VECS = LR / 16;          // 20 for LR=320, 16 for LR=256 (each vec = 8 bf16)
+        constexpr int HALF_FLOATS = HALF_VECS * 8;  // 160 for LR=320, 128 for LR=256
+        constexpr int BATCH = (HALF_VECS % 5 == 0) ? 5 : 4;  // 5 for LR=320 (exact original schedule), 4 for LR=256
+        static_assert(LR % 16 == 0 && HALF_VECS % BATCH == 0, "persist_kernel up geometry");
         const int d0 = b * UPC;
         const int ur = tid >> 1, uh = tid & 1, uc = ur / UPC, udd = ur - uc * UPC, ui = uc * N + d0 + udd;
-        const uint4* w4u = reinterpret_cast<const uint4*>(a0.w_up + (size_t) ui * LR) + uh * 20;
+        const uint4* w4u = reinterpret_cast<const uint4*>(a0.w_up + (size_t) ui * LR) + uh * HALF_VECS;
         A v[T];
 #pragma unroll
         for (int k = 0; k < T; ++k) v[k] = 0;
 #pragma unroll 1
-        for (int j0 = 0; j0 < 20; j0 += 5) {   // five chunks a batch (all twenty at once costs registers)
-            uint4 w[5];
+        for (int j0 = 0; j0 < HALF_VECS; j0 += BATCH) {
+            uint4 w[BATCH];
 #pragma unroll
-            for (int q = 0; q < 5; ++q) w[q] = __ldg(w4u + j0 + q);
+            for (int q = 0; q < BATCH; ++q) w[q] = __ldg(w4u + j0 + q);
 #pragma unroll
-            for (int q = 0; q < 5; ++q)
+            for (int q = 0; q < BATCH; ++q)
 #pragma unroll
                 for (int k = 0; k < T; ++k) {
-                    if constexpr (DP) v[k] += dot8d(w[q], &lo[k][uh * 160] + (j0 + q) * 8);
-                    else v[k] += dot8(w[q], &lo[k][uh * 160] + (j0 + q) * 8);
+                    if constexpr (DP) v[k] += dot8d(w[q], &lo[k][uh * HALF_FLOATS] + (j0 + q) * 8);
+                    else v[k] += dot8(w[q], &lo[k][uh * HALF_FLOATS] + (j0 + q) * 8);
                 }
         }
         float acc[T];

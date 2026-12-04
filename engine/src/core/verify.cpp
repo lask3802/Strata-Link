@@ -1186,6 +1186,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // on a layer split the research dump rides the drafter's mechanism - each stage keeps the requested layers of its
     // own range (tap_req_, as set_taps would), and the first stage owns the file and gathers the chain's rows to the host.
     // Not when a drafter already claimed the taps (tap_req_ set): its layers are its own.
+    if (tap_path != nullptr && !tap_req_.empty()) {
+        err = "verify: STRATA_TAP_FILE cannot be combined with a DFlash2 drafter";
+        return false;
+    }
+    if (!tap_whole && tap_path != nullptr && lb_ == 0 && next_ == nullptr) {
+        err = "verify: STRATA_TAP_FILE is not supported on a remote stage";
+        return false;
+    }
     const char* tap_split_path = nullptr;
     if (!tap_whole) {
         if (tap_path != nullptr && tap_req_.empty()) {

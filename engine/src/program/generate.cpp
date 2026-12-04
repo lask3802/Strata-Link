@@ -5381,11 +5381,13 @@ int main(int argc, char** argv) {
         if (n > 0 && n < o.adapt_every && wr > 0) { o.adapt_warm_every = n; o.adapt_warm_rounds = wr; }
     }
     strata::core::layer_set_shared_early(!o.shared_late);
+    const bool worker_no_ple = stage_worker && o.ple_gguf.empty();
     if (!o.native_preset.empty()) {
         try {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native).  A missing shard is an error
             // here: it used to be skipped, leaving a model with some tensors absent and a later error, or none.
-            o.native_shards = strata::gguf_split_paths(o.native_preset);
+            // A remote-stage worker without --ple-gguf may omit a trailing single-tensor PLE shard.
+            o.native_shards = strata::gguf_split_paths(o.native_preset, worker_no_ple);
             // a model family Strata recognises but has no engine path for yet (Qwen3.6-35B-A3B) is refused here,
             // with a message that says so, before anything else about the file is judged
             {
@@ -5399,7 +5401,7 @@ int main(int argc, char** argv) {
             // --ple-gguf defaults to the shard that holds the PLE table, found by name: shard 2 of the ISTA files
             // and of Unsloth's UD-Q4_K_XL, shard 1 of Swift's
             {
-                const strata::GgufModel model(o.native_shards);
+                const strata::GgufModel model(o.native_shards, worker_no_ple);
                 if (o.ple_gguf.empty() && !o.no_ple) {
                     size_t at = 0;
                     if (model.find("per_layer_token_embd.weight", &at) != nullptr) o.ple_gguf = o.native_shards[at];
@@ -5583,13 +5585,15 @@ int main(int argc, char** argv) {
     }
     if (!o.native_head_gguf.empty()) {
         try {
-            o.native_head_shards = o.native_head_gguf == o.native_preset ? o.native_shards
-                                                                         : strata::gguf_split_paths(o.native_head_gguf);
+            o.native_head_shards = o.native_head_gguf == o.native_preset
+                                       ? o.native_shards
+                                       : strata::gguf_split_paths(o.native_head_gguf, worker_no_ple);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "strata generate: --native-head-gguf %s: %s\n", o.native_head_gguf.c_str(), e.what());
             return 2;
         }
     }
+    if (worker_no_ple) o.native_ple_key = false;
     if (!stage_worker && o.native_ple_key && (o.native_dense_gguf.empty() || o.no_ple)) {
         std::fprintf(stderr, "strata generate: --native-ple-key requires PLE and --native-dense-gguf\n");
         return 2;
@@ -6256,6 +6260,12 @@ int main(int argc, char** argv) {
         }
         std::fclose(f);
     };
+    for (size_t i = 0; i < split_at.size(); ++i)
+        if (split_at[i] >= g.n_layers) {
+            std::fprintf(stderr, "strata generate: --layer-split: layer %lld is past the last (%lld)\n",
+                         (long long) split_at[i], (long long) (g.n_layers - 1));
+            return 2;
+        }
     if (remote_main || stage_worker) {   // remote-stage: this process's layers' dense weights only
         add_foreign(own_lo, own_hi < 0 ? (int64_t) 1 << 30 : own_hi, skip, o.mmap_experts);
         strata::core::NativeDense::set_layer_range((int) own_lo, own_hi < 0 ? (1 << 30) : (int) own_hi);

@@ -488,7 +488,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     err = "native dense: overlapping payload " + tensor.name; return false;
                 }
                 // the uploads below read these: ask for them now so the reads overlap
-                if (eligible(tensor, include_ple_key) && !outside(tensor.name) &&
+                if (!past_trunk(tensor.name, trunk_layers) && eligible(tensor, include_ple_key) && !outside(tensor.name) &&
                     strata::kernels::native_mmvq_supported(tensor.type))
                     strata::platform::advise_willneed(gguf.tensor_data(tensor), bytes);
             }
@@ -634,22 +634,32 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             if (hc_q8_env())
                 for (const auto& tensor : gguf.tensors()) {
                     if (past_trunk(tensor.name, trunk_layers)) continue;
+                    // Qwen4 fused hc_{attn,ffn}_down_inject.weight ([H, LR+HC], Q8_0): slice the first LR rows
+                    // directly as Q8_0 so hc_*_down.weight avoids a BF16 -> Q8_0 double-quantization round-trip.
+                    const bool fused_down = tensor.type == 8 && tensor.shape.size() == 2 &&
+                                            (tensor.name.ends_with(".hc_attn_down_inject.weight") ||
+                                             tensor.name.ends_with(".hc_ffn_down_inject.weight"));
+                    const std::string target_name =
+                        fused_down ? (tensor.name.substr(0, tensor.name.size() - 14) + ".weight") : tensor.name;
                     // S25: the F32 inject rows hold BF16-exact values: the read takes the pack's BF16 rows unless
                     // STRATA_HC_Q8_INJECT=1 asks for a Q8_0 copy
-                    const bool f32_inject = hc_q8_inject_env() && tensor.type == 0 && tensor.name.ends_with("_inject.weight");
-                    if ((tensor.type != 8 && !f32_inject) || !hc_q8_name(tensor.name) || tensor.shape.size() != 2) continue;
+                    const bool f32_inject = !fused_down && hc_q8_inject_env() && tensor.type == 0 && tensor.name.ends_with("_inject.weight");
+                    if (!fused_down && ((tensor.type != 8 && !f32_inject) || !hc_q8_name(tensor.name) || tensor.shape.size() != 2)) continue;
                     // a trimmed layer split: another stage's layers are never read here, so their rows are not copied (the upload
                     // loop above and the bf16 pack path below already filter this way; PR #3559, havok2-htwo).
                     // STRATA_HC_Q8_ALL_STAGES=1 copies them as before.
-                    if (hc_q8_stage_local() && (outside(tensor.name) || !in_range(tensor.name))) {
+                    if (hc_q8_stage_local() && (outside(target_name) || !in_range(target_name))) {
                         hc_q8_skipped_bytes += (uint64_t) tensor.shape[0] / 32 * 34 * (uint64_t) tensor.shape[1];
                         ++hc_q8_skipped;
                         continue;
                     }
-                    auto found = table.table_.find(tensor.name);
+                    auto found = table.table_.find(target_name);
                     if (found == table.table_.end() || found->second.hc_q8 != nullptr) continue;
                     auto& ref = found->second;
-                    if (tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1 || ref.ne0 % 32 != 0) {
+                    const bool shape_ok = fused_down
+                        ? (tensor.shape[0] == (uint64_t) ref.ne0 && tensor.shape[1] >= (uint64_t) ref.ne1 && ref.ne0 % 32 == 0)
+                        : (tensor.shape[0] == (uint64_t) ref.ne0 && tensor.shape[1] == (uint64_t) ref.ne1 && ref.ne0 % 32 == 0);
+                    if (!shape_ok) {
                         err = "native dense (STRATA_HC_Q8): incompatible matrix " + tensor.name; return false;
                     }
                     const uint64_t bytes = (uint64_t) ref.ne0 / 32 * 34 * (uint64_t) ref.ne1;
@@ -659,7 +669,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     if (cudaMalloc(&p, bytes) != cudaSuccess ||
                         cudaMemcpy(p, f32_inject ? (const void*) q8.data() : gguf.tensor_data(tensor), bytes,
                                    cudaMemcpyHostToDevice) != cudaSuccess) {
-                        err = "native dense (STRATA_HC_Q8) upload " + tensor.name; return false;
+                        err = "native dense (STRATA_HC_Q8) upload " + target_name; return false;
                     }
                     ref.hc_q8 = p;
                     weights_.push_back(p);

@@ -40,6 +40,8 @@ constexpr int UC = 16;
 constexpr int UB = N / UC;
 static_assert(HC == 4 && N % (2 * 8 * 32) == 0 && N % UC == 0 && LR % 32 == 0,
               "rdna_gr geometry invariants");
+static_assert((LR / (2 * WV) + 1) * 2 * HC >= UB,
+              "rdna_gr_fused grid must cover all up blocks");
 
 unsigned* g_gr_bar[64] = {};
 int g_gr_can_fuse[64] = {};   // 0 unknown, 1 no, 2 yes

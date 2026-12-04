@@ -58,6 +58,7 @@ constexpr int G = strata::core::kCompiledGeometry.n_head / strata::core::kCompil
 static_assert(HD == strata::core::kCompiledGeometry.head_dim &&
               G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv,
               "qsa_pattn is compiled for core/geometry.hpp");
+static_assert(G >= 1 && G <= 16, "qsa_pattn: query heads per KV head must be 1..16");
 constexpr int CHUNK = 64;
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
@@ -136,8 +137,11 @@ constexpr int NCM = 33;   // chunks the value kernel keeps (cap <= 2112)
 // The last XOR 1 joins identical head indices; the even lane writes head P_L(0) for its half-warp's cell.
 __device__ __forceinline__ int px_head(int i, int lane) {
     if constexpr (G == 8) return i ^ ((lane >> 1) & 7);
-    const int b3 = (lane >> 3) & 1, b2 = (lane >> 2) & 1;
-    return 6 * ((i / 6) ^ b3) + ((i % 6 + 3 * b2) % 6);
+    else if constexpr (G == 12) {
+        const int b3 = (lane >> 3) & 1, b2 = (lane >> 2) & 1;
+        return 6 * ((i / 6) ^ b3) + ((i % 6 + 3 * b2) % 6);
+    }
+    return i;
 }
 __device__ __forceinline__ void load_q_perm(const float* __restrict__ qh, int lane, float4 (&qa)[G], float4 (&qb)[G]) {
 #pragma unroll

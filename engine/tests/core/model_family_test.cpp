@@ -264,6 +264,46 @@ int main(int argc, char** argv) {
         fixture::write(wp, metadata("qwen35moe", wrong, 8), {});
         check(!geometry_of(wp, f, k, err) && err.find("ssm.inner_size") != std::string::npos,
               "an inconsistent ssm.inner_size is refused");
+        // Explicit nextn_predict_layers = 0 must be accepted (HIGH-4 regression guard for flash_next / stripped qwen4exp)
+        {
+            std::vector<Kv> kv0 = metadata("qwen4exp", kCompiled, 8);
+            bool replaced = false;
+            for (auto& kv : kv0) {
+                if (kv.key == "qwen4exp.nextn_predict_layers") {
+                    kv = fixture::u32("qwen4exp.nextn_predict_layers", 0);
+                    replaced = true;
+                } else if (kv.key == "qwen4exp.block_count" && kCompiled.nextn > 0) {
+                    kv = fixture::u32("qwen4exp.block_count", kCompiled.block_count - kCompiled.nextn);
+                }
+            }
+            if (!replaced) kv0.push_back(fixture::u32("qwen4exp.nextn_predict_layers", 0));
+            const fs::path z0 = d.path / "nextn0.gguf";
+            fixture::write(z0, kv0, {});
+            strata::core::ModelGeometry g0;
+            int64_t k0 = 0;
+            std::string e0;
+            check(geometry_of(z0, g0, k0, e0) && g0.n_mtp_layers == 0 &&
+                      g0.n_layers == (int64_t) (kCompiled.block_count - kCompiled.nextn),
+                  "explicit qwen4exp.nextn_predict_layers = 0 is accepted" + (e0.empty() ? std::string() : ": " + e0));
+        }
+        // Out-of-range nextn_predict_layers >= block_count is still refused
+        {
+            std::vector<Kv> kvb = metadata("qwen4exp", kCompiled, 8);
+            bool replaced = false;
+            for (auto& kv : kvb)
+                if (kv.key == "qwen4exp.nextn_predict_layers") {
+                    kv = fixture::u32("qwen4exp.nextn_predict_layers", kCompiled.block_count);
+                    replaced = true;
+                }
+            if (!replaced) kvb.push_back(fixture::u32("qwen4exp.nextn_predict_layers", kCompiled.block_count));
+            const fs::path zb = d.path / "nextn_bad.gguf";
+            fixture::write(zb, kvb, {});
+            strata::core::ModelGeometry gb;
+            int64_t kb = 0;
+            std::string eb;
+            check(!geometry_of(zb, gb, kb, eb) && eb.find("nextn_predict_layers") != std::string::npos,
+                  "out-of-range nextn_predict_layers >= block_count is refused");
+        }
     }
     {
         // the layout tables

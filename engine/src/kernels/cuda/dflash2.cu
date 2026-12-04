@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace strata::kernels {
 namespace {
@@ -186,6 +187,7 @@ __global__ void copy_rows_kernel(const float* __restrict__ in, float* __restrict
 // S = Q K^T in 4 x 4 register tiles (64 threads), the online softmax per query, O += P V in 4 x 8 register tiles (128 threads).
 constexpr int AS = 132;   // smem row stride of the Q / K / V tiles (float4 aligned, conflict-free for the 4 x 4 tiles)
 constexpr int PS = 36;    // stride of the transposed probabilities P[key][query]
+template <int GROUPS_PER_KV>
 __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
                                                        const float* __restrict__ kblk, const float* __restrict__ vblk,
                                                        const int32_t* __restrict__ anchor_pos, int ring_slots, int window, int kv_heads, int groups_per_kv, float* __restrict__ part, int variant,
@@ -197,7 +199,8 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
     __shared__ float m_s[32], l_s[32], corr_s[32];
     __shared__ unsigned char kvalid[32];   // key t of the tile holds the context row it should (ring tags, serve: a ring left by another conversation)
     const int qgroup = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
-    const int kvh = qgroup / groups_per_kv;
+    const int kvh = GROUPS_PER_KV == 2 ? (qgroup >> 1)
+                  : (GROUPS_PER_KV > 0 ? (qgroup / GROUPS_PER_KV) : (qgroup / groups_per_kv));
     const int s = *anchor_pos;
     const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
     const int nctx = s - lo;
@@ -370,6 +373,7 @@ constexpr int AS_H = 136;   // 16-byte aligned FP16 Q/K stride (272 B)
 constexpr int VS_H = 40;    // 16-byte aligned FP16 transposed V[d][t] stride (80 B = 32 keys + 8 pad)
 constexpr int PS_H = 40;    // 16-byte aligned FP16 P[q][t] stride (80 B = 32 keys + 8 pad)
 
+template <int GROUPS_PER_KV>
 __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
     const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
     const float* __restrict__ kblk, const float* __restrict__ vblk,
@@ -387,7 +391,8 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
     __shared__ unsigned char kvalid[32];
 
     const int qgroup = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
-    const int kvh = qgroup / groups_per_kv;
+    const int kvh = GROUPS_PER_KV == 2 ? (qgroup >> 1)
+                  : (GROUPS_PER_KV > 0 ? (qgroup / GROUPS_PER_KV) : (qgroup / groups_per_kv));
     const int wave = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
     const int s = *anchor_pos;
     const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
@@ -585,6 +590,7 @@ __device__ __forceinline__ void df2_mma_bf16_m16n8k16(float (&d)[4], uint32_t a0
 
 constexpr int AS16 = 136;   // 128 bf16 + 8 pad (16-byte aligned, bank-conflict-free)
 constexpr int VS16 = 36;    // 32 bf16 + 4 pad (8-byte aligned)
+template <int GROUPS_PER_KV>
 __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
     const float* __restrict__ kblk, const float* __restrict__ vblk,
@@ -602,7 +608,8 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     __shared__ unsigned char kvalid[32];
 
     const int qgroup = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
-    const int kvh = qgroup / groups_per_kv;
+    const int kvh = GROUPS_PER_KV == 2 ? (qgroup >> 1)
+                  : (GROUPS_PER_KV > 0 ? (qgroup / GROUPS_PER_KV) : (qgroup / groups_per_kv));
     const int warp = tid >> 5, lane = tid & 31;
     const int wq = warp >> 1;      // 0..1: 16 queries each
     const int wk = warp & 1;       // 0..1: 16 keys (S) or 64 dims (PV)
@@ -1710,7 +1717,14 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
     const dim3 grid(groups, kDf2MaxChunks);
 #if defined(__HIP_PLATFORM_AMD__)
     if (g_attn_variant == 0 && df2_attn_wmma_enabled()) {
-        attn_part_wmma_gfx11_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, tag, epoch);
+        auto launch_wmma = [&](auto tag_g) {
+            constexpr int GPK = decltype(tag_g)::value;
+            attn_part_wmma_gfx11_kernel<GPK><<<grid, 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, tag, epoch);
+        };
+        if (groups_per_kv == 2) launch_wmma(std::integral_constant<int, 2>{});
+        else if (groups_per_kv == 1) launch_wmma(std::integral_constant<int, 1>{});
+        else if (groups_per_kv == 4) launch_wmma(std::integral_constant<int, 4>{});
+        else launch_wmma(std::integral_constant<int, 0>{});
         check("attn_part_wmma_gfx11");
     } else
 #elif !defined(__HIPCC__)
@@ -1725,12 +1739,26 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
         return major >= 8;
     }();
     if (tc_ok) {
-        attn_part_tc_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, g_attn_variant, tag, epoch);
+        auto launch_tc = [&](auto tag_g) {
+            constexpr int GPK = decltype(tag_g)::value;
+            attn_part_tc_kernel<GPK><<<grid, 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, g_attn_variant, tag, epoch);
+        };
+        if (groups_per_kv == 2) launch_tc(std::integral_constant<int, 2>{});
+        else if (groups_per_kv == 1) launch_tc(std::integral_constant<int, 1>{});
+        else if (groups_per_kv == 4) launch_tc(std::integral_constant<int, 4>{});
+        else launch_tc(std::integral_constant<int, 0>{});
         check("attn_part_tc");
     } else
 #endif
     {
-        attn_part_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, g_attn_variant, tag, epoch);
+        auto launch_f32 = [&](auto tag_g) {
+            constexpr int GPK = decltype(tag_g)::value;
+            attn_part_kernel<GPK><<<grid, 128, 0, (cudaStream_t) stream>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, g_attn_variant, tag, epoch);
+        };
+        if (groups_per_kv == 2) launch_f32(std::integral_constant<int, 2>{});
+        else if (groups_per_kv == 1) launch_f32(std::integral_constant<int, 1>{});
+        else if (groups_per_kv == 4) launch_f32(std::integral_constant<int, 4>{});
+        else launch_f32(std::integral_constant<int, 0>{});
         check("attn_part");
     }
     attn_merge_kernel<<<groups * 32, HD, 0, (cudaStream_t) stream>>>(part, static_cast<int8_t*>(xq), xd);
