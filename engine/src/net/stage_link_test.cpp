@@ -2639,6 +2639,113 @@ int main(int argc, char** argv) {
         sc.close();
         wkn.stop();
     }
+
+    // 20. q4_lite (Qwen4-35B-A3B) geometry: 40 trunk layers, n_embd=2048, hc=4, 256 experts, handoff_floats=8192
+    {
+        using strata::kernels::bf16_from_f32;
+        using strata::kernels::f32_from_bf16;
+        std::printf("20. q4_lite geometry (40 layers, 2048x4 handoff, BF16 & FP32)\n");
+        constexpr int64_t kQ4D = 2048 * 4;
+        constexpr int64_t kQ4Chunk = 16;
+        constexpr int64_t kQ4MaxT = 4;
+        auto q4_hello = [&](uint32_t fmts) {
+            StageHello q;
+            q.n_embd = 2048;
+            q.hc = 4;
+            q.n_layers = 40;
+            q.n_expert = 256;
+            q.layer_begin = 20;
+            q.max_t = (int32_t) kQ4MaxT;
+            q.max_context = 262144;
+            q.chunk = kQ4Chunk;
+            q.handoff_floats = kQ4D;
+            q.pack_hash = 0x51343335;
+            q.vision = 1;
+            q.row_formats = fmts;
+            return q;
+        };
+        std::vector<float> q4_run_in((size_t) (kQ4MaxT * kQ4D)), q4_run_out((size_t) (kQ4MaxT * kQ4D));
+        std::vector<float> q4_pf_in0((size_t) (kQ4Chunk * kQ4D)), q4_pf_in1((size_t) (kQ4Chunk * kQ4D));
+        std::vector<float> q4_pf_out0((size_t) (kQ4Chunk * kQ4D)), q4_pf_out1((size_t) (kQ4Chunk * kQ4D));
+        StageBuffers qbuf;
+        qbuf.run_in = q4_run_in.data();
+        qbuf.run_out = q4_run_out.data();
+        qbuf.run_floats = q4_run_in.size();
+        qbuf.pf_in[0] = q4_pf_in0.data();
+        qbuf.pf_in[1] = q4_pf_in1.data();
+        qbuf.pf_out[0] = q4_pf_out0.data();
+        qbuf.pf_out[1] = q4_pf_out1.data();
+        qbuf.pf_floats = q4_pf_in0.size();
+        qbuf.handoff_floats = kQ4D;
+        qbuf.pf_row_floats = kQ4D;
+        StageHandlers qh;
+        qh.hello = [&](const StageHello&, StageHello& mine, std::string&) {
+            mine = q4_hello(kStageRowsAll);
+            return true;
+        };
+        qh.run = [&](int T, const int32_t*, int64_t, std::string&) {
+            const size_t n = (size_t) (T * kQ4D);
+            for (size_t i = 0; i < n; ++i) q4_run_out[i] = q4_run_in[i] * 0.5f + 1.0f;
+            return true;
+        };
+        qh.commit = [&](int, std::string&) { return true; };
+        qh.prefill = [&](const int64_t*, int64_t T, int64_t, int64_t, int64_t, const float* in, float* out, std::string&) {
+            const size_t n = (size_t) (T * kQ4D);
+            for (size_t i = 0; i < n; ++i) out[i] = in[i] + 2.0f;
+            return true;
+        };
+        qh.reset = [&](const std::vector<int64_t>&, std::string&) { return true; };
+        Worker wkq;
+        if (!wkq.start(qh, qbuf)) {
+            std::printf("stage_link_test: no loopback port to listen on\n");
+            return 1;
+        }
+        Client c;
+        StageHello peer;
+        std::string err;
+        // Flash-Next (48 layers, 2560 embd, 512 experts) must be refused by a q4_lite worker
+        StageHello fn = q4_hello(kStageRowsAll);
+        fn.n_layers = 48;
+        fn.n_embd = 2560;
+        fn.n_expert = 512;
+        fn.handoff_floats = 2560 * 4;
+        check(!c.connect(wkq.where, fn, peer, err), "Flash-Next main is refused by a q4_lite worker");
+        // Matching q4_lite main connects with BF16 negotiated and exchanges 8192-float rows intact
+        StageHello qm = q4_hello(kStageRowsAll);
+        err.clear();
+        check(c.connect(wkq.where, qm, peer, err) && peer.n_layers == 40 && peer.n_embd == 2048 && peer.n_expert == 256 &&
+                  c.rows() == StageRows::BF16,
+              "q4_lite main and worker connect over TLS with BF16 8192-float handoff");
+        std::vector<float> win((size_t) (2 * kQ4D)), wout((size_t) (2 * kQ4D));
+        for (size_t i = 0; i < win.size(); ++i) win[i] = (float) ((int) (i % 127) - 63) * 0.25f + 1e-3f;
+        const int32_t wtok[2] = {10, 20};
+        check(c.run(2, wtok, 0, win.data(), win.size(), wout.data(), wout.size(), err) && c.commit(2, err),
+              "q4_lite Run + Commit over BF16 succeeds");
+        bool run_exact = true;
+        for (size_t i = 0; i < win.size(); ++i) {
+            const float in_r = f32_from_bf16(bf16_from_f32(win[i]));
+            const float want = f32_from_bf16(bf16_from_f32(in_r * 0.5f + 1.0f));
+            if (wout[i] != want) { run_exact = false; break; }
+        }
+        check(run_exact, "q4_lite 2x8192 Run rows round-trip bit-exact through BF16");
+        std::vector<int64_t> ptok((size_t) kQ4Chunk, 7);
+        std::vector<float> pin((size_t) (kQ4Chunk * kQ4D)), pout((size_t) (kQ4Chunk * kQ4D));
+        for (size_t i = 0; i < pin.size(); ++i) pin[i] = (float) ((int) (i % 61) - 30) * 0.5f - 1e-3f;
+        check(c.reset({}, err) &&
+                  c.prefill_send(ptok.data(), kQ4Chunk, 0, 0, pin.data(), (size_t) kQ4D, 0, err) &&
+                  c.prefill_recv(pout.data(), (size_t) kQ4D, kQ4Chunk, 0, err),
+              "q4_lite 16x8192 Prefill chunk round-trips over BF16");
+        bool pf_exact = true;
+        for (size_t i = 0; i < pin.size(); ++i) {
+            const float in_r = f32_from_bf16(bf16_from_f32(pin[i]));
+            if (pout[i] != f32_from_bf16(bf16_from_f32(in_r + 2.0f))) {
+                pf_exact = false; break;
+            }
+        }
+        check(pf_exact, "q4_lite 16x8192 Prefill rows match bit-exact");
+        c.close();
+        wkq.stop();
+    }
     std::error_code rm;
     std::filesystem::remove_all(g_tmp, rm);
     if (g_fail == 0) std::printf("stage_link_test: all passed\n");

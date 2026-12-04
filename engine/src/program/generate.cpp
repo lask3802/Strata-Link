@@ -5015,16 +5015,18 @@ int main(int argc, char** argv) {
         else if (remote_main && (!split_same || split_at.size() != 1))
             why = "--remote-stage needs --layer-split K --split-device 0 (layers K.. run in the worker)";
         else if (stage_worker && (!o.layer_split.empty() || o.stage_begin < 2 ||
-                                  o.stage_begin >= strata::core::ModelGeometry{}.n_layers))
+                                  o.stage_begin >= strata::core::kCompiledGeometry.n_layers))
             why = "--stage-worker needs --stage-begin K (2 <= K < the layer count: the main process's --layer-split K) "
                   "and no --layer-split";
         else if (stage_worker && !o.mtp.empty())
             why = "a --stage-worker does not take --mtp (the draft layer runs in the main process, with the head)";
+        else if (o.draft == "dflash2")
+            why = "remote-stage does not transport DFlash2 taps across the network yet; use --mtp (which drafts on the main process with --pipeline-windows support)";
         else if (!stage_worker && (o.stage_end >= 0 || !o.stage_next.empty()))
             why = "--stage-end and --stage-next are for a relay --stage-worker";
         else if (stage_worker && ((o.stage_end >= 0) != !o.stage_next.empty() ||
                                   (o.stage_end >= 0 && (o.stage_end <= o.stage_begin ||
-                                                        o.stage_end >= strata::core::ModelGeometry{}.n_layers))))
+                                                        o.stage_end >= strata::core::kCompiledGeometry.n_layers))))
             why = "a relay worker needs both --stage-end K2 (--stage-begin < K2 < the layer count) and --stage-next HOST:PORT";
         else if (o.batch > 0 || o.peer_device >= 0)
             why = "it does not support --batch or --peer-device";
@@ -5422,7 +5424,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: --native %s: %s\n", o.native_preset.c_str(), e.what());
             return 2;
         }
-        if (o.no_ple || o.ple_gguf.empty()) {
+        if (!stage_worker && (o.no_ple || o.ple_gguf.empty())) {
             std::fprintf(stderr, "strata generate: --native requires --ple-gguf (the PLE key is native too), and no "
                                  "shard of the model holds per_layer_token_embd.weight\n");
             return 2;
@@ -5430,34 +5432,37 @@ int main(int argc, char** argv) {
         o.stream_token = true;
         o.gr_native_mmvf = true;
         o.native_bf16 = o.native_bf16_extra = true;
-        o.native_ple_key = o.native_moe_combine = o.native_gdn = o.native_router = true;
+        o.native_ple_key = !stage_worker;
+        o.native_moe_combine = o.native_gdn = o.native_router = true;
         o.native_qsa = o.native_qsa_indexer = o.native_rope = o.native_ple_postops = true;
         if (o.native_head_gguf.empty()) o.native_head_gguf = o.native_preset;
         if (o.native_dense_gguf.empty()) {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native), then the PLE shard: a split
             // may put any layer in any shard (Swift's GGUFs: layers 13-47 in shard 2, the PLE table in shard 1)
             o.native_dense_gguf = o.native_shards;
-            // a PLE-only table holds no projections (strata::kernels::ple_gguf_table_only says which files are one)
-            bool ple_only = false;
-            try {
-                strata::GgufFile pg(o.ple_gguf);
-                ple_only = strata::kernels::ple_gguf_table_only(pg);
-            } catch (const std::exception&) {}
-            // The PLE shard is often kept on another disk, so --ple-gguf can name the same file that the split
-            // discovery found beside --native, through a different path (a symlink, a bind mount, a second mount
-            // point). Compare file identity, not the path string: admitting one split.no twice makes NativeDense
-            // refuse the model with "duplicate split shard number", which names the split metadata instead of the
-            // repeated shard.
-            auto same_shard = [](const std::string& a, const std::string& b) {
-                if (a == b) return true;
-                std::error_code ec;
-                const bool same = std::filesystem::equivalent(a, b, ec);
-                return !ec && same;
-            };
-            const bool ple_present = std::any_of(o.native_dense_gguf.begin(), o.native_dense_gguf.end(),
-                                                 [&](const std::string& s) { return same_shard(s, o.ple_gguf); });
-            if (!ple_only && !ple_present)
-                o.native_dense_gguf.push_back(o.ple_gguf);
+            if (!o.ple_gguf.empty()) {
+                // a PLE-only table holds no projections (strata::kernels::ple_gguf_table_only says which files are one)
+                bool ple_only = false;
+                try {
+                    strata::GgufFile pg(o.ple_gguf);
+                    ple_only = strata::kernels::ple_gguf_table_only(pg);
+                } catch (const std::exception&) {}
+                // The PLE shard is often kept on another disk, so --ple-gguf can name the same file that the split
+                // discovery found beside --native, through a different path (a symlink, a bind mount, a second mount
+                // point). Compare file identity, not the path string: admitting one split.no twice makes NativeDense
+                // refuse the model with "duplicate split shard number", which names the split metadata instead of the
+                // repeated shard.
+                auto same_shard = [](const std::string& a, const std::string& b) {
+                    if (a == b) return true;
+                    std::error_code ec;
+                    const bool same = std::filesystem::equivalent(a, b, ec);
+                    return !ec && same;
+                };
+                const bool ple_present = std::any_of(o.native_dense_gguf.begin(), o.native_dense_gguf.end(),
+                                                     [&](const std::string& s) { return same_shard(s, o.ple_gguf); });
+                if (!ple_only && !ple_present)
+                    o.native_dense_gguf.push_back(o.ple_gguf);
+            }
         }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         // CUDA, a file that carries the hyper-connection projections as Q8_0 (Unsloth's UD-* files): the Q8_0 read is on by default (owner yes
@@ -5480,7 +5485,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --native-ple-postops requires PLE enabled\n");
         return 2;
     }
-    if (!o.no_ple && o.ple_gguf.empty()) {
+    if (!stage_worker && !o.no_ple && o.ple_gguf.empty()) {
         std::fprintf(stderr, "strata generate: --ple-gguf is required; --no-ple explicitly enables a diagnostic ablation\n");
         return 2;
     }
@@ -5585,7 +5590,7 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (o.native_ple_key && (o.native_dense_gguf.empty() || o.no_ple)) {
+    if (!stage_worker && o.native_ple_key && (o.native_dense_gguf.empty() || o.no_ple)) {
         std::fprintf(stderr, "strata generate: --native-ple-key requires PLE and --native-dense-gguf\n");
         return 2;
     }
@@ -5936,6 +5941,11 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata generate: %s: %s\n", o.native_preset.c_str(), mismatch.c_str());
                     return 1;
                 }
+                if (stage_worker && (own_lo >= g.n_layers || (own_hi >= 0 && own_hi >= g.n_layers))) {
+                    std::fprintf(stderr, "strata generate: --stage-worker: stage layer range [%lld, %lld) is out of range for %lld trunk layers\n",
+                                 (long long) own_lo, (long long) own_hi, (long long) g.n_layers);
+                    return 2;
+                }
                 const std::string p = std::string(strata::model_family_arch(g.family)) + ".";
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.freq_base")) gguf_rope_base = v->num();
                 if (const strata::MetaValue* v = model_gguf.get(p + "rope.scaling.type")) gguf_rope_type = v->s;
@@ -6239,7 +6249,7 @@ int main(int argc, char** argv) {
         while (std::fgets(line, sizeof line, f)) {
             if (line[0] == '#' || std::sscanf(line, "%255s", name) != 1) continue;
             const std::string n = name;
-            if (n.rfind("blk.", 0) != 0 || n.find("ple") != std::string::npos) continue;
+            if (n.rfind("blk.", 0) != 0 || (n.find("ple") != std::string::npos && !stage_worker)) continue;
             if (keep_routers && n.ends_with(".ffn_gate_inp.weight")) continue;
             const int64_t l = std::atoll(name + 4);
             if (l < lb || l >= le) out.insert(n);
@@ -10856,8 +10866,8 @@ int main(int argc, char** argv) {
         // a layer split's CUDA0 session owns only [0, split_at[0]), so its graphs cover that range; the
         // whole-model replay paths (`session_loop`, the plain generate loop) refuse rather than read another
         // stage's state - a split runs its layers on the stages' verifiers (serve) or prefill stage chain
-        if (!strata::core::session_capture(wt, g, ss, d_parts, gr, err, /*split=*/o.gpu_stages, 0,
-                                           multi_gpu ? split_at[0] : -1)) {
+        if (!strata::core::session_capture(wt, g, ss, d_parts, gr, err, /*split=*/o.gpu_stages, own_lo,
+                                           multi_gpu ? split_at[0] : own_hi)) {
             std::fprintf(stderr, "strata generate: session_capture: %s\n", err.c_str());
             return 1;
         }
@@ -11751,7 +11761,7 @@ int main(int argc, char** argv) {
             return chunk;
         const auto& lay = strata::kernels::cpu::expert_layout();
         uint64_t total = 0;
-        for (int64_t l = 0; l < g.n_layers; ++l) total += (uint64_t) lay.blob_bytes(l) * (uint64_t) g.n_expert;
+        for (int64_t l = own_lo; l < (own_hi < 0 ? g.n_layers : own_hi); ++l) total += (uint64_t) lay.blob_bytes(l) * (uint64_t) g.n_expert;
         if (total == 0 || gpu_cache_bytes >= total) return chunk;   // the GPU holds every expert: no file tier
         const auto hm = strata::core::sample_host_memory();
         if (!hm) return chunk;
@@ -11772,7 +11782,7 @@ int main(int argc, char** argv) {
         tier.gpu_cache = gpu_cache_bytes;
         const uint64_t ram_outside_gpu = ram_copy > kept_bytes ? ram_copy - kept_bytes : 0;
         tier.file_tier = total > gpu_cache_bytes + ram_outside_gpu ? total - gpu_cache_bytes - ram_outside_gpu : 0;
-        tier.extra_file = o.ple_gguf.empty() ? 0 : (350ull << 20);   // PLE rows the prompt touches (#2824: ~0.35 GiB)
+        tier.extra_file = (o.ple_gguf.empty() || stage_worker) ? 0 : (350ull << 20);   // PLE rows the prompt touches (#2824: ~0.35 GiB)
         const int64_t tokens = tokens_hint > 0 ? tokens_hint
                                                : std::max<int64_t>(chunk, std::min<int64_t>(std::max<int64_t>(o.max_context, 4096), 32768));
         std::vector<pp::Option> opts;
@@ -12463,7 +12473,7 @@ int main(int argc, char** argv) {
         // Issue #4870: coverage-based adaptive tier defaults (15%..65% VRAM coverage -> 2 / 192 / 0.92 when not given).
         // Apply before reserve_exchanges so resident RAM exchange buffers match the faster mid-coverage swap rate.
         {
-            const int64_t total_pairs = g.n_layers * g.n_expert;
+            const int64_t total_pairs = ((own_hi < 0 ? g.n_layers : own_hi) - own_lo) * g.n_expert;
             int64_t live_slots = xcache.slots();
             for (const auto& stp : stages) live_slots += stp->cache.slots();
             const double cov = total_pairs > 0 ? (double) live_slots / (double) total_pairs : 0.0;
@@ -15518,8 +15528,12 @@ int main(int argc, char** argv) {
             }
         }
         drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
-        const bool all_experts_resident = !host_res.empty() &&
-            std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
+        const int64_t own_end = own_hi < 0 ? g.n_layers : own_hi;
+        const size_t res_lo = (size_t) (own_lo * g.n_expert);
+        const size_t res_hi = (size_t) (own_end * g.n_expert);
+        const bool all_experts_resident = !host_res.empty() && res_hi <= host_res.size() &&
+            std::all_of(host_res.begin() + (std::ptrdiff_t) res_lo, host_res.begin() + (std::ptrdiff_t) res_hi,
+                        [](int32_t r) { return r >= 0; });
         // STRATA_ROUTE_TAIL_SKIP: OFF BY DEFAULT on every backend (owner decision 2026-11-19, engine 0.1.63; 0.1.42 to 0.1.62 set rank 7 here on CUDA and on
         // HIP gfx1200/gfx1201 where it applied, and users reported lower quality).  A missed expert that every token of a verify window routes at the rank or
         // lower is neither copied nor computed; STRATA_ROUTE_TAIL_SKIP=7 turns it on (KL 0.0126 against exact routing, decode x1.24 to x1.29 on UD-Q4_K_XL, RTX
@@ -15534,7 +15548,7 @@ int main(int argc, char** argv) {
         //   up to 8% slower on an RX 7900 XT, slower in 10 of 13 cells, #6791), so since 0.2.21 it is on for the CUDA build and off for the HIP build;
         //   STRATA_ADAPT_MID=1 / 0 forces either; --adapt-every / --adapt-swaps / --adapt-decay win over all of it.
         // - Tiny-cache (< 15% resident): anti-thrash dampening via low_vram_adapt_swaps + Zipf-head profile pinning.
-        const int64_t total_expert_pairs = g.n_layers * g.n_expert;
+        const int64_t total_expert_pairs = (own_end - own_lo) * g.n_expert;
         int64_t live_gpu_slots = xcache.slots();
         for (const auto& stp : stages) live_gpu_slots += stp->cache.slots();
         {
@@ -17430,9 +17444,9 @@ int main(int argc, char** argv) {
                     mine = me;   // (the worker's own hello carries no token)
                     // another protocol: the link refuses it for its number (its fields may sit elsewhere)
                     if (theirs.protocol != strata::net::kStageProtocol) return true;
-                    if (theirs.tail_skip < 0 || theirs.tail_skip > 9) {
+                    if (theirs.tail_skip < 0 || theirs.tail_skip >= g.n_expert_used) {
                         e = "the main process's STRATA_ROUTE_TAIL_SKIP rank " + std::to_string(theirs.tail_skip) +
-                            " is not 0-9";
+                            " is not 0-" + std::to_string(g.n_expert_used - 1);
                         return false;
                     }
                     if (theirs.chunk > pf_chunk) {
