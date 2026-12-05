@@ -427,18 +427,18 @@ class TerminalAndApp(Base):
                 yield
 
     def test_without_a_list_the_table_is_the_same(self):
-        # released (0.2.25): Ling-3.2-Air is in every list, after Hy4-Flash and Inkling
+        # released (0.2.25 Ling-3.2-Air; 0.2.26 Qwen4-35B-A3B): both appear in every list after Hy4-Flash and Inkling
         with self.ling32_released(True):
             s, rows = self.table()
         ref = fresh_setup("setup_reference")
-        self.assertEqual([r["family"] for r in rows], [*ref.FAMILIES, *ref.OWN_PATH_FAMILIES, *ref.HY4_FAMILIES, *ref.INKLING_FAMILIES, *ref.LING32_FAMILIES])
+        self.assertEqual([r["family"] for r in rows], [*ref.FAMILIES, *ref.OWN_PATH_FAMILIES, *ref.HY4_FAMILIES, *ref.INKLING_FAMILIES, *ref.LING32_FAMILIES, *ref.QWEN4_FAMILIES])
         self.assertTrue(all("available" not in r for r in rows))
 
     def test_without_a_list_and_with_ling_unreleased_the_table_is_without_it(self):
         with self.ling32_released(False):
             s, rows = self.table()
         ref = fresh_setup("setup_reference_unreleased")
-        self.assertEqual([r["family"] for r in rows], [*ref.FAMILIES, *ref.OWN_PATH_FAMILIES, *ref.HY4_FAMILIES, *ref.INKLING_FAMILIES])
+        self.assertEqual([r["family"] for r in rows], [*ref.FAMILIES, *ref.OWN_PATH_FAMILIES, *ref.HY4_FAMILIES, *ref.INKLING_FAMILIES, *ref.QWEN4_FAMILIES])
         self.assertTrue(all("available" not in r for r in rows))
 
     def test_a_cached_list_adds_its_sizes_after_the_built_in_ones_and_hides_what_cannot_run(self):

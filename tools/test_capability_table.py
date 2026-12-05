@@ -44,10 +44,11 @@ class CapabilityTable(unittest.TestCase):
         self.assertIn("intel_win", [c["id"] for c in self.cap["columns"]])
         self.assertEqual(ct.column_for("windows", "x86_64", "sycl"), "intel_win")
         fam = {f["id"]: f for f in self.cap["families"]}["qwen38"]
-        self.assertEqual(ct.packages(self.release, fam)["intel_win"], [("sycl", "0.1.73")])
-        self.assertIn("strata-engine-0.1.73-windows-x86_64-sycl.tar.gz", self.release["assets"])
-        self.assertIn("strata-inkling-0.1.73-windows-x86_64-sycl.tar.gz", self.release["assets"])
-        self.assertIn("strata-ling32-0.1.73-windows-x86_64-sycl.tar.gz", self.release["assets"])
+        eng_ver = self.release["engine_version"]
+        self.assertEqual(ct.packages(self.release, fam)["intel_win"], [("sycl", eng_ver)])
+        self.assertIn(f"strata-engine-{eng_ver}-windows-x86_64-sycl.tar.gz", self.release["assets"])
+        self.assertIn(f"strata-inkling-{eng_ver}-windows-x86_64-sycl.tar.gz", self.release["assets"])
+        self.assertIn(f"strata-ling32-{eng_ver}-windows-x86_64-sycl.tar.gz", self.release["assets"])
 
     def test_the_version_line_names_carried_packages(self):
         rel = {"product_version": "0.2.14", "control_version": "0.1.60", "engine_version": "0.1.60",

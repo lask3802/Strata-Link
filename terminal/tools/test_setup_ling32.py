@@ -466,7 +466,7 @@ class Install(unittest.TestCase):
                 patches["ling32_backend"] = lambda *x, **y: backend
                 if backend == "metal":
                     patches["hy4_pc"] = lambda g, r: (None, float(r), True)
-            with mock.patch.multiple(setup, **patches), mock.patch.object(ling32_fit, "probe_cap", return_value=igpu_cap):
+            with mock.patch.multiple(setup, **patches), mock.patch.dict(setup.SHAPE_ENGINE, {}, clear=True), mock.patch.object(ling32_fit, "probe_cap", return_value=igpu_cap):
                 rc = setup.install_ling32_air(a, "ling-3.2-air", gpu, backend == "hip", [], None, False, 8080, kw.get("ram", 64), None)
             return rc, written, says, mine
 
