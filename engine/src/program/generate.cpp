@@ -6083,8 +6083,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: PCIe probe failed -> pcie_frac default %.2f\n", base);
         }
         const char* dh_env = std::getenv("STRATA_VERIFY_DEVICE_HITS");
-        if (dh_env != nullptr && std::atoi(dh_env) != 0 && !pf_old && native_pack &&
-            (o.layer_split.empty() || !o.remote_stage.empty()) &&
+        const bool dh_on = dh_env != nullptr && std::atoi(dh_env) != 0;
+        const bool dh_explicit = dh_on && !strata::core::verify_device_hits_is_default();
+        if (dh_on && !pf_old && native_pack &&
+            (o.layer_split.empty() || (!o.remote_stage.empty() && dh_explicit)) &&
             o.batch <= 0 && o.peer_device < 0) {
             o.pcie_frac = 0.0;
             o.pcie_frac_auto = false;
@@ -13977,16 +13979,21 @@ int main(int argc, char** argv) {
         strata::core::VerifyHits vh;
         vh.d_res = thits.d_res;
         // STRATA_ROUTE_RESIDENT_MTP=1 (EXPERIMENTAL, with STRATA_ROUTE_RESIDENT=<margin>; changes the output): the MTP
-        // draft's router gets the same residency bias, with the last layer's residency row as its table (single GPU)
+        // draft's router gets the same residency bias, with the last layer's residency row as its table (single GPU, 512x10 only)
         if (use_mtp && stages.empty() && thits.d_res != nullptr && std::getenv("STRATA_ROUTE_RESIDENT") != nullptr &&
             std::getenv("STRATA_ROUTE_RESIDENT_MTP") != nullptr && std::atoi(std::getenv("STRATA_ROUTE_RESIDENT_MTP")) != 0) {
             const float margin = (float) std::atof(std::getenv("STRATA_ROUTE_RESIDENT"));
             int lo = 6, hi = 9;
             if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT_RANKS")) std::sscanf(v, "%d-%d", &lo, &hi);
             if (margin > 0.0f) {
-                mtp.set_route_resident(thits.d_res + (size_t) (g.n_layers - 1) * (size_t) g.n_expert, margin, lo, hi);
-                std::fprintf(stderr, "strata generate: STRATA_ROUTE_RESIDENT_MTP: the MTP draft's router is biased toward layer %lld's resident experts (margin %g, ranks %d-%d; experimental)\n",
-                             (long long) (g.n_layers - 1), margin, lo, hi);
+                if (g.n_expert == 512 && g.n_expert_used == 10) {
+                    mtp.set_route_resident(thits.d_res + (size_t) (g.n_layers - 1) * (size_t) g.n_expert, margin, lo, hi);
+                    std::fprintf(stderr, "strata generate: STRATA_ROUTE_RESIDENT_MTP: the MTP draft's router is biased toward layer %lld's resident experts (margin %g, ranks %d-%d; experimental)\n",
+                                 (long long) (g.n_layers - 1), margin, lo, hi);
+                } else {
+                    std::fprintf(stderr, "strata generate: STRATA_ROUTE_RESIDENT_MTP is only supported for 512x10 experts (this model has %lldx%lld); ignored\n",
+                                 (long long) g.n_expert, (long long) g.n_expert_used);
+                }
             }
         }
         vh.h_res = host_res.empty() ? nullptr : host_res.data();

@@ -1068,7 +1068,19 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     release_gpu_fn().store(&release_live_verifiers);
     release_gpu_within_fn().store(&release_live_verifiers_within);
     cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
-    rr_stats_ = route_resident_cfg().stats_on(device_);   // STRATA_ROUTE_RESIDENT: this GPU's counters, outside graph capture
+    if (g.n_expert == 512 && g.n_expert_used == 10) {
+        rr_stats_ = route_resident_cfg().stats_on(device_);   // STRATA_ROUTE_RESIDENT: this GPU's counters, outside graph capture
+    } else {
+        rr_stats_ = nullptr;
+        if (route_resident_cfg().margin > 0.0f) {
+            static bool rr_warned = false;
+            if (!rr_warned) {
+                rr_warned = true;
+                std::fprintf(stderr, "strata verify: STRATA_ROUTE_RESIDENT is only supported for 512x10 experts (this model has %lldx%lld); ignored\n",
+                             (long long) g.n_expert, (long long) g.n_expert_used);
+            }
+        }
+    }
     strata::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
     strata::kernels::fused_gr_persist_init();   // opt-in STRATA_HC_PERSIST=1 (HIP)
     wt_ = &wt;
