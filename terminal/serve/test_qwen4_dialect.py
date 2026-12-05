@@ -67,9 +67,14 @@ class Efforts(unittest.TestCase):
     def test_client_words(self):
         self.assertEqual(D.effort_kwargs("high"), {"reasoning_effort": "high"})      # not xhigh, unlike Flash-Next
         self.assertEqual(D.effort_kwargs("medium"), {"reasoning_effort": "high"})
+        self.assertEqual(D.effort_kwargs("med"), {"reasoning_effort": "high"})
+        self.assertEqual(D.effort_kwargs("auto"), {"reasoning_effort": "high"})
+        self.assertEqual(D.effort_kwargs("default"), {"reasoning_effort": "high"})
         self.assertEqual(D.effort_kwargs("max"), {"reasoning_effort": "xhigh"})
         self.assertEqual(D.effort_kwargs("low"), {"reasoning_effort": "low"})
+        self.assertEqual(D.effort_kwargs("min"), {"reasoning_effort": "low"})
         self.assertEqual(D.effort_kwargs("none"), {"enable_thinking": False})
+        self.assertEqual(D.effort_kwargs("no_think"), {"enable_thinking": False})
         self.assertEqual(D.effort_kwargs(False), {"enable_thinking": False})
         self.assertEqual(D.effort_kwargs(None), {})
         with self.assertRaises(ValueError):

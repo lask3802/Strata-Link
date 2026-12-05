@@ -336,6 +336,9 @@ class StrataServe(unittest.TestCase):
                                             "args": ["--pack", "/p", "--native", "/m/q4.gguf", "--remote-stage", "10.0.0.2:7842"]}))
         self.assertFalse(K.is_strata_build({"arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b",
                                             "args": ["--native", "/m/trunk40.gguf"]}))
+        self.assertFalse(K.is_strata_build({**self.CFG, "args": [*self.CFG["args"], "--remote-stage", "10.0.0.2:7842"]}))
+        # Bare family name without GGUF/pack/remote-stage args retains upstream Compact default
+        self.assertTrue(K.is_strata_build({"arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b"}))
         self.assertFalse(K.is_strata_build({"arch": "ling32", "model_name": "ling-3.2-air-sq-96"}))
 
     def test_only_the_flags_the_engine_takes_go_to_it(self):

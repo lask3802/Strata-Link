@@ -165,13 +165,17 @@ def is_strata_build(cfg: dict | None) -> bool:
     if not is_qwen4(cfg):
         return False
     args = [str(a) for a in (cfg.get("args") or [])]
-    from strata_control import qwen4_family
-    model = str(qwen4_family.model_arg(args) or "").lower()
-    # A GGUF / pack / remote-stage start runs on the Strata `strata` program, never the standalone `strata-q4-lite` host
-    # (even when model_name is the generic family name "qwen4-35b-a3b").
-    if "--pack" in args or "--native-dense-gguf" in args or "--remote-stage" in args or model.endswith(".gguf"):
+    if "--remote-stage" in args:
         return False
-    build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(args))
+    from strata_control import qwen4_family
+    low = str(cfg.get("model_name") or "").lower()
+    model_path = qwen4_family.model_arg(args)
+    # Bare family name ("qwen4-35b-a3b") defaults to Compact in qwen4_family, except when the args clearly configure a
+    # Strata GGUF/pack run (--pack / --native-dense-gguf / .gguf model) rather than a .strata tier.
+    if low == qwen4_family.FAMILY and (
+            "--pack" in args or "--native-dense-gguf" in args or str(model_path or "").lower().endswith(".gguf")):
+        return False
+    build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(model_path)
     return qwen4_family.uses_standalone_host(build, cfg.get("backend")) if build in qwen4_family.BUILDS else False
 
 

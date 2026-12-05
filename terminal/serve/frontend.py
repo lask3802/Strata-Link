@@ -813,14 +813,21 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     for k, v in ctk.items():
         if k == "enable_thinking" and not v:
             kwargs = dict(_OFF_KWARGS)
-        elif k == "enable_thinking" and _FAMILY in ("ling32", "qwen4"):     # Ling / Qwen4 (when default effort is off): a client's `true` reaches the template
+        elif k == "enable_thinking" and _FAMILY == "ling32":     # Ling's default is OFF (the launcher's --thinking), so a client's `true` has to reach the template
             kwargs = {"enable_thinking": True}
-        elif k in ("reasoning_effort", "thinking_mode") and "enable_thinking" not in kwargs:
-            kwargs.update(effort_kwargs(v))
-        elif k == "preserve_thinking" and _FAMILY == "qwen4":
-            kwargs["preserve_thinking"] = bool(v)
-    if (req.get("chat_template_kwargs") or {}).get("enable_thinking") is False:
-        kwargs = {**dict(_OFF_KWARGS), **({"preserve_thinking": kwargs["preserve_thinking"]} if "preserve_thinking" in kwargs else {})}
+        elif k == "enable_thinking" and _FAMILY == "qwen4":      # Qwen4: keep any explicit reasoning_effort; only set enable_thinking=True when absent or off
+            if kwargs.get("enable_thinking") is False or "reasoning_effort" not in kwargs:
+                kwargs = {"enable_thinking": True}
+        elif k in ("reasoning_effort", "thinking_mode") and (
+                kwargs.get("enable_thinking") is not False if _FAMILY == "qwen4" else "enable_thinking" not in kwargs):
+            eff = effort_kwargs(v)
+            if _FAMILY == "qwen4" and "reasoning_effort" in eff and kwargs.get("enable_thinking") is True:
+                kwargs.pop("enable_thinking", None)
+            kwargs.update(eff)
+    if ctk.get("enable_thinking") is False:
+        kwargs = dict(_OFF_KWARGS)
+    if _FAMILY == "qwen4" and "preserve_thinking" in ctk and ctk["preserve_thinking"] is not None:
+        kwargs["preserve_thinking"] = bool(ctk["preserve_thinking"])
     return _env_to_user(_late_system_to_user(messages)), tools, kwargs
 
 

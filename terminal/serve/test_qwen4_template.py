@@ -252,14 +252,37 @@ class Qwen4TemplateTests(unittest.TestCase):
                 "messages": [{"role": "user", "content": "hi"}],
                 "chat_template_kwargs": {"enable_thinking": True, "preserve_thinking": True},
             })
-            self.assertTrue(kw1.get("enable_thinking"))
-            self.assertTrue(kw1.get("preserve_thinking"))
+            self.assertEqual(kw1, {"enable_thinking": True, "preserve_thinking": True})
+            # Key order must not drop preserve_thinking
+            _, _, kw1_rev = frontend.openai_to_messages({
+                "messages": [{"role": "user", "content": "hi"}],
+                "chat_template_kwargs": {"preserve_thinking": False, "enable_thinking": True},
+            })
+            self.assertEqual(kw1_rev, {"enable_thinking": True, "preserve_thinking": False})
             _, _, kw2 = frontend.openai_to_messages({
                 "messages": [{"role": "user", "content": "hi"}],
-                "chat_template_kwargs": {"enable_thinking": False, "preserve_thinking": True},
+                "chat_template_kwargs": {"preserve_thinking": True, "enable_thinking": False},
             })
-            self.assertFalse(kw2.get("enable_thinking"))
-            self.assertTrue(kw2.get("preserve_thinking"))
+            self.assertEqual(kw2, {"enable_thinking": False, "preserve_thinking": True})
+            # enable_thinking: true must NOT clobber explicit reasoning_effort
+            _, _, kw3 = frontend.openai_to_messages({
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": "low",
+                "chat_template_kwargs": {"enable_thinking": True},
+            })
+            self.assertEqual(kw3, {"reasoning_effort": "low"})
+            _, _, kw4 = frontend.openai_to_messages({
+                "messages": [{"role": "user", "content": "hi"}],
+                "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "low", "preserve_thinking": False},
+            })
+            self.assertEqual(kw4, {"reasoning_effort": "low", "preserve_thinking": False})
+            # enable_thinking: true overrides reasoning_effort: off
+            _, _, kw5 = frontend.openai_to_messages({
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": "off",
+                "chat_template_kwargs": {"enable_thinking": True},
+            })
+            self.assertEqual(kw5, {"enable_thinking": True})
         finally:
             frontend.use_family(prev)
 
@@ -358,12 +381,46 @@ class Qwen4ServiceTests(unittest.TestCase):
             self.assertTrue(p_off.startswith("<|im_start|>system\nReasoning effort is set to off.<|im_end|>"))
             self.assertTrue(p_off.endswith("<|im_start|>assistant\n<think></think>"))
             long_msgs = [{"role": "user", "content": "a " * 60}, {"role": "assistant", "content": "ok"}, {"role": "user", "content": "next"}]
-            for eff in ("medium", "high", "low", "xhigh", "off"):
+            for eff in ("medium", "med", "auto", "default", "high", "low", "min", "xhigh", "off", "no_think"):
                 kw = {"reasoning_effort": eff}
                 ids = svc.encode_prompt(long_msgs, None, kw, store=False)
+                turn1_ids = svc.encode_prompt(long_msgs[:1], None, kw, store=False)
                 got_n = svc.resolve_prefix({"messages": 1}, long_msgs, None, kw, ids)["tokens"]
                 self.assertGreater(got_n, 0, f"prefix resolution failed for reasoning_effort={eff}")
-                self.assertEqual(ids[:got_n], ids[:got_n])
+                self.assertEqual(ids[:got_n], turn1_ids[:got_n], f"resolved prefix mismatched turn-1 prompt for {eff}")
+
+    def test_qwen4_http_effort_aliases(self):
+        with tempfile.TemporaryDirectory() as td:
+            ct = _make_template(td)
+            tok = ByteTokenizer()
+            aliases = [("med", "high", True), ("min", "low", True), ("no_think", "off", False),
+                       ("auto", "high", True), ("default", "high", True)]
+            eng = _ScriptedEngine(tok, ["ok" for _ in aliases])
+            svc = Service(eng, tok, ct)
+            svc.set_family("qwen4")
+            self.addCleanup(FE.use_family, None)
+            httpd = serve(svc, port=0)
+            base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            try:
+                for idx, (word, want_lvl, think_on) in enumerate(aliases):
+                    req = urllib.request.Request(
+                        base + "/v1/chat/completions",
+                        data=json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": word}).encode(),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    with urllib.request.urlopen(req, timeout=15) as r:
+                        self.assertEqual(r.status, 200, word)
+                        body = json.loads(r.read())
+                    self.assertIn("choices", body)
+                    prompt = tok.decode(eng.prompts[idx])
+                    self.assertIn(f"Reasoning effort is set to {want_lvl}.", prompt)
+                    if think_on:
+                        self.assertTrue(prompt.endswith("<|im_start|>assistant\n<think>"), word)
+                    else:
+                        self.assertTrue(prompt.endswith("<|im_start|>assistant\n<think></think>"), word)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
 
     def test_medium3_qwen4_detection_efforts_settings_and_recovery(self):
         # 1) Instruct-only template always emitting closed <think></think> must NOT be detected as Qwen4
@@ -377,18 +434,23 @@ class Qwen4ServiceTests(unittest.TestCase):
             ct_inst = ChatTemplate(p)
             self.assertFalse(ct_inst._is_qwen4)
 
-            # 2) qwen4_dialect.template_kwargs handles default/none kwargs safely
+            # 2) thinking_mode=True must render safely with Qwen4 template (no boolean True leak)
             ct_q4 = _make_template(td)
-            rendered = ct_q4.render([{"role": "user", "content": "hi"}], **qwen4_dialect.template_kwargs({}))
+            rendered = ct_q4.render([{"role": "user", "content": "hi"}], thinking_mode=True)
             self.assertIn("Reasoning effort is set to high.", rendered)
             self.assertTrue(rendered.endswith("<|im_start|>assistant\n<think>"))
 
-            # 3) Qwen4 effort aliases accepted by effort_kwargs (no premature HTTP 400)
-            self.assertEqual(effort_kwargs("med"), {"reasoning_effort": "medium"})
-            self.assertEqual(effort_kwargs("min"), {"reasoning_effort": "low"})
-            self.assertEqual(effort_kwargs("no_think"), {"enable_thinking": False})
-            self.assertEqual(effort_kwargs("auto"), {"reasoning_effort": "medium"})
-            self.assertEqual(effort_kwargs("default"), {"reasoning_effort": "medium"})
+            # 3) Qwen4 effort aliases accepted by effort_kwargs under qwen4 family (no premature HTTP 400)
+            prev_fam = FE._FAMILY
+            try:
+                FE.use_family("qwen4")
+                self.assertEqual(effort_kwargs("med"), {"reasoning_effort": "high"})
+                self.assertEqual(effort_kwargs("min"), {"reasoning_effort": "low"})
+                self.assertEqual(effort_kwargs("no_think"), {"enable_thinking": False})
+                self.assertEqual(effort_kwargs("auto"), {"reasoning_effort": "high"})
+                self.assertEqual(effort_kwargs("default"), {"reasoning_effort": "high"})
+            finally:
+                FE.use_family(prev_fam)
 
             # 4) clean_shared_defaults accepts xhigh and off when qwen4=True (and keeps rejecting xhigh for default)
             self.assertEqual(clean_shared_defaults({"reasoning_effort": "xhigh"}, qwen4=True), {"reasoning_effort": "xhigh"})
