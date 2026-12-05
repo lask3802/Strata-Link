@@ -136,7 +136,8 @@ class InstallOwnPath(unittest.TestCase):
                    mock.patch.object(setup, "write_setup_config", write_cfg),
                    mock.patch.object(setup, "write_run_script", lambda tag, p, port, o=True: self.root / f"run-{tag}.sh"),
                    mock.patch.object(setup, "recommend_pool_workers", lambda a: a),
-                   mock.patch.object(setup, "ROOT", self.root)]
+                   mock.patch.object(setup, "ROOT", self.root),
+                   mock.patch.dict(setup.SHAPE_ENGINE, {}, clear=True)]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)

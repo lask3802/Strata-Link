@@ -110,7 +110,8 @@ class GetPrebuilt(unittest.TestCase):
                   mock.patch.object(setup, "source_version", lambda: self.LINK.split("-")[0]),
                   mock.patch.object(setup, "LINK_REQUIRED", "0.1.44.1-link.1"),   # these cases' releases' era
                   mock.patch.object(setup, "UNCHECKED_ENGINES", set()),
-                  mock.patch.object(setup, "RELEASE_RECHECK", False)):
+                  mock.patch.object(setup, "RELEASE_RECHECK", False),
+                  mock.patch.dict(setup.SHAPE_ENGINE, {}, clear=True)):
             p.start()
             self.addCleanup(p.stop)
         self.upstream_fail = setup.fail

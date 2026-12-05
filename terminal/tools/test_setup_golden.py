@@ -112,6 +112,7 @@ def install(ram, found, argv, answers=None, extra=(), avx512=False, configs=()):
             mock.patch.object(setup, "vision_threads", lambda logical=None: 6),   # the baseline PC has 12 logical CPUs; the runner's own count must not change the golden config
             mock.patch.object(setup, "page_file_gb", lambda: 16.0),
             mock.patch.object(setup, "is_wsl", lambda: False),
+            mock.patch.object(setup, "is_arm64", lambda: False),   # the golden PC is an x86 PC, whatever runs the tests (a DGX Spark has its own tests, tests/terminal/test_setup_arm64.py); `extra` can still say otherwise
             mock.patch.object(setup, "rotational_disk", lambda p: None),   # #605: the test PC's own disk
             mock.patch.object(setup, "ple_ram_platform_ok", lambda: False),   # 147-verify: the golden configs as on Windows
             mock.patch.object(setup, "free_gb", lambda p: 900.0),
@@ -179,7 +180,7 @@ def record() -> dict:
 #   (strata-vision: the Linux cases' "vision.exe" difference of upstream main 296b59d2 is gone since the 0.2.23 merge)
 _DEFER_OFF = {"env.STRATA_VERIFY_DEFER_CPU": "0"}
 _UNSLOTH = ("64GB-1x32GB", "32GB-2x24GB", "47GB-2x16GB", "96GB-1x16GB", "128GB-1x24GB")
-KNOWN_DIFFERENCES = {system: {f"{prof} unsloth UD-Q4_K_XL": _DEFER_OFF for prof in _UNSLOTH} for system in ("win32", "linux")}
+KNOWN_DIFFERENCES = {system: {f"{prof} unsloth UD-Q4_K_XL": _DEFER_OFF for prof in _UNSLOTH} for system in ("win32", "linux", "darwin")}
 
 
 def with_differences(config: dict, changes: dict) -> dict:

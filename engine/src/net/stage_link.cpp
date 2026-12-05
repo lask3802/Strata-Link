@@ -84,7 +84,7 @@ size_t stage_rows_bytes(StageRows f, size_t rows, size_t width) {
 }
 
 // the K/V element types a hello names, by their id in row_formats' bits 16-23 (0: none)
-constexpr const char* kKvElems[] = {"", "fp16", "int8", "q4_0", "k8v4"};
+constexpr const char* kKvElems[] = {"", "fp16", "int8", "q4_0", "k8v4", "fp8"};
 
 uint32_t stage_kv_elem_bits(const std::string& kv) {
     for (uint32_t i = 1; i < sizeof kKvElems / sizeof *kKvElems; ++i)
@@ -739,6 +739,7 @@ void StageClient::close() {
     if (fd_ >= 0) (void) sock_close(S(fd_));
     fd_ = -1;
     broken_ = false;
+    return_r_ = false;
     tls_.reset();
 }
 
@@ -870,6 +871,8 @@ bool StageClient::connect(const std::string& host_port, const StageHello& mine, 
         return false;
     }
     rows_ = stage_rows_agreed(mine.row_formats, peer.row_formats);
+    return_r_ = ((mine.row_formats & peer.row_formats) & kStageCapReturnR) != 0 &&
+                mine.hc > 0 && mine.n_embd > 0 && (int64_t) mine.hc * (int64_t) mine.n_embd <= mine.handoff_floats;
     return true;
 }
 
@@ -1627,6 +1630,7 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
             return e;
         };
         bool greeted = false;
+        size_t reply_row_floats = 0;
         // the position the session holds (a checkpoint is saved only there): a chunk's end, a window's first
         // position plus its accepted count, 0 after a reset, L after a checkpoint restore
         int64_t pos = 0, run_pos0 = 0;
@@ -1824,6 +1828,9 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                 if (!replies_out() || !send_msg(link, r, &mine, sizeof mine, nullptr, 0, err)) keep = false;
                 greeted = true;
                 greeted_mine = mine;
+                const bool return_r_on = ((in.hello.row_formats & mine.row_formats) & kStageCapReturnR) != 0 &&
+                                         mine.hc > 0 && mine.n_embd > 0 &&
+                                         (int64_t) mine.hc * (int64_t) mine.n_embd <= buf.handoff_floats;
                 if (keep) {   // its reader reads on (a HelloOk that did not go out ends the connection)
                     {
                         std::lock_guard<std::mutex> lk(mu);
@@ -1832,6 +1839,7 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                     }
                     cv.notify_all();
                 }
+                reply_row_floats = return_r_on ? (size_t) mine.hc * (size_t) mine.n_embd : (size_t) buf.handoff_floats;
                 std::fprintf(stderr, "strata stage worker: main process %s (%s): layers %d.. here, context %lld, chunk %lld, "
                              "rows %s\n", host.c_str(), link.tls->peer().c_str(), in.hello.layer_begin,
                              (long long) in.hello.max_context, (long long) in.hello.chunk, stage_rows_name(fmt));
@@ -1854,13 +1862,14 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                 StageHeader r;
                 r.type = (uint32_t) StageMsg::RunOk;
                 r.a = (int64_t) (ms_since(t0) * 1000.0);   // the worker's own time, microseconds
-                r.bytes = in.rows.size() * 4;
+                const size_t rw = reply_row_floats > 0 ? reply_row_floats : (size_t) buf.handoff_floats;
+                r.bytes = (uint64_t) T * rw * 4;
                 if (rows_fmt == StageRows::F32) {
                     if (!replies_out() || !send_msg(link, r, buf.run_out, (size_t) r.bytes, nullptr, 0, err)) keep = false;
                 } else {   // (the link's format, converted as it goes out)
-                    r.bytes = stage_rows_bytes(rows_fmt, (size_t) T, (size_t) buf.handoff_floats);
+                    r.bytes = stage_rows_bytes(rows_fmt, (size_t) T, rw);
                     if (!replies_out() ||
-                        !send_rows_msg(link, r, rows_fmt, buf.run_out, (size_t) T, (size_t) buf.handoff_floats, run_tx,
+                        !send_rows_msg(link, r, rows_fmt, buf.run_out, (size_t) T, rw, run_tx,
                                        stats.ms_encode, err))
                         keep = false;
                 }

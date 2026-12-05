@@ -106,9 +106,11 @@ def main():
                     help="rank the traces' pairs before the base's (the base, then the fill, follow); needed with a "
                          "base that already ranks every pair, where --base alone cannot change the order")
     ap.add_argument("--out", default=str(ROOT / "data" / "expert-profile.bin"))
-    ap.add_argument("--n-layer", type=int, default=N_LAYER, help="trunk layers (default 48)")
     ap.add_argument("--n-expert", type=int, default=N_EXPERT, help="experts per layer (default 512)")
+    ap.add_argument("--n-layer", type=int, default=N_LAYER, help="routing layers (default 48; q4_lite is 40)")
     a = ap.parse_args()
+    if a.n_layer <= 0:
+        ap.error("--n-layer must be positive")
 
     nl = a.n_layer
     ne = a.n_expert

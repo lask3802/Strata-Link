@@ -65,8 +65,11 @@ class ChatTemplate:
         self.source = Path(path).read_text(encoding="utf-8")
         self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
+        from serve import toolformat as _toolformat
+        self._is_ling32 = _toolformat.tool_format(self.source) == "ling32"        # Ling-3.2-Air (serve/ling32_dialect.py)
+        from serve import qwen4_dialect as _qwen4_dialect
+        self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
         self.template = env.from_string(self.source)
-        self._is_qwen4, self._qwen4_strict_effort = self._detect_qwen4()
         self.caps = self._detect_caps()
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
@@ -84,34 +87,13 @@ class ChatTemplate:
             from serve import inkling_dialect
             messages = inkling_dialect.prepare_messages(messages)
             kwargs = inkling_dialect.template_kwargs(kwargs)
+        elif self._is_ling32:                                    # the template thinks when `enable_thinking` is missing: it is always passed
+            from serve import ling32_dialect
+            kwargs = ling32_dialect.template_kwargs(kwargs)
         elif self._is_qwen4:
             messages = _qwen4_prepare_messages(messages)
-            kwargs = _qwen4_template_kwargs(kwargs, strict_effort=self._qwen4_strict_effort)
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
-
-    def _detect_qwen4(self) -> tuple[bool, bool]:
-        """Detect Qwen4's compact `<think></think>` template and whether it rejects `reasoning_effort='medium'`."""
-        if self._is_hy4 or self._is_inkling2:
-            return False, False
-        probe_msgs = [{"role": "user", "content": "x"}]
-        try:
-            probe_off = self.template.render(messages=probe_msgs, add_generation_prompt=True, enable_thinking=False)
-            probe_on = self.template.render(messages=probe_msgs, add_generation_prompt=True)
-        except Exception:
-            return False, False
-        if "<|im_start|>assistant\n<think></think>" not in probe_off:
-            return False, False
-        if not probe_on.rstrip().endswith("<|im_start|>assistant\n<think>"):
-            return False, False
-        strict = False
-        try:
-            self.template.render(messages=probe_msgs, add_generation_prompt=True, reasoning_effort="medium")
-        except TemplateRequestError:
-            strict = True
-        except Exception:
-            pass
-        return True, strict
 
     def _detect_caps(self) -> dict[str, bool]:
         """llama.cpp's capability names, checked at load time against this template and Strata's tool-call format.
@@ -165,6 +147,19 @@ class ChatTemplate:
                     "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
                     "supports_parallel_tool_calls": inkling_calls(2),
                     "supports_preserve_reasoning": False}
+        if self._is_ling32:                      # Ling-3.2-Air (serve/ling32_dialect.py): `<tool_call>NAME\n<arg_key>K</arg_key>\n<arg_value>V</arg_value>\n</tool_call>`
+            def ling_calls(count):
+                calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}} for i in range(count)]
+                messages = [user, {"role": "assistant", "content": "", "tool_calls": [{"function": call} for call in calls]}]
+                messages += [{"role": "tool", "content": f"strata_caps_result_{i}"} for i in range(count)] + [user]
+                prompt = render(messages, tools)
+                return all(f"<tool_call>strata_caps_call_{i}\n<arg_key>arg</arg_key>\n<arg_value>strata_caps_arg_{i}</arg_value>\n</tool_call>" in prompt
+                           and f"strata_caps_result_{i}" in prompt for i in range(count))
+            return {"supports_tools": all(s in tool_prompt for s in ("strata_caps_call_0", "strata_caps_description", "<tool_call>", "<arg_key>")),
+                    "supports_tool_calls": ling_calls(1),
+                    "supports_system_role": "strata_caps_system" in render([{"role": "system", "content": "strata_caps_system"}, user]),
+                    "supports_parallel_tool_calls": ling_calls(2),
+                    "supports_preserve_reasoning": "strata_caps_reasoning" in render(history, tools)}
         if "<tool_calls{}>" in self.source:      # Hy4-Flash (serve/hy4_dialect.py): its own spelling of the same capabilities
             def hy4_calls(count):
                 calls = [{"name": f"strata_caps_call_{i}", "arguments": {"arg": f"strata_caps_arg_{i}"}} for i in range(count)]
@@ -210,15 +205,24 @@ EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false":
           "high": "xhigh", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 
 
+EFFORT_HY4_FLASH = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
+              "no_think": None,
+              "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max",
+              "maximum": "max"}
+_OFF_KWARGS = {"enable_thinking": False}
 _EFFORT_QWEN = dict(EFFORT)
 _FAMILY: str | None = None
 
 
 def use_family(family: str | None) -> None:
     """The reasoning-effort words of the model family this server runs (module state, like ENV_TO_USER): Qwen, Hy4-Flash, or Inkling-2-Mini."""
-    global _FAMILY
+    global _FAMILY, _OFF_KWARGS
     _FAMILY = family
+    _OFF_KWARGS = {"reasoning_effort": "no_think"} if family == "hy4-flash" else {"enable_thinking": False}
     EFFORT.clear()
+    if family == "hy4-flash":
+        EFFORT.update(EFFORT_HY4_FLASH)
+        return
     if family == "hy4":
         from serve import hy4_dialect
         EFFORT.update(hy4_dialect.EFFORT)
@@ -226,6 +230,10 @@ def use_family(family: str | None) -> None:
     if family == "inkling2":
         from serve import inkling_dialect
         EFFORT.update(inkling_dialect.EFFORT)
+        return
+    if family == "qwen4":                                    # Qwen4-35B-A3B: high is high (not xhigh), medium is high, max is xhigh
+        from serve import qwen4_dialect
+        EFFORT.update(qwen4_dialect.EFFORT)
         return
     EFFORT.update(_EFFORT_QWEN)
 
@@ -235,7 +243,7 @@ def effort_kwargs(value) -> dict:
     if value is None or value == "":
         return {}
     if value is False:
-        return {"reasoning_effort": "none"} if _FAMILY == "inkling2" else {"enable_thinking": False}
+        return {"reasoning_effort": "none"} if _FAMILY == "inkling2" else dict(_OFF_KWARGS)
     if _FAMILY == "hy4":
         from serve import hy4_dialect
         mode = hy4_dialect.normalize_effort(value)
@@ -243,11 +251,14 @@ def effort_kwargs(value) -> dict:
     if _FAMILY == "inkling2":
         from serve import inkling_dialect
         return {"reasoning_effort": inkling_dialect.normalize_effort(value)}
+    if _FAMILY == "qwen4":
+        from serve import qwen4_dialect
+        return qwen4_dialect.effort_kwargs(value)
     key = str(value).strip().lower()
     if key not in EFFORT:
         raise ValueError(f"unknown reasoning effort {value!r}: use none, low, medium or high")
     level = EFFORT[key]
-    return {"enable_thinking": False} if level is None else {"reasoning_effort": level}
+    return dict(_OFF_KWARGS) if level is None else {"reasoning_effort": level}
 
 
 #: Claude Code's default thinking budget on /v1/messages (`thinking: {type: enabled, budget_tokens: 31999}`; its maximum output tokens, 32,000, less one). Only this exact
@@ -263,14 +274,6 @@ def budget_effort(tokens) -> dict:
         return {}
     level = EFFORT.get("low", "low") if n < 2048 else EFFORT.get("medium", "medium") if n < 8192 else EFFORT["high"]
     return {"reasoning_effort": level}
-
-
-_QWEN4_EFFORT_MAP = {
-    "none": "off", "off": "off", "minimal": "off", "disabled": "off", "false": "off", "no_think": "off",
-    "low": "low", "min": "low",
-    "high": "high",
-    "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh",
-}
 
 
 def _qwen4_prepare_messages(messages: list[dict]) -> list[dict]:
@@ -299,53 +302,11 @@ def _qwen4_prepare_messages(messages: list[dict]) -> list[dict]:
     return out
 
 
-def _qwen4_template_kwargs(kwargs: dict, *, strict_effort: bool = True) -> dict:
-    """Normalize `enable_thinking` and `reasoning_effort` for Qwen4's strict template checks."""
-    out = dict(kwargs)
-    if "thinking_mode" in out:
-        tm = out.pop("thinking_mode")
-        if out.get("reasoning_effort") in (None, ""):
-            out["reasoning_effort"] = tm
-    if out.get("enable_thinking") is False:
-        out["reasoning_effort"] = "off"
-        return out
-    if "reasoning_effort" not in out:
-        return out
-    effort = out["reasoning_effort"]
-    if effort is None or effort == "":
-        out.pop("reasoning_effort", None)
-        return out
-    if effort is False:
-        out["enable_thinking"] = False
-        out["reasoning_effort"] = "off"
-        return out
-    if effort is True:
-        out.pop("reasoning_effort", None)
-        return out
-    key = str(effort).strip().lower()
-    if key in _QWEN4_EFFORT_MAP:
-        mapped = _QWEN4_EFFORT_MAP[key]
-        out["reasoning_effort"] = mapped
-        if mapped == "off" and out.get("enable_thinking") is not True:
-            out["enable_thinking"] = False
-    elif strict_effort and key in ("medium", "med", "auto", "default"):
-        out["reasoning_effort"] = "high"
-    return out
-
-
-def _qwen4_thinking_enabled(kwargs: dict, *, strict_effort: bool = True) -> bool:
-    """Match Qwen4's rendered generation prefix (`<think></think>` vs `<think>`) using normalized kwargs."""
-    qkw = _qwen4_template_kwargs(kwargs, strict_effort=strict_effort)
-    if qkw.get("enable_thinking") is False:
-        return False
-    eff = qkw.get("reasoning_effort")
-    if isinstance(eff, str) and eff.strip().lower() == "off":
-        return False
-    return True
-
-
 def thinking_enabled(kwargs: dict) -> bool:
     """The parser's initial state must match the model's rendered generation prefix."""
+    if _FAMILY == "qwen4":                                   # the generation prompt ends inside <think> unless thinking is off (serve/qwen4_dialect.py)
+        from serve import qwen4_dialect
+        return qwen4_dialect.thinking_enabled(qwen4_dialect.template_kwargs(kwargs))
     return kwargs.get("enable_thinking") is not False and not (_FAMILY == "hy4-flash" and kwargs.get("reasoning_effort") == "no_think")
 
 
@@ -851,9 +812,22 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
         raise ValueError("chat_template_kwargs must be an object")
     for k, v in ctk.items():
         if k == "enable_thinking" and not v:
-            kwargs = {"enable_thinking": False}
-        elif k in ("reasoning_effort", "thinking_mode") and "enable_thinking" not in kwargs:
-            kwargs.update(effort_kwargs(v))
+            kwargs = dict(_OFF_KWARGS)
+        elif k == "enable_thinking" and _FAMILY == "ling32":     # Ling's default is OFF (the launcher's --thinking), so a client's `true` has to reach the template
+            kwargs = {"enable_thinking": True}
+        elif k == "enable_thinking" and _FAMILY == "qwen4":      # Qwen4: keep any explicit reasoning_effort; only set enable_thinking=True when absent or off
+            if kwargs.get("enable_thinking") is False or "reasoning_effort" not in kwargs:
+                kwargs = {"enable_thinking": True}
+        elif k in ("reasoning_effort", "thinking_mode") and (
+                kwargs.get("enable_thinking") is not False if _FAMILY == "qwen4" else "enable_thinking" not in kwargs):
+            eff = effort_kwargs(v)
+            if _FAMILY == "qwen4" and "reasoning_effort" in eff and kwargs.get("enable_thinking") is True:
+                kwargs.pop("enable_thinking", None)
+            kwargs.update(eff)
+    if ctk.get("enable_thinking") is False:
+        kwargs = dict(_OFF_KWARGS)
+    if _FAMILY == "qwen4" and "preserve_thinking" in ctk and ctk["preserve_thinking"] is not None:
+        kwargs["preserve_thinking"] = bool(ctk["preserve_thinking"])
     return _env_to_user(_late_system_to_user(messages)), tools, kwargs
 
 
@@ -1054,7 +1028,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         if bt == CLIENT_DEFAULT_THINKING_BUDGET:
             req["strata_default_thinking_budget"] = True       # #7133: Claude Code's own default, not a number somebody chose (Service.reasoning_budget caps only this one)
     if isinstance(thinking, dict) and thinking.get("type") == "disabled":
-        kwargs["enable_thinking"] = False
+        kwargs.update(_OFF_KWARGS)
     elif effort:
         kwargs.update(effort_kwargs(effort))
     elif isinstance(thinking, dict) and thinking.get("budget_tokens"):
@@ -1066,7 +1040,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         # and allow a few dozen tokens, which the model otherwise spent thinking and answered with no text at all.
         # A config's reasoning_effort still applies: Service.with_shared sets output_config before this runs.  A
         # request that gives its own reasoning_budget_tokens (#123) asks for thinking, so it thinks as before.
-        kwargs["enable_thinking"] = False
+        kwargs.update(_OFF_KWARGS)
     return _env_to_user(_late_system_to_user(messages)), tools, kwargs
 
 
@@ -2919,8 +2893,13 @@ class OutputParser:
                         and not after.startswith(FUNC_START)):
                     self.unread += 1
                 if kind in ("param", "json", "missing"):
-                    if i and self.buf[:i].strip():
-                        out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
+                    raw_lead = self.buf[:i]
+                    if i and raw_lead.strip():
+                        stripped = raw_lead.rstrip("\n")
+                        self._json_lead = raw_lead[len(stripped):] if kind == "json" else ""
+                        out.append(Event("content", self._track(stripped)))
+                    else:
+                        self._json_lead = raw_lead if kind == "json" else ""
                     rest = self.buf[i + len(CALL_START):]
                     if kind == "param":                  # <parameter=NAME> as the opener: the call's <function=NAME>
                         at = len(rest) - len(after)
@@ -2990,8 +2969,10 @@ class OutputParser:
                 if i < 0:
                     return out
                 call = json_tool_call(self.buf[:i].strip(), self.schemas)
+                lead_nl, self._json_lead = getattr(self, "_json_lead", ""), ""
                 if call is None:
-                    out.append(Event("content", self._track(CALL_START + self.buf[:i + len(CALL_END)])))
+                    self.unread += 1
+                    out.append(Event("content", self._track(lead_nl + CALL_START + self.buf[:i + len(CALL_END)])))
                 else:
                     out.append(Event("tool_call", call=call))
                 self.buf = self.buf[i + len(CALL_END):]
@@ -3198,6 +3179,27 @@ class Hy4OutputParser(OutputParser):
         return out + super().finish(reason)
 
 
+class Ling32OutputParser(OutputParser):
+    """The parser for Ling-3.2-Air: the model writes its calls as `<tool_call>NAME\\n<arg_key>K</arg_key>\\n<arg_value>V</arg_value>\\n</tool_call>` and its reasoning as
+    `<think>...</think>`; serve/ling32_dialect.py turns the first into the form OutputParser reads as the text arrives, and everything else (reasoning, content, declared-tool
+    rules, recovery) is OutputParser's.  Thinking ON ends the prompt with `<think>`, so the reply starts in the reasoning state (`thinking=True`); OFF starts in the answer."""
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+        super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=recover,
+                         declared_only=declared_only, deferred=deferred)
+        from serve import ling32_dialect
+        self._dialect = ling32_dialect.Ling32Dialect()
+
+    def feed(self, delta: str) -> list[Event]:
+        return super().feed(self._dialect.feed(delta))
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        tail = self._dialect.feed("", final=True)
+        out = super().feed(tail) if tail else []
+        return out + super().finish(reason)
+
+
 class InklingOutputParser(JsonOutputParser):
     """The parser for Inkling-2-Mini: translates `<|content_thinking|>`, `<|content_text|>`, `<|content_invoke_tool_json|>`,
     `<|content_invoke_tool_text|>`, and `<|content_xml|>` channels via serve/inkling_dialect.py.
@@ -3254,6 +3256,8 @@ def parser_for_template(source: str | None):
     kind = toolformat.tool_format(source or "")
     if kind == "hy4":
         return Hy4OutputParser
+    if kind == "ling32":
+        return Ling32OutputParser
     if kind == "inkling2":
         return InklingOutputParser
     return JsonOutputParser if kind == "json" else OutputParser

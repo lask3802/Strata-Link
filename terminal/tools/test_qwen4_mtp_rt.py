@@ -206,39 +206,45 @@ class Qwen4MtpRtTest(unittest.TestCase):
             s1 = Path(td) / "split-00001-of-00002.gguf"
             s2 = Path(td) / "split-00002-of-00002.gguf"
             r_src = gguf.GGUFReader(str(src))
-            w1 = gguf.GGUFWriter(str(s1), arch="qwen4exp")
-            for k, f in r_src.fields.items():
-                if k.startswith("GGUF.") or k == "general.architecture":
-                    continue
-                w1.add_key_value(k, f.contents(), gguf.GGUFValueType(f.types[0]))
-            w1.add_key_value("split.count", 2, gguf.GGUFValueType.UINT32)
-            w1.add_key_value("split.no", 0, gguf.GGUFValueType.UINT32)
-            w1.write_header_to_file(); w1.write_kv_data_to_file(); w1.write_tensors_to_file(); w1.close()
-            w2 = gguf.GGUFWriter(str(s2), arch="qwen4exp")
-            w2.add_key_value("split.count", 2, gguf.GGUFValueType.UINT32)
-            w2.add_key_value("split.no", 1, gguf.GGUFValueType.UINT32)
-            for t in r_src.tensors:
-                w2.add_tensor(t.name, t.data, raw_dtype=t.tensor_type)
-            w2.write_header_to_file(); w2.write_kv_data_to_file(); w2.write_tensors_to_file(); w2.close()
-            out_ms = Path(td) / "rt-multishard"
-            info_ms = MTP_RT.build_mtp_rt(s1, out_ms, experts_fmt="iq4_nl")
-            self.assertEqual(info_ms["trunk"], TRUNK)
-            self.assertEqual(info_ms["dense_tensors"], 26)
+            try:
+                w1 = gguf.GGUFWriter(str(s1), arch="qwen4exp")
+                for k, f in r_src.fields.items():
+                    if k.startswith("GGUF.") or k == "general.architecture":
+                        continue
+                    w1.add_key_value(k, f.contents(), gguf.GGUFValueType(f.types[0]))
+                w1.add_key_value("split.count", 2, gguf.GGUFValueType.UINT32)
+                w1.add_key_value("split.no", 0, gguf.GGUFValueType.UINT32)
+                w1.write_header_to_file(); w1.write_kv_data_to_file(); w1.write_tensors_to_file(); w1.close()
+                w2 = gguf.GGUFWriter(str(s2), arch="qwen4exp")
+                w2.add_key_value("split.count", 2, gguf.GGUFValueType.UINT32)
+                w2.add_key_value("split.no", 1, gguf.GGUFValueType.UINT32)
+                for t in r_src.tensors:
+                    w2.add_tensor(t.name, t.data, raw_dtype=t.tensor_type)
+                w2.write_header_to_file(); w2.write_kv_data_to_file(); w2.write_tensors_to_file(); w2.close()
+                out_ms = Path(td) / "rt-multishard"
+                info_ms = MTP_RT.build_mtp_rt(s1, out_ms, experts_fmt="iq4_nl")
+                self.assertEqual(info_ms["trunk"], TRUNK)
+                self.assertEqual(info_ms["dense_tensors"], 26)
 
-            # 3) Unsupported native expert type (F32) is rejected by native_expert_supported guard
-            bad = Path(td) / "bad_f32_exp.gguf"
-            wb = gguf.GGUFWriter(str(bad), arch="qwen4exp")
-            for k, f in r_src.fields.items():
-                if k.startswith("GGUF.") or k == "general.architecture":
-                    continue
-                wb.add_key_value(k, f.contents(), gguf.GGUFValueType(f.types[0]))
-            for t in r_src.tensors:
-                if t.name.endswith("_exps.weight"):
-                    shape = tuple(int(x) for x in reversed(t.shape))
-                    wb.add_tensor(t.name, np.zeros(shape, dtype=np.float32))
-                else:
-                    wb.add_tensor(t.name, t.data, raw_dtype=t.tensor_type)
-            wb.write_header_to_file(); wb.write_kv_data_to_file(); wb.write_tensors_to_file(); wb.close()
+                # 3) Unsupported native expert type (F32) is rejected by native_expert_supported guard
+                bad = Path(td) / "bad_f32_exp.gguf"
+                wb = gguf.GGUFWriter(str(bad), arch="qwen4exp")
+                for k, f in r_src.fields.items():
+                    if k.startswith("GGUF.") or k == "general.architecture":
+                        continue
+                    wb.add_key_value(k, f.contents(), gguf.GGUFValueType(f.types[0]))
+                for t in r_src.tensors:
+                    if t.name.endswith("_exps.weight"):
+                        shape = tuple(int(x) for x in reversed(t.shape))
+                        wb.add_tensor(t.name, np.zeros(shape, dtype=np.float32))
+                    else:
+                        wb.add_tensor(t.name, t.data, raw_dtype=t.tensor_type)
+                wb.write_header_to_file(); wb.write_kv_data_to_file(); wb.write_tensors_to_file(); wb.close()
+            finally:
+                mm = getattr(getattr(r_src, "data", None), "_mmap", None)
+                if mm is not None:
+                    mm.close()
+                del r_src
             with self.assertRaisesRegex(ValueError, "native_expert_supported"):
                 MTP_RT.build_mtp_rt(bad, Path(td) / "rt-bad", experts_fmt="native")
 

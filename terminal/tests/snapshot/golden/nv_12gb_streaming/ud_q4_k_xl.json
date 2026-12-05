@@ -325,6 +325,7 @@
     "open_browser": false,
     "mcp": {},
     "fit_max_tokens": true,
+    "effort_position": "end",
     "aliases": [
      "unsloth-ud-q4_k_xl"
     ],
@@ -456,6 +457,7 @@
     "drafting": "auto",
     "mcp": {},
     "fit_max_tokens": true,
+    "effort_position": "end",
     "aliases": [
      "unsloth-ud-q4_k_xl"
     ],

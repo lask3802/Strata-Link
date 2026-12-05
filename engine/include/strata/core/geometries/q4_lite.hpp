@@ -1,5 +1,5 @@
-// include/strata/core/geometries/q4_lite.hpp - G1, the Qwen4-35B-A3B geometry: hidden 2048, 40 trunk layers (+ optional MTP in GGUF), 16:2 heads, 32 GDN value heads, 256 experts top-8, ff 512, hc low rank 256
-// Keep n_mtp_layers = 0 here so synthetic 40-layer fixtures still match; compiled_geometry_mismatch ignores n_mtp_layers.
+// include/strata/core/geometries/q4_lite.hpp - G1, the Qwen4-35B-A3B geometry: hidden 2048, 40 trunk layers (+ 1 in-file MTP block), 16:2 heads, 32 GDN value heads, 256 experts top-8, ff 512, hc low rank 256
+// compiled_geometry_mismatch ignores n_mtp_layers so stripped 40-layer GGUFs still match.
 #pragma once
 
 namespace strata::core {
@@ -19,6 +19,9 @@ inline constexpr ModelGeometry kCompiledGeometry = [] {
     g.n_expert_used = 8;
     g.n_ff = 512;
     g.n_ff_shexp = 512;
+    // Qwen4-35B-A3B ships its single MTP layer inside the model file as blk.40 (nextn_predict_layers=1).
+    // The trunk is 40 layers; the MTP block is loaded separately.
+    g.n_mtp_layers = 1;
     return g;
 }();
 

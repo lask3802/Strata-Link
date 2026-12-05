@@ -714,6 +714,10 @@ void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKv
     o.u64(s.checkpoints.size());
     for (const auto& c : s.checkpoints) put_checkpoint(o, c);
     put_kv_layers(o, s.kv, sources);
+#ifdef STRATA_WITH_LOOP
+    constexpr uint64_t kLoopKeyMagic = 0x4c4f4f504b455931ull;   // "LOOPKEY1"
+    if (s.loop_key != 0) { o.u64(kLoopKeyMagic); o.u64(s.loop_key); }
+#endif
 }
 
 // a remote stage worker's half (StageSessionImage)
@@ -816,7 +820,17 @@ bool get_payload(In& in, SavedConversation& s) {
     if (!in.count(n, 72, in.limits.max_checkpoints)) return false;
     s.checkpoints.resize((size_t) n);
     for (auto& c : s.checkpoints) if (!get_checkpoint(in, c)) return false;
-    return get_kv_layers(in, s.kv);
+    if (!get_kv_layers(in, s.kv)) return false;
+#ifdef STRATA_WITH_LOOP
+    s.loop_key = 0;
+    if (in.left == 16) {
+        uint64_t magic = 0, lk = 0;
+        if (!in.u64(magic) || !in.u64(lk)) return false;
+        if (magic != 0x4c4f4f504b455931ull) return in.fail("invalid trailing payload bytes");
+        s.loop_key = lk;
+    }
+#endif
+    return true;
 }
 
 // a remote stage worker's half: `want` is what the caller expects (geometry when it is not all zeros, the layer range,

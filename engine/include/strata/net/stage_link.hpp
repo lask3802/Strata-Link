@@ -154,9 +154,14 @@ inline constexpr uint32_t kStageCapPark = 1u << 30;
 /// of a remote main process's session file on its own disk (--stage-session-dir) and takes SessionPut / SessionGet;
 /// a main process sends them only to a worker that lists it (and lists nothing itself).  An older peer ignores it.
 inline constexpr uint32_t kStageCapSession = 1u << 29;
+/// Bit 28 (kStageCapReturnR): final remote-stage worker (no_head after the last layer, where bo_+inj2_ were already
+/// folded into R_) returns only the materialized residual R_ (hc * n_embd floats/row at offset 0) in RunOk instead
+/// of the full handoff_floats (R + bo + inj2), saving 20% return wire bandwidth and BF16 encode/decode work.
+/// Active only when both hellos advertise it; older peers ignore bit 28 and exchange full handoff_floats.
+inline constexpr uint32_t kStageCapReturnR = 1u << 28;
 /// The 128-bit token of a session file's worker half (SessionPut / SessionGet): all zeros is no token.
 using StageToken = std::array<uint64_t, 2>;
-/// the row_formats bits for a K/V element type as --kv names it (fp16, int8, q4_0, k8v4); 0 for another name
+/// the row_formats bits for a K/V element type as --kv names it (fp16, int8, q4_0, k8v4, fp8); 0 for another name
 uint32_t stage_kv_elem_bits(const std::string& kv);
 /// both hellos carry their K/V element type
 bool stage_kv_elem_both(const StageHello& a, const StageHello& b);
@@ -269,6 +274,8 @@ public:
     std::string peer_name() const { return peer_; }
     /// the row format the connection agreed on (connect)
     StageRows rows() const { return rows_; }
+    /// true when both hellos agreed on kStageCapReturnR (RunOk carries hc * n_embd floats/row instead of handoff_floats)
+    bool return_r() const { return return_r_; }
     /// After connect: the worker's certificate (its name and fingerprint), the TLS version and cipher.
     std::string tls_peer() const { return tls_ != nullptr ? tls_->peer() : std::string(); }
 
@@ -290,6 +297,7 @@ private:
     std::atomic<bool> broken_{false};   ///< (the sending side sets it, the receiving side reads it)
     std::string peer_;
     StageRows rows_ = StageRows::F32;
+    bool return_r_ = false;
     std::shared_ptr<TlsCredentials> cred_;
     std::unique_ptr<TlsSession> tls_;     ///< the connection's (both threads': it locks inside)
     std::vector<char> tls_tx_, tls_rx_;   ///< records going out (send_mu_), bytes coming in (recv_mu_)

@@ -120,12 +120,21 @@ int main() {
         CHECK(v != nullptr && std::string(v) == "2");
         CHECK(adapt_fetch_is_default());
     }
-    {   // a card over 16 GiB: the 12 base entries + VERIFY_DEVICE_HITS, ADAPT_FETCH stays unset, the flag is false
+    {   // a card over 16 GiB: the 12 base entries + VERIFY_DEVICE_HITS, ADAPT_FETCH stays unset, verify_device_hits_is_default() is true
         unset_sm120();
         const auto set = apply_nv_defaults(12, 0, 32 * GiB);
         CHECK(!in(set, "STRATA_ADAPT_FETCH") && in(set, "STRATA_VERIFY_DEVICE_HITS") && set.size() == 13);
         CHECK(val("STRATA_ADAPT_FETCH") == nullptr);
         CHECK(!adapt_fetch_is_default());
+        CHECK(verify_device_hits_is_default());
+    }
+    {   // user-set STRATA_VERIFY_DEVICE_HITS=1 on > 16 GiB card: verify_device_hits_is_default() stays false
+        unset_sm120();
+        put("STRATA_VERIFY_DEVICE_HITS", "1");
+        const auto set = apply_nv_defaults(12, 0, 32 * GiB);
+        CHECK(!in(set, "STRATA_VERIFY_DEVICE_HITS") && set.size() == 12);
+        CHECK(!verify_device_hits_is_default());
+        unset_sm120();
     }
     {   // the user's own value wins, 0 included (the way back), and then the flag is false: the value is not the default's
         for (const char* mine : {"0", "1", "2"}) {

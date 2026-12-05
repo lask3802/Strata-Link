@@ -10,6 +10,7 @@ canonical pair with the source rows, byte for byte - the parts are slices, never
 from __future__ import annotations
 
 import contextlib
+import gc
 import io
 import sys
 import tempfile
@@ -113,10 +114,12 @@ class TrunkView(unittest.TestCase):
             hc = vals["blk.0.hc_attn_down_inject.weight"]
             np.testing.assert_array_equal(np.asarray(t["blk.0.hc_attn_down.weight"].data), hc[:LR])
             np.testing.assert_array_equal(np.asarray(t["blk.0.hc_attn_inject.weight"].data), hc[LR:])
+            del t, r
+            gc.collect()
 
     def test_multi_mtp_empty_array_missing_shard_and_noop(self):
         import struct
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
             # 1) Multi-MTP (n_mtp=2) filters BOTH blk.2.* and blk.3.*, and empty array metadata does not crash
             src = Path(td) / "multi.gguf"
             out = Path(td) / "multi_out.gguf"
@@ -159,6 +162,8 @@ class TrunkView(unittest.TestCase):
             self.assertNotIn("blk.2.mtp0.weight", names)
             self.assertNotIn("blk.3.mtp1.weight", names)
             self.assertNotIn("general.tags", r.fields)
+            del r
+            gc.collect()
 
             # 2) n_mtp == 0 and no merged tensors exits 0 early without creating output file
             noop_out = Path(td) / "noop.gguf"

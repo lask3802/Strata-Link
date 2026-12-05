@@ -2761,6 +2761,66 @@ int main(int argc, char** argv) {
             c.close();
         }
         wkq.stop();
+
+        // 20b. kStageCapReturnR negotiated (8192-float R_-only RunOk) + --kv fp8 hello agreement
+        StageHandlers qhr = qh;
+        qhr.hello = [&](const StageHello&, StageHello& mine, std::string&) {
+            mine = q4_hello(kStageRowsAll | kStageCapReturnR | stage_kv_elem_bits("fp8"));
+            return true;
+        };
+        Worker wkqr;
+        if (!wkqr.start(qhr, qbuf)) {
+            std::printf("stage_link_test: no loopback port to listen on\n");
+            return 1;
+        }
+        {
+            // --kv int8 vs worker --kv fp8 must be refused
+            Client cb;
+            StageHello peer;
+            std::string err;
+            StageHello qbad = q4_hello(kStageRowsAll | kStageCapReturnR | stage_kv_elem_bits("int8"));
+            check(!cb.connect(wkqr.where, qbad, peer, err), "q4_lite --kv int8 refused by --kv fp8 worker");
+        }
+        for (const StageRows wire : {StageRows::BF16, StageRows::F32}) {
+            const bool is_bf16 = wire == StageRows::BF16;
+            const char* tag = is_bf16 ? "BF16" : "F32";
+            Client c;
+            StageHello peer;
+            std::string err;
+            StageHello qm = q4_hello((is_bf16 ? kStageRowsAll : (1u << (uint32_t) StageRows::F32)) |
+                                     kStageCapReturnR | stage_kv_elem_bits("fp8"));
+            check(c.connect(wkqr.where, qm, peer, err) && c.return_r() && c.rows() == wire,
+                  (std::string("q4_lite kStageCapReturnR + --kv fp8 connects over ") + tag).c_str());
+            std::vector<float> win((size_t) (2 * kQ4D)), wout((size_t) (2 * kQ4PfD));
+            for (size_t i = 0; i < win.size(); ++i) win[i] = (float) ((int) (i % 113) - 56) * 0.25f + 1e-3f;
+            const int32_t wtok[2] = {10, 20};
+            check(c.run(2, wtok, 0, win.data(), win.size(), wout.data(), wout.size(), err) && c.commit(2, err),
+                  (std::string("q4_lite R_-only RunOk (2x8192 instead of 2x10244) succeeds over ") + tag).c_str());
+            bool exact = true;
+            for (size_t i = 0; i < wout.size(); ++i) {
+                const float in_r = is_bf16 ? f32_from_bf16(bf16_from_f32(win[i])) : win[i];
+                const float raw = in_r * 0.5f + 1.0f;
+                const float want = is_bf16 ? f32_from_bf16(bf16_from_f32(raw)) : raw;
+                if (wout[i] != want) { exact = false; break; }
+            }
+            check(exact, (std::string("q4_lite R_-only RunOk matches bit-exact over ") + tag).c_str());
+            c.close();
+        }
+        // Fallback: main WITHOUT kStageCapReturnR connects to worker WITH kStageCapReturnR and gets full 10244 floats
+        {
+            Client c;
+            StageHello peer;
+            std::string err;
+            StageHello qm = q4_hello(kStageRowsAll | stage_kv_elem_bits("fp8"));
+            check(c.connect(wkqr.where, qm, peer, err) && !c.return_r(),
+                  "kStageCapReturnR falls back to full handoff_floats when one side omits it");
+            std::vector<float> win((size_t) (2 * kQ4D), 0.5f), wout((size_t) (2 * kQ4D), 0.0f);
+            const int32_t wtok[2] = {10, 20};
+            check(c.run(2, wtok, 0, win.data(), win.size(), wout.data(), wout.size(), err),
+                  "kStageCapReturnR fallback Run returns full 2x10244 floats");
+            c.close();
+        }
+        wkqr.stop();
     }
     std::error_code rm;
     std::filesystem::remove_all(g_tmp, rm);
