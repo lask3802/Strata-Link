@@ -180,7 +180,7 @@ def record() -> dict:
 #   (strata-vision: the Linux cases' "vision.exe" difference of upstream main 296b59d2 is gone since the 0.2.23 merge)
 _DEFER_OFF = {"env.STRATA_VERIFY_DEFER_CPU": "0"}
 _UNSLOTH = ("64GB-1x32GB", "32GB-2x24GB", "47GB-2x16GB", "96GB-1x16GB", "128GB-1x24GB")
-KNOWN_DIFFERENCES = {system: {f"{prof} unsloth UD-Q4_K_XL": _DEFER_OFF for prof in _UNSLOTH} for system in ("win32", "linux")}
+KNOWN_DIFFERENCES = {system: {f"{prof} unsloth UD-Q4_K_XL": _DEFER_OFF for prof in _UNSLOTH} for system in ("win32", "linux", "darwin")}
 
 
 def with_differences(config: dict, changes: dict) -> dict:
