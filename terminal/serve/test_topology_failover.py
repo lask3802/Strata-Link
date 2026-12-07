@@ -173,6 +173,49 @@ class TopologyHotSwapTests(unittest.TestCase):
         self.assertEqual(svc.topology_mode, "dual")
         self.assertEqual(svc.topology_failovers, 0)
 
+    def test_spawn_env_isolation_between_profiles(self):
+        class SpawnEngine:
+            def __init__(self):
+                self.spawn = ("/bin/strata", ["--layer-split", "16"], ".", None,
+                              {"PATH": "/usr/bin", "STRATA_VERIFY_DEVICE_HITS": "1", "STRATA_REMOTE_ASYNC_REFILL": "1"})
+                self.is_loaded = True
+            def loaded(self):
+                return self.is_loaded
+            def unload(self):
+                self.is_loaded = False
+            def restart(self):
+                self.is_loaded = True
+
+        eng = SpawnEngine()
+        svc = _make_service(eng)
+        svc.topology_profiles["profiles"]["dual"]["env"] = {
+            "STRATA_VERIFY_DEVICE_HITS": "1",
+            "STRATA_REMOTE_ASYNC_REFILL": "1",
+        }
+        svc.topology_profiles["profiles"]["single"]["env"] = {"STRATA_HOST_NICE": "-10"}
+        # Mimic server startup stripping profile-owned keys from base_env
+        base = dict(eng.spawn[4])
+        for pspec in svc.topology_profiles["profiles"].values():
+            for k in pspec.get("env", ()):
+                base.pop(k, None)
+        svc.topology_base_env = base
+
+        code, body = svc.switch_topology("single", reason="halpas_active")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["mode"], "single")
+        env_single = eng.spawn[4]
+        self.assertNotIn("STRATA_VERIFY_DEVICE_HITS", env_single)
+        self.assertNotIn("STRATA_REMOTE_ASYNC_REFILL", env_single)
+        self.assertEqual(env_single.get("STRATA_HOST_NICE"), "-10")
+        self.assertEqual(env_single.get("PATH"), "/usr/bin")
+
+        code2, body2 = svc.switch_topology("dual", reason="halpas_idle")
+        self.assertEqual(code2, 200)
+        self.assertEqual(body2["mode"], "dual")
+        env_dual = eng.spawn[4]
+        self.assertEqual(env_dual.get("STRATA_VERIFY_DEVICE_HITS"), "1")
+        self.assertNotIn("STRATA_HOST_NICE", env_dual)
+
 
 if __name__ == "__main__":
     unittest.main()

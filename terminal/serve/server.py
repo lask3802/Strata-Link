@@ -6226,11 +6226,12 @@ class Service:
             exe0, _args0, cwd0, log0, env0, *rest0 = self.engine.spawn
             exe = prof.get("exe") or exe0
             base_env = dict(self.topology_base_env) if self.topology_base_env is not None else dict(env0 or os.environ)
-            # Remove any profile-specific STRATA_* overrides from the previous profile before applying target env.
-            if prev and prev in tp["profiles"]:
-                for k in tp["profiles"][prev].get("env", ()):
-                    if k not in (self.topology_base_env or {}):
-                        base_env.pop(k, None)
+            # Remove any profile-specific overrides declared by other profiles before applying target env.
+            for pname, pspec in tp["profiles"].items():
+                if pname != target:
+                    for k in pspec.get("env", ()):
+                        if k not in (prof.get("env") or {}):
+                            base_env.pop(k, None)
             base_env.update(prof.get("env") or {})
             args = list(prof["args"])
             if self.vision is not None and "--vision" not in args:
@@ -11199,7 +11200,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if svc.topology_profiles:
         svc.topology_mode = svc.topology_profiles["default"]
         if hasattr(engine, "spawn") and isinstance(engine.spawn, tuple) and len(engine.spawn) >= 5:
-            svc.topology_base_env = dict(engine.spawn[4] or os.environ)
+            base = dict(engine.spawn[4] or os.environ)
+            for pspec in svc.topology_profiles["profiles"].values():
+                for k in pspec.get("env", ()):
+                    base.pop(k, None)
+            svc.topology_base_env = base
         print(f"[strata] topology hot-swap on: default={svc.topology_mode}, "
               f"profiles={sorted(svc.topology_profiles['profiles'])}, "
               f"auto_failover={svc.topology_profiles['auto_failover']}", flush=True)
