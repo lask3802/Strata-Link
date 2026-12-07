@@ -411,6 +411,7 @@ def gpu_processes(exclude_pids: set[int] | None = None) -> dict:
     excl = set(exclude_pids or ())
     procs: list[dict] = []
     sm_by_pid: dict[int, int] = {}
+    pmon_name_by_pid: dict[int, str] = {}
     try:
         pout = subprocess.run([smi, "pmon", "-c", "1", "-s", "u"], capture_output=True, text=True, timeout=5).stdout
         for line in pout.splitlines():
@@ -422,6 +423,8 @@ def gpu_processes(exclude_pids: set[int] | None = None) -> dict:
                 pid = int(parts[1])
                 sm = int(parts[3]) if parts[3].isdigit() else 0
                 sm_by_pid[pid] = max(sm_by_pid.get(pid, 0), sm)
+                if len(parts) >= 8:
+                    pmon_name_by_pid[pid] = parts[-1]
     except (OSError, subprocess.TimeoutExpired, ValueError):
         pass
     try:
@@ -431,11 +434,13 @@ def gpu_processes(exclude_pids: set[int] | None = None) -> dict:
         out = ""
     other_vram = 0
     other_sm = 0
+    seen_pids: set[int] = set()
     for line in out.strip().splitlines():
         f = [x.strip() for x in line.split(",")]
         if len(f) < 3 or not f[0].isdigit():
             continue
         pid = int(f[0])
+        seen_pids.add(pid)
         try:
             mib = int(float(f[2]))
         except ValueError:
@@ -445,6 +450,15 @@ def gpu_processes(exclude_pids: set[int] | None = None) -> dict:
         procs.append({"pid": pid, "name": f[1], "vram_mib": mib, "sm_pct": sm, "is_worker": is_worker})
         if not is_worker:
             other_vram += mib
+            other_sm = max(other_sm, sm)
+    # Also include non-compute (Graphics / C+G) PIDs reported by pmon with active SM utilization.
+    for pid, sm in sm_by_pid.items():
+        if pid in seen_pids or sm <= 0:
+            continue
+        is_worker = pid in excl
+        procs.append({"pid": pid, "name": pmon_name_by_pid.get(pid, "graphics"), "vram_mib": 0, "sm_pct": sm,
+                      "is_worker": is_worker})
+        if not is_worker:
             other_sm = max(other_sm, sm)
     return {"processes": procs, "other_vram_mib": other_vram, "other_sm_pct": other_sm}
 

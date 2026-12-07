@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (491)
+## Switches you can turn on (492)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -387,6 +387,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_PIPE_BYIELD_NODRAIN` | on / off | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
 | `STRATA_PLE_COMPACT` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PLE_COPY_STREAM` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+| `STRATA_PLE_DEQUANT_WARP` | on / off | NVIDIA and AMD | - |
 | `STRATA_POOL_CORES` | on / off | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md), [release-notes-0.2.2.md](release-notes-0.2.2.md) |
 | `STRATA_POOL_STATIC` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_PREFILL_ALWAYS_BORROW` | on / off | NVIDIA and AMD | - |
@@ -440,6 +441,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_REMOTE_ASYNC_REFILL` | on / off | NVIDIA and AMD | - |
 | `STRATA_REMOTE_BUSY_POLL` | number | NVIDIA and AMD | - |
 | `STRATA_REMOTE_CONNECT_S` | number | NVIDIA and AMD | [REMOTE_STAGE.md](REMOTE_STAGE.md), [ENGINEERING.md](remote-stage/ENGINEERING.md) |
+| `STRATA_REMOTE_OPT` | on / off | NVIDIA and AMD | - |
 | `STRATA_REMOTE_QUICKACK` | on / off | NVIDIA and AMD | - |
 | `STRATA_REMOTE_ROWS` | on / off | NVIDIA and AMD | [ENGINEERING.md](remote-stage/ENGINEERING.md) |
 | `STRATA_REMOTE_TAKEOVER_S` | number | NVIDIA and AMD | [REMOTE_STAGE.md](REMOTE_STAGE.md), [ENGINEERING.md](remote-stage/ENGINEERING.md), [SESSIONS.md](remote-stage/SESSIONS.md) |
@@ -498,7 +500,6 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_UMA_HEADROOM_GIB` | number | NVIDIA and AMD, Intel Arc | [INTEL.md](INTEL.md), [INTEL_ARC.md](INTEL_ARC.md), [STRIX_HALO.md](STRIX_HALO.md) |
 | `STRATA_UNBUFFERED_LOAD` | on / off | NVIDIA and AMD, Intel Arc | [QUANTS.md](QUANTS.md), [TROUBLESHOOTING.md](TROUBLESHOOTING.md), [README.md](bench-results/2026-10-01-community-rtx-5090-5950x/README.md) |
 | `STRATA_VERIFY_ALL_SLOTS` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
-| `STRATA_VERIFY_DEV_HITS_DEFER` | on / off | NVIDIA and AMD | - |
 | `STRATA_VERIFY_EARLY_PLE_FLAG` | number | NVIDIA and AMD | [release-notes-0.2.2.md](release-notes-0.2.2.md) |
 | `STRATA_VERIFY_NO_HOST` | on / off | Intel Arc | [A770_SPEED_SPEC.md](A770_SPEED_SPEC.md), [INTEL.md](INTEL.md), [INTEL_ARC.md](INTEL_ARC.md) |
 | `STRATA_VERIFY_TIMEOUT_S` | number | NVIDIA and AMD | - |

@@ -29,6 +29,7 @@ class WatchdogConfig:
     sm_threshold_pct: int = 1
     min_free_mib: int = 1200
     cooldown_s: float = 90.0
+    retry_backoff_s: float = 30.0
     poll_s: float = 1.0
     yield_wait_s: float = 20.0
     dual_mode: str = "dual"
@@ -40,6 +41,8 @@ class WatchdogConfig:
 class WatchdogState:
     mode: str = "dual"                  # "dual" | "single"
     idle_since: float | None = None     # monotonic timestamp when co-tenant became idle while in single mode
+    pending_yield: bool = False         # worker stopped on spike, still waiting for POST /topology single -> 200
+    restore_backoff_until: float = 0.0  # monotonic timestamp before which restore attempts are suppressed (409/error)
     yield_count: int = 0
     restore_count: int = 0
     last_reason: str = ""
@@ -64,33 +67,69 @@ def co_tenant_busy(gpu_snap: dict, cfg: WatchdogConfig) -> tuple[bool, str]:
 
 
 def step_once(state: WatchdogState, cfg: WatchdogConfig, now: float, *,
-              probe_gpu, stop_worker, start_worker, set_topology, server_busy=None) -> str:
-    """Execute one state-machine tick. Returns action taken: 'none' | 'yielded' | 'restored' | 'defer_busy' | 'error'."""
+              probe_gpu, stop_worker, start_worker, set_topology,
+              server_busy=None, get_topology=None) -> str:
+    """Execute one state-machine tick.
+    Returns: 'none' | 'yielded' | 'yield_pending' | 'restored' | 'defer_busy' | 'error'."""
+    # Sync with server's real topology mode every tick so external auto-failovers (RemoteStageLost -> single)
+    # are detected and later promoted back to dual once co-tenant is idle (Opus #3 / RF-5).
+    if get_topology is not None:
+        tcode, tv = get_topology()
+        if tcode == 200 and isinstance(tv, dict) and tv.get("mode"):
+            srv_mode = str(tv["mode"])
+            if srv_mode != state.mode:
+                state.mode = srv_mode
+                if srv_mode == cfg.single_mode:
+                    state.pending_yield = False
+                    state.idle_since = None
+
     snap = probe_gpu()
     busy, why = co_tenant_busy(snap, cfg)
+
+    # Retry completing an earlier yield whose POST /topology single returned 409/5xx.
+    if state.pending_yield:
+        if busy:
+            state.last_reason = why
+        if not cfg.dry_run:
+            code = set_topology(cfg.single_mode, reason=f"watchdog_yield: {state.last_reason or why}",
+                                wait_s=cfg.yield_wait_s)
+            if code != 200:
+                return "yield_pending"
+        state.pending_yield = False
+        state.mode = cfg.single_mode
+        state.idle_since = None
+        state.yield_count += 1
+        state.last_event_at = now
+        state.history.append({"at": now, "action": "yield", "reason": state.last_reason or why})
+        return "yielded"
 
     if state.mode == cfg.dual_mode:
         if not busy:
             state.idle_since = None
             return "none"
         # Immediate yield: stop worker FIRST so GPU VRAM is freed in < 1 s before co-tenant hits peak allocation.
+        state.last_reason = why
         if not cfg.dry_run:
             stop_worker()
-            set_topology(cfg.single_mode, reason=f"watchdog_yield: {why}", wait_s=cfg.yield_wait_s)
+            code = set_topology(cfg.single_mode, reason=f"watchdog_yield: {why}", wait_s=cfg.yield_wait_s)
+            if code != 200:
+                state.pending_yield = True
+                return "yield_pending"
         state.mode = cfg.single_mode
         state.idle_since = None
         state.yield_count += 1
-        state.last_reason = why
         state.last_event_at = now
         state.history.append({"at": now, "action": "yield", "reason": why})
         return "yielded"
 
-    # Currently in single mode (yielded)
+    # Currently in single mode (yielded or server auto-failed-over)
     if busy:
         state.idle_since = None
         return "none"
     if state.idle_since is None:
         state.idle_since = now
+        return "none"
+    if now < state.restore_backoff_until:
         return "none"
     if now - state.idle_since < cfg.cooldown_s:
         return "none"
@@ -100,19 +139,32 @@ def step_once(state: WatchdogState, cfg: WatchdogConfig, now: float, *,
     if not cfg.dry_run:
         ok = start_worker()
         if not ok:
-            state.idle_since = now   # backoff before retrying start
+            state.restore_backoff_until = now + cfg.retry_backoff_s
             return "error"
+        # RF-5 #3: Re-probe GPU AFTER worker load finishes (~10-20 s) and BEFORE promoting server to dual.
+        # If co-tenant woke up during worker load, immediately stop worker to prevent co-tenant OOM!
+        post_snap = probe_gpu()
+        post_busy, post_why = co_tenant_busy(post_snap, cfg)
+        if post_busy:
+            stop_worker()
+            state.idle_since = None
+            state.last_reason = f"restore aborted: {post_why}"
+            state.last_event_at = now
+            state.history.append({"at": now, "action": "abort_restore", "reason": post_why})
+            return "yielded"
         code = set_topology(cfg.dual_mode, reason="watchdog_restore: co-tenant idle", wait_s=0.0)
         if code == 409:
-            # Request started racing us; stop worker so we don't leave unused VRAM parked while server is single.
+            # Request started racing us; stop worker and back off so we don't thrash start/stop every tick.
             stop_worker()
+            state.restore_backoff_until = now + cfg.retry_backoff_s
             return "defer_busy"
         if code >= 400:
             stop_worker()
-            state.idle_since = now
+            state.restore_backoff_until = now + cfg.retry_backoff_s
             return "error"
     state.mode = cfg.dual_mode
     state.idle_since = None
+    state.restore_backoff_until = 0.0
     state.restore_count += 1
     state.last_reason = "co-tenant idle"
     state.last_event_at = now
@@ -141,7 +193,7 @@ def _http_json(url: str, *, method: str = "GET", payload: dict | None = None,
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Co-tenant GPU yield & auto-restore watchdog for Strata dual-node")
-    ap.add_argument("--node-url", required=True, help="stage_node.py base URL, e.g. https://10.10.10.2:7840")
+    ap.add_argument("--node-url", required=True, help="stage_node.py base URL, e.g. https://192.0.2.2:7840")
     ap.add_argument("--tls-dir", required=True, help="STRATA_STAGE_TLS directory for mutual TLS with stage_node.py")
     ap.add_argument("--server-url", required=True, help="Strata HTTP server base URL, e.g. http://127.0.0.1:8080")
     ap.add_argument("--api-key-file", default="", help="Path to Strata HTTP API key file (never printed)")
@@ -152,6 +204,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sm-threshold", type=int, default=1)
     ap.add_argument("--min-free-mib", type=int, default=1200)
     ap.add_argument("--cooldown-s", type=float, default=90.0)
+    ap.add_argument("--retry-backoff-s", type=float, default=30.0)
     ap.add_argument("--poll-s", type=float, default=1.0)
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
@@ -175,11 +228,20 @@ def main(argv: list[str] | None = None) -> int:
         r = stage_node.http_json(f"{a.node_url.rstrip('/')}/start", ctx=ctx, body=start_body, timeout=180.0)
         return bool(r.get("ok"))
 
+    def get_topology() -> tuple[int, dict]:
+        try:
+            return _http_json(f"{a.server_url.rstrip('/')}/topology", method="GET", api_key=api_key, timeout=5.0)
+        except Exception:
+            return 0, {}
+
     def set_topology(mode: str, reason: str, wait_s: float) -> int:
-        code, _ = _http_json(f"{a.server_url.rstrip('/')}/topology", method="POST",
-                             payload={"mode": mode, "reason": reason, "wait_s": wait_s},
-                             api_key=api_key, timeout=max(30.0, wait_s + 120.0))
-        return code
+        try:
+            code, _ = _http_json(f"{a.server_url.rstrip('/')}/topology", method="POST",
+                                 payload={"mode": mode, "reason": reason, "wait_s": wait_s},
+                                 api_key=api_key, timeout=max(30.0, wait_s + 120.0))
+            return code
+        except Exception:
+            return 503
 
     def server_busy() -> bool:
         code, st = _http_json(f"{a.server_url.rstrip('/')}/status", method="GET", api_key=api_key, timeout=5.0)
@@ -187,18 +249,20 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg = WatchdogConfig(baseline_vram_mib=a.baseline_vram_mib, vram_spike_mib=a.vram_spike_mib,
                          sm_threshold_pct=a.sm_threshold, min_free_mib=a.min_free_mib,
-                         cooldown_s=a.cooldown_s, poll_s=a.poll_s, dry_run=a.dry_run)
+                         cooldown_s=a.cooldown_s, retry_backoff_s=a.retry_backoff_s,
+                         poll_s=a.poll_s, dry_run=a.dry_run)
     state = WatchdogState()
-    code, tv = _http_json(f"{a.server_url.rstrip('/')}/topology", method="GET", api_key=api_key, timeout=5.0)
+    code, tv = get_topology()
     if code == 200 and tv.get("mode"):
         state.mode = str(tv["mode"])
 
     print(f"[stage-yield-watchdog] started mode={state.mode} baseline={cfg.baseline_vram_mib}MiB "
-          f"spike=+{cfg.vram_spike_mib}MiB cooldown={cfg.cooldown_s}s dry_run={cfg.dry_run}", flush=True)
+          f"spike=+{cfg.vram_spike_mib}MiB cooldown={cfg.cooldown_s}s backoff={cfg.retry_backoff_s}s dry_run={cfg.dry_run}", flush=True)
     while True:
         try:
             act = step_once(state, cfg, time.monotonic(), probe_gpu=probe_gpu, stop_worker=stop_worker,
-                            start_worker=start_worker, set_topology=set_topology, server_busy=server_busy)
+                            start_worker=start_worker, set_topology=set_topology,
+                            server_busy=server_busy, get_topology=get_topology)
             if act != "none":
                 print(f"[stage-yield-watchdog] action={act} mode={state.mode} reason={state.last_reason}", flush=True)
         except Exception as e:
