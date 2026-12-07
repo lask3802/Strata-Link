@@ -18,7 +18,7 @@ class FakeTok:
     def __init__(self):
         self.eos_token_id = 2
         self.special_tokens = {"<|im_end|>": 2}
-        self._w = {10: "Hello", 11: " single", 12: " dual", 13: " world"}
+        self._w = {9: "</think>", 10: "Hello", 11: " single", 12: " dual", 13: " world"}
 
     def encode(self, text, parse_special=False):
         return [1, 3, 4]
@@ -65,9 +65,10 @@ class TopologyMockEngine:
             self.fail_once_before_first = False
             raise srv.RemoteStageLost("remote stage: the peer closed the connection")
         if self.mode == "dual" and self.fail_after_first:
+            yield 9
             yield 10
             raise srv.RemoteStageLost("remote stage: the peer closed the connection")
-        toks = [10, 11, 13, 2] if self.mode == "single" else [10, 12, 13, 2]
+        toks = [9, 10, 11, 13, 2] if self.mode == "single" else [9, 10, 12, 13, 2]
         for t in toks:
             yield t
         self.last = {"generated": len(toks) - 1, "prompt_tokens": len(prompt),
@@ -152,7 +153,7 @@ class TopologyHotSwapTests(unittest.TestCase):
     def test_auto_failover_before_first_token_transparent(self):
         eng = TopologyMockEngine(fail_once_before_first=True)
         svc = _make_service(eng)
-        evs = list(svc.run([{"role": "user", "content": "hi"}], max_new=16))
+        evs = list(svc.run([1, 3, 4], True, None, 16, {}, threading.Event()))
         content = "".join(ev.text for kind, ev in evs if kind == "event" and ev.kind == "content")
         self.assertEqual(content, "Hello single world")
         self.assertEqual(eng.calls, ["dual", "single"])
@@ -162,7 +163,7 @@ class TopologyHotSwapTests(unittest.TestCase):
     def test_no_duplicate_retry_after_first_token(self):
         eng = TopologyMockEngine(fail_after_first=True)
         svc = _make_service(eng)
-        gen = svc.run([{"role": "user", "content": "hi"}], max_new=16)
+        gen = svc.run([1, 3, 4], True, None, 16, {}, threading.Event())
         emitted = []
         with self.assertRaises(srv.RemoteStageLost):
             for kind, ev in gen:

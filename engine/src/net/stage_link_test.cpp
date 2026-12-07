@@ -2821,97 +2821,95 @@ int main(int argc, char** argv) {
             c.close();
         }
         wkqr.stop();
-    }
-    // 20c. Zero-copy Run (back-to-back T=1,4,5,8 across coalesced Sealer) & prefill_with_release early slot release
-    {
-        constexpr int64_t kD = 10244, kPfD = 8192;
-        std::atomic<int> early_releases{0};
-        Worker wkz;
-        wkz.mine = base_hello(20, 40, 2048, kStageRowsAll | kStageCapReturnR);
-        wkz.mine.n_embd = 2048;
-        wkz.mine.hc = 4;
-        wkz.run_in.assign((size_t) (8 * kD), 0.0f);
-        wkz.run_out.assign((size_t) (8 * kD), 0.0f);
-        wkz.pf_in[0].assign((size_t) (8 * kPfD), 0.0f);
-        wkz.pf_in[1].assign((size_t) (8 * kPfD), 0.0f);
-        wkz.pf_out[0].assign((size_t) (8 * kPfD), 0.0f);
-        wkz.pf_out[1].assign((size_t) (8 * kPfD), 0.0f);
-        wkz.buf.run_in = wkz.run_in.data();
-        wkz.buf.run_out = wkz.run_out.data();
-        wkz.buf.run_floats = wkz.run_in.size();
-        wkz.buf.pf_in[0] = wkz.pf_in[0].data();
-        wkz.buf.pf_in[1] = wkz.pf_in[1].data();
-        wkz.buf.pf_out[0] = wkz.pf_out[0].data();
-        wkz.buf.pf_out[1] = wkz.pf_out[1].data();
-        wkz.buf.pf_floats = wkz.pf_in[0].size();
-        wkz.buf.handoff_floats = kD;
-        wkz.buf.pf_row_floats = kPfD;
-        wkz.hs.hello = [&](const StageHello&, StageHello& m, std::string&) { m = wkz.mine; return true; };
-        wkz.hs.run = [&](int T, const int32_t* tok, int64_t pos0, std::string&) {
-            for (int t = 0; t < T; ++t) {
-                const float bias = (float) (tok[t] + (int) pos0) * 0.125f;
-                for (int64_t j = 0; j < kPfD; ++j)
-                    wkz.run_out[(size_t) t * (size_t) kPfD + (size_t) j] =
-                        wkz.run_in[(size_t) t * (size_t) kD + (size_t) j] + bias;
-            }
-            return true;
-        };
-        wkz.hs.commit = [&](int, std::string&) { return true; };
-        wkz.hs.reset = [&](const std::vector<int64_t>&, std::string&) { return true; };
-        wkz.hs.prefill_with_release = [&](const int64_t*, int64_t T, int64_t, int64_t, int64_t,
-                                          const float* rows_in, float* rows_out, std::function<void()> rel,
-                                          std::string&) {
-            std::vector<float> tmp((size_t) (T * kPfD));
-            std::memcpy(tmp.data(), rows_in, tmp.size() * 4);
-            rel();   // simulate immediate release after H2D upload
-            early_releases.fetch_add(1);
-            for (size_t i = 0; i < tmp.size(); ++i) rows_out[i] = tmp[i] * 2.0f;
-            return true;
-        };
-        wkz.start();
-        for (const StageRows wire : {StageRows::BF16, StageRows::F32}) {
-            Client c;
-            StageHello peer;
-            std::string err;
-            StageHello hm = base_hello(20, 40, 2048,
-                                       (wire == StageRows::BF16 ? kStageRowsAll : (1u << (uint32_t) StageRows::F32)) |
-                                           kStageCapReturnR);
-            hm.n_embd = 2048;
-            hm.hc = 4;
-            check(c.connect(wkz.where, hm, peer, err), "20c zero-copy worker connect");
-            for (int T : {1, 4, 5, 8}) {
-                std::vector<float> win((size_t) (T * kD)), wout((size_t) (T * kPfD), 0.0f);
-                std::vector<int32_t> tok((size_t) T);
-                for (int t = 0; t < T; ++t) tok[(size_t) t] = 100 + t;
-                for (size_t i = 0; i < win.size(); ++i) win[i] = (float) ((int) (i % 61) - 30) * 0.25f;
-                check(c.run(T, tok.data(), 16, win.data(), win.size(), wout.data(), wout.size(), err) && c.commit(T, err),
-                      "20c zero-copy coalesced Run+Commit succeeds");
-                bool ok = true;
-                for (int t = 0; t < T && ok; ++t) {
-                    const float bias = (float) (tok[(size_t) t] + 16) * 0.125f;
-                    for (int64_t j = 0; j < kPfD; ++j) {
-                        const float src = win[(size_t) t * (size_t) kD + (size_t) j];
-                        const float in_v = wire == StageRows::BF16 ? f32_from_bf16(bf16_from_f32(src)) : src;
-                        const float raw = in_v + bias;
-                        const float want = wire == StageRows::BF16 ? f32_from_bf16(bf16_from_f32(raw)) : raw;
-                        if (wout[(size_t) t * (size_t) kPfD + (size_t) j] != want) { ok = false; break; }
-                    }
+
+        // 20c. Zero-copy Run (back-to-back T=1,2,4 across coalesced Sealer) & prefill_with_release early slot release
+        {
+            std::atomic<int> early_releases{0};
+            std::vector<float> z_rin((size_t) (8 * kQ4D), 0.0f), z_rout((size_t) (8 * kQ4D), 0.0f);
+            std::vector<float> z_pfin0((size_t) (kQ4Chunk * kQ4PfD), 0.0f), z_pfin1((size_t) (kQ4Chunk * kQ4PfD), 0.0f);
+            std::vector<float> z_pfout0((size_t) (kQ4Chunk * kQ4PfD), 0.0f), z_pfout1((size_t) (kQ4Chunk * kQ4PfD), 0.0f);
+            StageBuffers zbuf{};
+            zbuf.run_in = z_rin.data();
+            zbuf.run_out = z_rout.data();
+            zbuf.run_floats = z_rin.size();
+            zbuf.pf_in[0] = z_pfin0.data();
+            zbuf.pf_in[1] = z_pfin1.data();
+            zbuf.pf_out[0] = z_pfout0.data();
+            zbuf.pf_out[1] = z_pfout1.data();
+            zbuf.pf_floats = z_pfin0.size();
+            zbuf.handoff_floats = kQ4D;
+            zbuf.pf_row_floats = kQ4PfD;
+            StageHandlers zhs{};
+            zhs.hello = [&](const StageHello&, StageHello& m, std::string&) {
+                m = q4_hello(kStageRowsAll | kStageCapReturnR);
+                return true;
+            };
+            zhs.run = [&](int T, const int32_t* tok, int64_t pos0, std::string&) {
+                for (int t = 0; t < T; ++t) {
+                    const float bias = (float) (tok[t] + (int) pos0) * 0.125f;
+                    for (int64_t j = 0; j < kQ4PfD; ++j)
+                        z_rout[(size_t) t * (size_t) kQ4PfD + (size_t) j] =
+                            z_rin[(size_t) t * (size_t) kQ4D + (size_t) j] + bias;
                 }
-                check(ok, "20c zero-copy coalesced Run output exact");
+                return true;
+            };
+            zhs.commit = [&](int, std::string&) { return true; };
+            zhs.reset = [&](const std::vector<int64_t>&, std::string&) { return true; };
+            zhs.prefill_with_release = [&](const int64_t*, int64_t T, int64_t, int64_t, int64_t,
+                                           const float* rows_in, float* rows_out, std::function<void()> rel,
+                                           std::string&) {
+                std::vector<float> tmp((size_t) (T * kQ4PfD));
+                std::memcpy(tmp.data(), rows_in, tmp.size() * 4);
+                rel();   // simulate immediate release after H2D upload
+                early_releases.fetch_add(1);
+                for (size_t i = 0; i < tmp.size(); ++i) rows_out[i] = tmp[i] * 2.0f;
+                return true;
+            };
+            Worker wkz;
+            if (!wkz.start(zhs, zbuf)) {
+                std::printf("stage_link_test: no loopback port to listen on\n");
+                return 1;
             }
-            // Multi-chunk prefill exercising early slot release
-            std::vector<int64_t> ptok(4, 7);
-            std::vector<float> pin((size_t) (4 * kPfD), 1.5f), pout((size_t) (4 * kPfD), 0.0f);
-            for (int ch = 0; ch < 3; ++ch) {
-                check(c.prefill_send(ptok.data(), 4, ch * 4, 0, pin.data(), (size_t) kPfD, 0, err) &&
-                          c.prefill_recv(pout.data(), (size_t) kPfD, 4, 0, err),
-                      "20c prefill_with_release chunk succeeds");
-                check(pout[0] == 3.0f && pout.back() == 3.0f, "20c prefill_with_release output exact");
+            for (const StageRows wire : {StageRows::BF16, StageRows::F32}) {
+                Client c;
+                StageHello peer;
+                std::string err;
+                StageHello hm = q4_hello((wire == StageRows::BF16 ? kStageRowsAll : (1u << (uint32_t) StageRows::F32)) |
+                                         kStageCapReturnR);
+                check(c.connect(wkz.where, hm, peer, err), "20c zero-copy worker connect");
+                for (int T : {1, 4, 5, 8}) {
+                    std::vector<float> win((size_t) (T * kQ4D)), wout((size_t) (T * kQ4PfD), 0.0f);
+                    std::vector<int32_t> tok((size_t) T);
+                    for (int t = 0; t < T; ++t) tok[(size_t) t] = 100 + t;
+                    for (size_t i = 0; i < win.size(); ++i) win[i] = (float) ((int) (i % 61) - 30) * 0.25f;
+                    check(c.run(T, tok.data(), 16, win.data(), win.size(), wout.data(), wout.size(), err) && c.commit(T, err),
+                          "20c zero-copy coalesced Run+Commit succeeds");
+                    bool ok = true;
+                    for (int t = 0; t < T && ok; ++t) {
+                        const float bias = (float) (tok[(size_t) t] + 16) * 0.125f;
+                        for (int64_t j = 0; j < kQ4PfD; ++j) {
+                            const float src = win[(size_t) t * (size_t) kQ4D + (size_t) j];
+                            const float in_v = wire == StageRows::BF16 ? f32_from_bf16(bf16_from_f32(src)) : src;
+                            const float raw = in_v + bias;
+                            const float want = wire == StageRows::BF16 ? f32_from_bf16(bf16_from_f32(raw)) : raw;
+                            if (wout[(size_t) t * (size_t) kQ4PfD + (size_t) j] != want) { ok = false; break; }
+                        }
+                    }
+                    check(ok, "20c zero-copy coalesced Run output exact");
+                }
+                std::vector<int64_t> ptok(4, 7);
+                std::vector<float> pin((size_t) (4 * kQ4PfD), 1.5f), pout((size_t) (4 * kQ4PfD), 0.0f);
+                for (int ch = 0; ch < 3; ++ch) {
+                    check(c.prefill_send(ptok.data(), 4, ch * 4, 0, pin.data(), (size_t) kQ4PfD, 0, err) &&
+                              c.prefill_recv(pout.data(), (size_t) kQ4PfD, 4, 0, err),
+                          "20c prefill_with_release chunk succeeds");
+                    check(pout[0] == 3.0f && pout.back() == 3.0f, "20c prefill_with_release output exact");
+                }
+                c.close();
             }
-            c.close();
+            check(early_releases.load() == 6, "20c prefill_with_release invoked 6 times");
+            wkz.stop();
         }
-        check(early_releases.load() == 6, "20c prefill_with_release invoked 6 times");
-        wkz.stop();
     }
     std::error_code rm;
     std::filesystem::remove_all(g_tmp, rm);
