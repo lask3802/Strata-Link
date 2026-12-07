@@ -4006,6 +4006,24 @@ constexpr IlRows58 kIlRows58_70[] = {   // V100-SXM2-16GB (200W/1020MHz, two run
     {14, {{0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q6_K
     {11, {{0, 1, 2, 1, 1}, {1, 2, 2, 2, 2}, {1, 2, 2, 2, 2}, {1, 2, 1, 1, 1}}},   // Q3_K
 };
+// Opt-in (STRATA_MMVQ_IL_EXT=1) measured 5-8 column tables for Turing (RTX 2080 Ti sm_75) and Ampere (RTX 3080 sm_86).
+// Bitwise equal to native_mmvq across T=1..8 (mmvq_il_parity --bench --emit-table):
+// - RTX 2080 Ti T=5: IQ4_XS 2560x10240 85.5 -> 47.0 us (-45%), Q5_K head 2028 -> 1307 us (-36%), draft head 879 -> 569 us (-35%).
+// - RTX 3080    T=5: Q4_K 2560x10240 57.4 -> 38.7 us (-33%), Q5_K 2560x12288 faster across T=5..8.
+constexpr IlRows58 kIlRows58_75[] = {   // RTX 2080 Ti (sm_75, rows 4 runs as 2 at 5+ cols)
+    {23, {{4, 2, 2, 2, 2}, {4, 4, 2, 2, 2}, {2, 2, 4, 2, 2}, {2, 2, 2, 2, 2}}},   // IQ4_XS
+    {12, {{4, 4, 4, 2, 2}, {2, 4, 2, 2, 2}, {1, 2, 4, 2, 2}, {1, 2, 2, 2, 2}}},   // Q4_K
+    {13, {{2, 2, 2, 2, 4}, {4, 4, 2, 2, 2}, {1, 4, 2, 2, 4}, {1, 2, 2, 2, 4}}},   // Q5_K
+    {14, {{0, 4, 4, 2, 2}, {0, 4, 4, 2, 2}, {1, 4, 2, 2, 2}, {1, 4, 4, 2, 2}}},   // Q6_K
+    {11, {{1, 4, 4, 2, 2}, {2, 4, 4, 2, 2}, {4, 4, 2, 2, 2}, {2, 4, 2, 2, 2}}},   // Q3_K
+};
+constexpr IlRows58 kIlRows58_86[] = {   // RTX 3080 (sm_86, rows 4 runs as 2 at 5+ cols)
+    {23, {{0, 2, 2, 2, 2}, {0, 4, 2, 2, 2}, {0, 4, 4, 2, 4}, {1, 2, 1, 1, 1}}},   // IQ4_XS
+    {12, {{0, 4, 2, 4, 4}, {0, 4, 4, 4, 4}, {0, 4, 4, 2, 2}, {1, 2, 2, 4, 4}}},   // Q4_K
+    {13, {{0, 4, 2, 2, 2}, {0, 4, 4, 4, 4}, {1, 4, 2, 2, 2}, {1, 4, 4, 4, 4}}},   // Q5_K
+    {14, {{0, 0, 4, 2, 2}, {0, 4, 2, 2, 2}, {0, 4, 2, 2, 2}, {0, 1, 4, 4, 4}}},   // Q6_K
+    {11, {{0, 4, 2, 4, 2}, {0, 4, 1, 1, 1}, {1, 1, 1, 1, 1}, {1, 4, 4, 4, 4}}},   // Q3_K
+};
 struct Il58Arch { int cc; const IlRows58* t; size_t n; };
 constexpr Il58Arch kIl58Arch[] = {
     {70, kIlRows58_70, sizeof(kIlRows58_70) / sizeof(IlRows58)},
@@ -4013,8 +4031,21 @@ constexpr Il58Arch kIl58Arch[] = {
     {120, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},
     {1201, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},   // a 12.0 card with 80+ SMs (il_cc)
 };
+constexpr Il58Arch kIl58ArchExt[] = {   // opt-in STRATA_MMVQ_IL_EXT=1
+    {75, kIlRows58_75, sizeof(kIlRows58_75) / sizeof(IlRows58)},
+    {86, kIlRows58_86, sizeof(kIlRows58_86) / sizeof(IlRows58)},
+};
 // One column: rows a warp by n_out class, 0 = native_mmvq's single-column kernels (STRATA_MMVQ_IL_T1=0 turns this off).
 struct Il1Rows { int type; uint8_t r[5]; };
+// Opt-in (STRATA_MMVQ_IL_EXT=1) measured one-column table for RTX 2080 Ti (sm_75):
+// Q5_K draft head 2560x106299 366.5 -> 328.0 us (-10.5%), Q5_K head 847.6 -> 761.3 us (-10.2%), Q4_K 2560x10240 33.1 -> 28.8 us (-13.0%).
+constexpr Il1Rows kIl1Rows_75[] = {
+    {23, {0, 0, 1, 1, 1}},   // IQ4_XS
+    {12, {0, 0, 1, 2, 2}},   // Q4_K
+    {13, {0, 0, 1, 1, 1}},   // Q5_K
+    {14, {0, 0, 1, 1, 1}},   // Q6_K
+    {11, {0, 2, 2, 2, 2}},   // Q3_K
+};
 constexpr Il1Rows kIl1Rows_86[] = {
     {11, {0, 1, 1, 1, 1}},   // Q3_K: 2560x10240 60 -> 43 us, 6144x2560 30 -> 26 us on the A4000
 };
@@ -4054,6 +4085,13 @@ bool il_env_on(const char* name) {
 }
 bool il_t1_on() { static const bool on = il_env_on("STRATA_MMVQ_IL_T1"); return on; }
 bool il_q3k_on() { static const bool on = il_env_on("STRATA_MMVQ_IL_Q3K"); return on; }
+bool il_ext_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MMVQ_IL_EXT");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
 // #3453: sm_89's own tables (kIlRows_89 / kIl1Rows_89) are ON by default on compute capability 8.9 only (owner decision, 0.2.7; no sm_89 card
 // has run mmvq_il_parity or an end-to-end A/B for us, the reporter tests and reports back).  STRATA_MMVQ_IL_89=0 gives an Ada card what it
 // answered before (the shared table, no one-column row) and so does STRATA_DEFAULTS=026; STRATA_MMVQ_IL_89=1 wins over that master switch
@@ -4122,6 +4160,11 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
             if (a.cc == cc)
                 for (size_t i = 0; i < a.n; ++i)
                     if (a.t[i].type == type) return a.t[i].r[ncols - 5][cls];
+        if (il_ext_on())
+            for (const Il58Arch& a : kIl58ArchExt)
+                if (a.cc == cc)
+                    for (size_t i = 0; i < a.n; ++i)
+                        if (a.t[i].type == type) return a.t[i].r[ncols - 5][cls];
         return 0;
     }
     for (const IlEnvRow& e : il_env_rows())
@@ -4132,6 +4175,9 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
             if (a.cc == cc && (cc != 89 || il_89_opt_in()))
                 for (size_t i = 0; i < a.n; ++i)
                     if (a.t[i].type == type) return a.t[i].r[cls];
+        if (cc == 75 && il_ext_on())
+            for (const Il1Rows& r : kIl1Rows_75)
+                if (r.type == type) return r.r[cls];
         return 0;
     }
     if (type == 11 && !il_q3k_on()) return 0;   // STRATA_MMVQ_IL_Q3K=0: Q3_K keeps native_mmvq's kernels
