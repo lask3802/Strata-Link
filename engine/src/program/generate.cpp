@@ -165,6 +165,7 @@
 #include <execinfo.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 #include "strata/program/pipe_probe.hpp"
@@ -13136,6 +13137,7 @@ int main(int argc, char** argv) {
             int32_t first_now = -1;        // where its buffers are laid out now
             int64_t lent_chunk = 0;
             std::vector<std::pair<int32_t, int32_t>> lent;
+            bool refill_issued = false;    // async refill_issue() already queued; refill() only needs refill_wait()
         };
         // bytes -> slots for one cache: exact when it knows its per-slot offsets (a native pack's blobs differ
         // per layer), otherwise max_blob each.
@@ -16204,8 +16206,12 @@ int main(int argc, char** argv) {
                                      "(--pcie-frac 0: no plan/PCIe flag waits)\n");
         }
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
+            static const bool stage_fetch_opt_in = [] {
+                const char* v = std::getenv("STRATA_STAGE_ADAPT_FETCH");
+                return v != nullptr && v[0] == '1' && v[1] == '\0';
+            }();
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
-                            : stage_worker ? "a remote stage worker"
+                            : (stage_worker && !stage_fetch_opt_in) ? "a remote stage worker"
                             : o.pcie_mode == "dma" || o.pcie_mode == "direct" ? "--pcie-mode dma / direct"
                             : drive.d.plan == nullptr ? "no GPU plan"
                             : drive.d.pcie_num <= 0 ? "no PCIe share"
@@ -17534,6 +17540,7 @@ int main(int argc, char** argv) {
                 if (!refill_blocking()) srcp->note_async_read(b, nullptr);   // #1237
                 host_res[(size_t) i] = slot;
             }
+            p.refill_issued = true;
             return true;
         };
         auto refill_wait = [&](PfPart& p, std::string& e) -> bool {
@@ -17546,10 +17553,12 @@ int main(int argc, char** argv) {
 #endif
             p.lent.clear();
             p.lent_chunk = 0;
+            p.refill_issued = false;
             return true;
         };
         auto refill_one = [&](PfPart& p, std::string& e) -> bool {
             if (p.lent.empty()) {
+                p.refill_issued = false;
                 if (p.lent_chunk > 0 && p.cache != nullptr && p.first_now >= 0) {
                     const strata::core::OnDevice on(p.dev);
                     if (!p.cache->scrub_loan_boundary(p.first_now, e) || !p.cache->sync_queued(e)) return false;
@@ -17557,7 +17566,8 @@ int main(int argc, char** argv) {
                 }
                 return true;
             }
-            return refill_issue(p, e) && refill_wait(p, e);
+            if (!p.refill_issued && !refill_issue(p, e)) return false;
+            return refill_wait(p, e);
         };
         // #340: with several stages every stage's copies go out first (each card on its own link), then each is
         // waited for - the same copies into the same slots, so the same cache; one stage: refill_one exactly.
@@ -17570,7 +17580,7 @@ int main(int argc, char** argv) {
                 if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
             if (n_parts > 1 && !refill_serial) {
                 for (PfPart& p : pf_parts)
-                    if (!p.lent.empty() && !refill_issue(p, e)) return false;
+                    if (!p.lent.empty() && !p.refill_issued && !refill_issue(p, e)) return false;
                 for (PfPart& p : pf_parts)
                     if (!p.lent.empty() && !refill_wait(p, e)) return false;
             } else {
@@ -17586,6 +17596,15 @@ int main(int argc, char** argv) {
             }
             return true;
         };
+        // Opt-in STRATA_REMOTE_ASYNC_REFILL=1: overlap main's post-prefill cache refill with the worker's last chunk
+        // computation (and on the worker, issue refill_issue() right after the last chunk finishes before returning).
+        static const bool remote_async_refill = [] {
+            const char* v = std::getenv("STRATA_REMOTE_ASYNC_REFILL");
+            return v != nullptr && v[0] == '1' && v[1] == '\0';
+        }();
+        if (remote_main && remote_async_refill && !pf_parts.empty()) {
+            sp.on_remote_last_sent = [&](std::string& e) -> bool { return refill(e); };
+        }
         // lend the slots `tokens` batched prompt tokens need: the prompt path's buffers for min(chunk, tokens
         // rounded up to 256), laid out in the last of the slots it may borrow - per participant, out of that
         // participant's own cache, and marking only that participant's own layers
@@ -17649,14 +17668,18 @@ int main(int argc, char** argv) {
             for (PfPart& p : pf_parts) {
                 if (p.first < 0) continue;
                 if (!p.lent.empty()) {
-                    // its current loan already covers this: the chunk, and (a fused layout) the tail the segment's last
-                    // chunk needs when it is read in the loan's own chunks
-                    if (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
-                                                     : want <= p.lent_chunk) continue;
-                    // ONLY this participant's loan goes back: `refill` would return the other participants'
-                    // loans too, and their buffers are still laid out in their caches - marking those slots
-                    // resident again would hand the next window a prompt buffer in place of an expert
-                    if (!refill_one(p, e)) return false;
+                    // An in-flight async refill must settle before reusing or resizing the loan.
+                    if (p.refill_issued) {
+                        if (!refill_one(p, e)) return false;
+                    } else if (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
+                                                            : want <= p.lent_chunk) {
+                        continue;
+                    } else {
+                        // ONLY this participant's loan goes back: `refill` would return the other participants'
+                        // loans too, and their buffers are still laid out in their caches - marking those slots
+                        // resident again would hand the next window a prompt buffer in place of an expert
+                        if (!refill_one(p, e)) return false;
+                    }
                 }
                 const strata::core::OnDevice on(p.dev);
                 int64_t want_p = want;
@@ -18214,6 +18237,7 @@ int main(int argc, char** argv) {
                     // nothing is pending, so every chunk may ask.)  The windows' own loan went back in hs.run.
                     if (!ver.wait_commit(e)) return false;
                     apply_pending(true);
+                    if (drive.d.res_dirty && !res_sync(false, e)) return false;
                     // the prompt path's buffers out of this worker's cache, for the main process's chunk size or this
                     // worker's own (lend_chunk, the hello's choice; a loan that covers it stays for the rest of the
                     // prompt)
@@ -18227,7 +18251,15 @@ int main(int argc, char** argv) {
                     }
                     sp.set_hand_in(rows_in);
                     sp.set_single_chunk((flags & 1) != 0);
-                    return sp.run(tokens, T, p0, e);
+                    if (!sp.run(tokens, T, p0, e)) return false;
+                    // Opt-in STRATA_REMOTE_ASYNC_REFILL=1: after the last prompt chunk (flags bit 1), sp.on_chunk has
+                    // already completed synchronous D2H of rows_out, so kick off non-blocking refill_issue() now to
+                    // overlap PCIe cache refill with BF16 encode, 10GbE reply, and main's head/MTP/L0..K-1.
+                    if (remote_async_refill && (flags & 2) != 0 && !pf_parts.empty() &&
+                        !pf_parts[0].lent.empty() && !pf_parts[0].refill_issued) {
+                        if (!refill_issue(pf_parts[0], e)) return false;
+                    }
+                    return true;
                 };
                 hs.prefill_with_release = [&](const int64_t* tokens, int64_t T, int64_t p0, int64_t flags, int64_t skip,
                                               const float* rows_in, float* rows_out, std::function<void()> release_in,
@@ -25120,11 +25152,13 @@ int main(int argc, char** argv) {
                     }
                     // ---- A's verdict
                     if (!A.s1_done) continue;
-                    // the drafter must be idle before the next chain.  The chain needs nothing from the host, so this
-                    // wait is bounded even with B (made from its first outputs) in flight on stage 0; in practice the
-                    // chain ended long before a verdict that needs a whole stage-1 window.
-                    while (chain_kind != 0 && mtp.chain_live())
+                    // the drafter must be idle before the next chain. When stage 0 and the drafter share CUDA0 (as on
+                    // --remote-stage) and stage 0 runs doorbell spin-wait kernels, keep pumping stage 0 (B/D) while
+                    // waiting for the chain so spin-wait kernels cannot starve the chain on the same GPU.
+                    while (chain_kind != 0 && mtp.chain_live()) {
+                        if ((doomed && !pump0(D)) || !pump0(B)) return die(err);
                         if (mtp.chain_poll(err) < 0) return die(err);
+                    }
                     if (chain_kind != 0 && !B.launched && !B.made) B = PW{};
                     chain_kind = 0;
                     int a = 0;
@@ -27346,8 +27380,12 @@ int main(int argc, char** argv) {
                                      "(--pcie-frac 0: no plan/PCIe flag waits)\n");
         }
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
+            static const bool stage_fetch_opt_in = [] {
+                const char* v = std::getenv("STRATA_STAGE_ADAPT_FETCH");
+                return v != nullptr && v[0] == '1' && v[1] == '\0';
+            }();
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
-                            : stage_worker ? "a remote stage worker"
+                            : (stage_worker && !stage_fetch_opt_in) ? "a remote stage worker"
                             : o.pcie_mode == "dma" || o.pcie_mode == "direct" ? "--pcie-mode dma / direct"
                             : drive.d.plan == nullptr ? "no GPU plan"
                             : drive.d.pcie_num <= 0 ? "no PCIe share"

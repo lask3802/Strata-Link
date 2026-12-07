@@ -4517,6 +4517,7 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     // Remote-stage head-only verifier (lb_ == le_ == n_layers): the captured head-only graph skips tok_/step_/pos_
     // copies and runs no layer doorbells, so only host bookkeeping is needed.
     if (is_remote_head_only()) {
+        if (h_nf_ != nullptr) *(volatile uint32_t*) h_nf_ = 0;
         last_t_ = T;
         if (rs_on_ && T >= 1 && T <= 16) ++rs_win_[T];
         last_pos0_ = pos0;

@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (488)
+## Switches you can turn on (491)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -315,6 +315,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_MIRROR_MIB` | number | Intel Arc | [INTEL.md](INTEL.md), [INTEL_ARC.md](INTEL_ARC.md), [README.md](bench-results/2026-10-04-community-2x-arc-pro-b60/README.md) |
 | `STRATA_MMQ_GROUP_SORT` | text | NVIDIA and AMD | - |
 | `STRATA_MMVQ_IL_89` | text | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
+| `STRATA_MMVQ_IL_EXT` | on / off | NVIDIA and AMD | - |
 | `STRATA_MMVQ_IL_PF` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md) |
 | `STRATA_MMVQ_IL_ROWS` | on / off | NVIDIA and AMD | [MMVQ_IL_TABLE.md](MMVQ_IL_TABLE.md) |
 | `STRATA_MMVQ_WIDE_32` | number | Intel Arc | [INTEL.md](INTEL.md) |
@@ -436,6 +437,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_RDNA2_SGEMM` | number | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-04-rdna2-fp16-prompt/README.md) |
 | `STRATA_RDNA_Q6K` | on / off | NVIDIA and AMD | - |
 | `STRATA_RDNA_Q80_WMMA` | on / off | NVIDIA and AMD | - |
+| `STRATA_REMOTE_ASYNC_REFILL` | on / off | NVIDIA and AMD | - |
 | `STRATA_REMOTE_BUSY_POLL` | number | NVIDIA and AMD | - |
 | `STRATA_REMOTE_CONNECT_S` | number | NVIDIA and AMD | [REMOTE_STAGE.md](REMOTE_STAGE.md), [ENGINEERING.md](remote-stage/ENGINEERING.md) |
 | `STRATA_REMOTE_QUICKACK` | on / off | NVIDIA and AMD | - |
@@ -479,6 +481,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_SSD_GBPS` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_STAGER_SLEEP` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md), [README.md](bench-results/2026-10-08-community-rtx4090-iq3xxs-200k-code/README.md) |
 | `STRATA_STAGER_SSD` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
+| `STRATA_STAGE_ADAPT_FETCH` | on / off | NVIDIA and AMD | - |
 | `STRATA_STAGE_PIN` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_STAGE_TLS` | on / off | NVIDIA and AMD | [REMOTE_STAGE.md](REMOTE_STAGE.md), [ENGINEERING.md](remote-stage/ENGINEERING.md) |
 | `STRATA_STAGE_TOKEN` | on / off | NVIDIA and AMD | [REMOTE_STAGE.md](REMOTE_STAGE.md), [ENGINEERING.md](remote-stage/ENGINEERING.md) |
