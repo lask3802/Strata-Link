@@ -444,6 +444,10 @@ int main(int argc, char** argv) {
     for (int gu : {12, 13})
         for (int dt : {7, 8}) check_grouped(gu, dt, 2560, 640, s, rng);
     for (int gu : {12, 13}) check_grouped(gu, 13, 2048, 512, s, rng);   // Qwen3.6-35B-A3B's geometry
+    // Qwen4-35B-A3B (q4_lite) exact 2048x512 shapes: exercises native_gu_fused_kernel nb*ipb==64 (row_dot2_64_sub16),
+    // native_down_lds_kernel TD==20 n_items==32 (row_dot_32_sub8), and n_items==16 (row_dot_16_sub16) for IQ4_XS/Q4_K/Q5_K.
+    for (int dt : {12, 13, 20, 23}) check_grouped(23, dt, 2048, 512, s, rng);
+    for (int gu : {12, 13}) check_grouped(gu, 20, 2048, 512, s, rng);
     // Q8_0 gate/up (UD-Q6_K_XL's layer 2, the rt-q8 drafter's experts): 320 calls a row at 2560, the full-warp rows - with
     // STRATA_KQ_SPLIT=1 a 16-row grid left the up rows unwritten (native_expert_grouped's gu_sub16_rows)
     check_grouped(8, 8, 2560, 640, s, rng);

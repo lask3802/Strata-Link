@@ -16,7 +16,6 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #if !defined(__HIPCC__)
-#include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/prefill/dense_fp4_tc.hpp"
 #endif
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
@@ -1541,23 +1540,6 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     if (ggml_type == 40 && (ldx == 0 || ldx == K) &&
         strata::prefill::dense_fp4_tc::gemm_f16_nvfp4(X, W_blocks, Y, T, N, K, ldy, beta, stream_)) {
         return;
-    }
-    // Opt-in INT8 Tensor Core dense prefill (STRATA_PREFILL_DENSE_I8_TC=1, default OFF to keep baseline byte-identical):
-    // streams quantized weights directly into INT8 TC without global FP16 weight dequantization round-trips.
-    {
-        static const bool pf_i8_tc = [] {
-            const char* v = std::getenv("STRATA_PREFILL_DENSE_I8_TC");
-            return v != nullptr && v[0] == '1' && v[1] == '\0';
-        }();
-        if (pf_i8_tc && (ldx == 0 || ldx == K) && T >= 16 &&
-            strata::kernels::dense_i8_tc_type_ok(ggml_type) && strata::kernels::dense_i8_tc_supported()) {
-            const size_t sc_bytes = (size_t) scratch_elems_ * sizeof(uint16_t);
-            if (sc_bytes >= strata::kernels::dense_i8_tc_prefill_scratch_bytes(T, K) &&
-                strata::kernels::dense_i8_tc_prefill(X, ggml_type, W_blocks, Y, T, N, K, ldy, beta,
-                                                     scratch_, sc_bytes, stream_)) {
-                return;
-            }
-        }
     }
 #endif
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
