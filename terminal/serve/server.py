@@ -5682,6 +5682,14 @@ class Service:
         if self.switching:                              # model_control: the switch command is stopping this server
             raise GpuBusy(f"this port is switching to {self.switching['to']}; try again in a few minutes",
                           retry_after=30)                # (loaded or not: it would be cut off midway)
+        if self._pending_failover_reason is not None and self.can_failover_single():
+            fo_reason = self._pending_failover_reason
+            self._pending_failover_reason = None
+            target = (self.topology_profiles or {}).get("failover_target", "single")
+            print(f"[strata] executing pending failover to topology {target!r} ({fo_reason})", flush=True)
+            self.topology_failovers += 1
+            self._apply_topology_profile_locked(target, reason=f"auto_failover: {fo_reason}", reload_engine=True)
+            return
         if self.loaded() and not self._vision_down():
             return
         hook_failed = None
@@ -5763,8 +5771,18 @@ class Service:
             print(f"[strata] the engine had stopped (exit code {code}); starting it again "
                   "(a minute or two) ...", flush=True)
         try:
-            self.engine.restart()
+            if self.can_failover_single():
+                self._restart_engine(tries=1)
+            else:
+                self.engine.restart()
         except Exception as e:
+            if isinstance(e, EngineDied) and self.can_failover_single():
+                target = (self.topology_profiles or {}).get("failover_target", "single")
+                print(f"[strata] engine restart failed in topology {self.topology_mode!r} ({e}); "
+                      f"failing over in-process to {target!r}", flush=True)
+                self.topology_failovers += 1
+                self._apply_topology_profile_locked(target, reason=f"auto_failover: {e}", reload_engine=True)
+                return
             if vision_started:
                 self.vision.unload()
             # the program could not be started at all (missing, not executable, or blocked by Windows - #735): the
@@ -5951,7 +5969,8 @@ class Service:
         """POST /load and every generation request: start the engine now if it is unloaded (raises GpuBusy)."""
         # a request is on its way: the idle thread must not unload between this and the request's own start
         self.last_request_at = time.time()
-        if self.loaded() and not self._vision_down():
+        pending_fo = self._pending_failover_reason is not None and self.can_failover_single()
+        if not pending_fo and self.loaded() and not self._vision_down():
             return
         trace = getattr(self.request_trace, "record", None)
         waiting = time.perf_counter()
@@ -6239,6 +6258,17 @@ class Service:
         target = tp.get("failover_target", "single")
         return bool(target) and target in tp["profiles"] and self.topology_mode != target
 
+    def _restart_engine(self, tries: int | None = None) -> None:
+        if tries is not None:
+            try:
+                import inspect
+                if "tries" in inspect.signature(self.engine.restart).parameters:
+                    self.engine.restart(tries=tries)
+                    return
+            except (TypeError, ValueError):
+                pass
+        self.engine.restart()
+
     def _build_topology_spawn(self, target: str, exe0, cwd0, log0, env0, rest0):
         """Build the spawn tuple for `target` profile using the same engine_args() / env isolation pipeline as startup."""
         tp = self.topology_profiles
@@ -6290,8 +6320,9 @@ class Service:
                 self.engine.unload()
             self.engine.spawn = new_spawn
             if reload_engine or was_loaded:
+                ft_name = tp.get("failover_target", "single")
                 try:
-                    self.engine.restart()
+                    self._restart_engine(tries=1 if target != ft_name else None)
                 except Exception as exc:
                     # Roll back spawn immediately so the server never stays with a broken target spawn while
                     # reporting the previous mode (RF-1 split-brain prevention).

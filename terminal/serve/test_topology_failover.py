@@ -377,6 +377,43 @@ class TopologyHotSwapTests(unittest.TestCase):
         code, _ = svc.switch_topology("single", reason=12345)
         self.assertEqual(code, 400)
 
+    def test_rf2_load_consumes_pending_failover_and_recovers_from_dead_dual(self):
+        """HTTP requests call svc.load() -> ensure_loaded() BEFORE svc.run(): ensure_loaded() itself must consume
+        _pending_failover_reason without retrying the dead dual spawn, and fail over on EngineDied."""
+        class CountingDeadDualEngine(TopologyMockEngine):
+            def __init__(self):
+                super().__init__()
+                self.loaded_flag = False
+                self.dual_restart_calls = 0
+
+            def loaded(self):
+                return self.loaded_flag
+
+            def restart(self, tries=3):
+                if self.mode == "dual":
+                    self.dual_restart_calls += 1
+                    raise srv.EngineDied("remote stage connection refused")
+                self.loaded_flag = True
+
+        # Case A: mid-stream RemoteStageLost scheduled _pending_failover_reason -> svc.load() must switch to single
+        # immediately WITHOUT ever attempting to restart the dead dual engine!
+        eng_a = CountingDeadDualEngine()
+        svc_a = _make_service(eng_a)
+        svc_a._pending_failover_reason = "remote stage: the peer closed the connection"
+        svc_a.load()
+        self.assertEqual(svc_a.topology_mode, "single")
+        self.assertTrue(svc_a.loaded())
+        self.assertEqual(eng_a.dual_restart_calls, 0)
+        self.assertEqual(svc_a.topology_failovers, 1)
+
+        # Case B: dual engine died between requests (no _pending_failover_reason) -> svc.load() fails over on EngineDied!
+        eng_b = CountingDeadDualEngine()
+        svc_b = _make_service(eng_b)
+        svc_b.load()
+        self.assertEqual(svc_b.topology_mode, "single")
+        self.assertTrue(svc_b.loaded())
+        self.assertEqual(svc_b.topology_failovers, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
