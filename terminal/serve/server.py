@@ -5682,7 +5682,9 @@ class Service:
         if self.switching:                              # model_control: the switch command is stopping this server
             raise GpuBusy(f"this port is switching to {self.switching['to']}; try again in a few minutes",
                           retry_after=30)                # (loaded or not: it would be cut off midway)
-        if self._pending_failover_reason is not None and self.can_failover_single():
+        can_fo_fn = getattr(self, "can_failover_single", None)
+        can_fo = bool(can_fo_fn and can_fo_fn())
+        if getattr(self, "_pending_failover_reason", None) is not None and can_fo:
             fo_reason = self._pending_failover_reason
             self._pending_failover_reason = None
             target = (self.topology_profiles or {}).get("failover_target", "single")
@@ -5771,12 +5773,12 @@ class Service:
             print(f"[strata] the engine had stopped (exit code {code}); starting it again "
                   "(a minute or two) ...", flush=True)
         try:
-            if self.can_failover_single():
+            if can_fo:
                 self._restart_engine(tries=1)
             else:
                 self.engine.restart()
         except Exception as e:
-            if isinstance(e, EngineDied) and self.can_failover_single():
+            if isinstance(e, EngineDied) and can_fo:
                 target = (self.topology_profiles or {}).get("failover_target", "single")
                 print(f"[strata] engine restart failed in topology {self.topology_mode!r} ({e}); "
                       f"failing over in-process to {target!r}", flush=True)
@@ -5969,7 +5971,8 @@ class Service:
         """POST /load and every generation request: start the engine now if it is unloaded (raises GpuBusy)."""
         # a request is on its way: the idle thread must not unload between this and the request's own start
         self.last_request_at = time.time()
-        pending_fo = self._pending_failover_reason is not None and self.can_failover_single()
+        can_fo_fn = getattr(self, "can_failover_single", None)
+        pending_fo = getattr(self, "_pending_failover_reason", None) is not None and bool(can_fo_fn and can_fo_fn())
         if not pending_fo and self.loaded() and not self._vision_down():
             return
         trace = getattr(self.request_trace, "record", None)
