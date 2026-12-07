@@ -3554,17 +3554,29 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 note_prio_tail(sh_cs_, -1);
                 cudaEventRecord(ev_join_, sh_cs_);
             }
-            const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
-            if (!fuse_rows) wait_flag_ge(m_flag_, ring, cs);
-            stamp(l, 23, grp);
-            if (fuse_rows)
-                copy_rows_from_mapped_after(m_flag_, ring, parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
-                                            p_dst, p_counts + 1, cs);
-            else if (dec_batch)
-                copy_rows_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
-                                      p_dst, p_counts + 1, cs);
-            else
-                copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
+            if (deferred(l)) {
+                if (heavy) wait_flag_ge(m_pflag_, ring, cs);
+                stamp(l, 23, grp);
+#if !defined(STRATA_GPU_METAL)
+                if (heavy)
+                    copy_rows_by_weight(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N, p_dst, p_counts + 1,
+                                        w_ + tb * K, defer_heavy_, true, cs);
+                else
+                    fill_zero(parts_out, (long long) n * K * N, cs);
+#endif
+            } else {
+                const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
+                if (!fuse_rows) wait_flag_ge(m_flag_, ring, cs);
+                stamp(l, 23, grp);
+                if (fuse_rows)
+                    copy_rows_from_mapped_after(m_flag_, ring, parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
+                                                p_dst, p_counts + 1, cs);
+                else if (dec_batch)
+                    copy_rows_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
+                                          p_dst, p_counts + 1, cs);
+                else
+                    copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
+            }
             hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
                               native_moe_combine_enabled() && n <= 8 &&
                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
@@ -4092,8 +4104,13 @@ bool Verifier::defer_ok(int T, std::string* why) const {
     // (a tap copies layer l's output in post(l), before a deferred layer's CPU rows join it in pre(l+1))
     if (tap_on_) return no("the DFlash2 taps (--draft dflash2, STRATA_TAP_FILE)");
     if (ar_on()) return no("every expert of the stage is in VRAM: no CPU rows");
-    // (STRATA_VERIFY_DEVICE_HITS' layers take the CPU rows into their own combine, in post(l): not ported to deferral)
-    if (device_hits_active()) return no("STRATA_VERIFY_DEVICE_HITS");
+    // STRATA_VERIFY_DEV_HITS_DEFER=1 (opt-in): allow deferred CPU row overlap alongside on-device hit planning
+    // (default OFF keeps STRATA_VERIFY_DEVICE_HITS=1 byte-identical to prior releases).
+    static const bool dev_hits_defer = [] {
+        const char* v = std::getenv("STRATA_VERIFY_DEV_HITS_DEFER");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    if (device_hits_active() && !dev_hits_defer) return no("STRATA_VERIFY_DEVICE_HITS");
     // record_window's deferred(): not the stage's last layer, nor layer 0 under the PLE block
     const bool ple_layer0 = lb_ == 0 && ss_->ple.ready() && ple_stage();
     if (le_ - 1 - lb_ - (ple_layer0 ? 1 : 0) < 1) return no("no layer of the stage to defer");

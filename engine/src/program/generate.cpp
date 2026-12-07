@@ -18158,6 +18158,10 @@ int main(int argc, char** argv) {
                                 std::fprintf(stderr, "strata stage worker: adapt overlap: %lld windows took swaps still "
                                                      "landing, a layer waited %.2f ms in all so far\n",
                                              (long long) aov_flips, ver.ms_gate);
+                            if (const std::string pr = ver.profile_report(); !pr.empty()) {
+                                std::fprintf(stderr, "strata stage worker: verify profile:\n%s\n", pr.c_str());
+                                std::fflush(stderr);
+                            }
                             wk_wait0 = ver.ms_wait;
                             wk_pool0 = ver.ms_pool;
                             wk_host0 = ver.ms_host;
@@ -18274,6 +18278,10 @@ int main(int argc, char** argv) {
                 strata::net::StageParkStore<WkPark> park_store;
                 hs.reset = [&](const std::vector<int64_t>& keep, std::string& e) -> bool {
                     const WkBusy busy("stage worker reset");
+                    if (const std::string pr = ver.profile_report(); !pr.empty()) {
+                        std::fprintf(stderr, "strata stage worker: verify profile:\n%s\n", pr.c_str());
+                        std::fflush(stderr);
+                    }
                     if (stage_relay) {   // the next worker zeroes its session too (a broken link is made again)
                         const NextWorkerWait wait("stage worker: the next worker's reset");
                         if (!relay.wait(e) && next_link.connected()) return false;
