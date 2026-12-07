@@ -812,14 +812,22 @@ void widen_thread_affinity() {
     (void) sched_setaffinity(0, sizeof g_start_affinity, &g_start_affinity);
 #endif
 }
+bool verify_remote_opt_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_REMOTE_OPT");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
 }  // namespace
 
 // remote-stage, pipelined: one window's remote_run_ (send the rows to the worker, its rows back into hand_in_)
 struct Verifier::RemoteJob {
+    bool persistent = false;
     std::mutex mu;
     std::condition_variable cv;
     std::thread thr;
-    std::atomic<int> state{2};   // 2: idle; 0: running; 1: the rows are back; -1: failed (err)
+    std::atomic<int> state{0};   // 2: persistent idle; 0: running; 1: the rows are back; -1: failed (err)
     bool stop = false;
     bool has_work = false;
     int T = 0;
@@ -827,11 +835,13 @@ struct Verifier::RemoteJob {
     std::string err;
     int32_t tok[strata::kernels::kVerifyMaxT] = {};
     void shutdown() {
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            stop = true;
+        if (persistent) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+            }
+            cv.notify_one();
         }
-        cv.notify_one();
         if (thr.joinable()) thr.join();
     }
     ~RemoteJob() { shutdown(); }
@@ -851,8 +861,14 @@ Verifier::~Verifier() {
     // remote-stage, pipelined: a window still waiting for the worker (the engine ends after an error) - the link's
     // wait is ended and the job joined here, while the link (declared before the verifiers) still exists; never
     // detached, so it cannot touch the link or the job after they are gone
-    if (rjob_ != nullptr && rjob_->thr.joinable() && rjob_->state.load(std::memory_order_acquire) == 0 && remote_abort_)
-        remote_abort_();
+    if (rjob_ != nullptr && rjob_->thr.joinable() && remote_abort_) {
+        bool active = rjob_->state.load(std::memory_order_acquire) == 0;
+        if (rjob_->persistent) {
+            std::lock_guard<std::mutex> lk(rjob_->mu);
+            active = active || rjob_->has_work;
+        }
+        if (active) remote_abort_();
+    }
     delete rjob_;
     rjob_ = nullptr;
     if (cs_) cudaStreamSynchronize(cs_);
@@ -3567,29 +3583,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 note_prio_tail(sh_cs_, -1);
                 cudaEventRecord(ev_join_, sh_cs_);
             }
-            if (deferred(l)) {
-                if (heavy) wait_flag_ge(m_pflag_, ring, cs);
-                stamp(l, 23, grp);
-#if !defined(STRATA_GPU_METAL)
-                if (heavy)
-                    copy_rows_by_weight(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N, p_dst, p_counts + 1,
-                                        w_ + tb * K, defer_heavy_, true, cs);
-                else
-                    fill_zero(parts_out, (long long) n * K * N, cs);
-#endif
-            } else {
-                const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
-                if (!fuse_rows) wait_flag_ge(m_flag_, ring, cs);
-                stamp(l, 23, grp);
-                if (fuse_rows)
-                    copy_rows_from_mapped_after(m_flag_, ring, parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
-                                                p_dst, p_counts + 1, cs);
-                else if (dec_batch)
-                    copy_rows_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
-                                          p_dst, p_counts + 1, cs);
-                else
-                    copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
-            }
+            const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
+            if (!fuse_rows) wait_flag_ge(m_flag_, ring, cs);
+            stamp(l, 23, grp);
+            if (fuse_rows)
+                copy_rows_from_mapped_after(m_flag_, ring, parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
+                                            p_dst, p_counts + 1, cs);
+            else if (dec_batch)
+                copy_rows_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
+                                      p_dst, p_counts + 1, cs);
+            else
+                copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
             hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
                               native_moe_combine_enabled() && n <= 8 &&
                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
@@ -4117,13 +4121,7 @@ bool Verifier::defer_ok(int T, std::string* why) const {
     // (a tap copies layer l's output in post(l), before a deferred layer's CPU rows join it in pre(l+1))
     if (tap_on_) return no("the DFlash2 taps (--draft dflash2, STRATA_TAP_FILE)");
     if (ar_on()) return no("every expert of the stage is in VRAM: no CPU rows");
-    // STRATA_VERIFY_DEV_HITS_DEFER=1 (opt-in): allow deferred CPU row overlap alongside on-device hit planning
-    // (default OFF keeps STRATA_VERIFY_DEVICE_HITS=1 byte-identical to prior releases).
-    static const bool dev_hits_defer = [] {
-        const char* v = std::getenv("STRATA_VERIFY_DEV_HITS_DEFER");
-        return v != nullptr && v[0] == '1' && v[1] == '\0';
-    }();
-    if (device_hits_active() && !dev_hits_defer) return no("STRATA_VERIFY_DEVICE_HITS");
+    if (device_hits_active()) return no("STRATA_VERIFY_DEVICE_HITS");
     // record_window's deferred(): not the stage's last layer, nor layer 0 under the PLE block
     const bool ple_layer0 = lb_ == 0 && ss_->ple.ready() && ple_stage();
     if (le_ - 1 - lb_ - (ple_layer0 ? 1 : 0) < 1) return no("no layer of the stage to defer");
@@ -4514,10 +4512,19 @@ bool Verifier::capture_commit(std::string& err) {
 }
 
 void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
-    // Remote-stage head-only verifier (lb_ == le_ == n_layers): the captured head-only graph skips tok_/step_/pos_
-    // copies and runs no layer doorbells, so only host bookkeeping is needed.
-    if (is_remote_head_only()) {
+    // Opt-in STRATA_REMOTE_OPT=1 fast path for remote-stage head-only verifier (lb_ == le_ == n_layers):
+    // skips unused tok_/step_/pos_ host fills while still resetting host synchronization flags cleanly.
+    if (is_remote_head_only() && verify_remote_opt_on()) {
+        if (h_seq_ != nullptr) *(volatile uint32_t*) h_seq_ = 0;
+        if (h_flag_ != nullptr) *(volatile uint32_t*) h_flag_ = 0;
+        if (h_flagA_ != nullptr) *(volatile uint32_t*) h_flagA_ = 0;
+        if (h_flagB_ != nullptr) *(volatile uint32_t*) h_flagB_ = 0;
+        if (hflag_out_h_ != nullptr) *(volatile uint32_t*) hflag_out_h_ = 0;
+        if (herr_h_ != nullptr) *(volatile uint32_t*) herr_h_ = 0;
+        if (h_pflag_ != nullptr) *(volatile uint32_t*) h_pflag_ = 0;
         if (h_nf_ != nullptr) *(volatile uint32_t*) h_nf_ = 0;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        strata_store_fence();
         last_t_ = T;
         if (rs_on_ && T >= 1 && T <= 16) ++rs_win_[T];
         last_pos0_ = pos0;
@@ -7140,9 +7147,34 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     trace_ev("WINDOW (pipelined)", -1, -1, pos0 * 16 + T);
     ms_host += ms_since(t0);
     fl_sl_ = sl;
-    if (remote_run_) {   // remote-stage: persistent worker thread executes remote_run_ without per-window thread spawn/join
+    if (remote_run_) {   // remote-stage: opt-in STRATA_REMOTE_OPT=1 uses a persistent worker thread; default spawns per window
+        if (!verify_remote_opt_on()) {
+            delete rjob_;
+            rjob_ = new RemoteJob;
+            RemoteJob* j = rjob_;
+            for (int t = 0; t < T; ++t) j->tok[t] = tokens[t];
+            try {
+                j->thr = std::thread([this, j, T, pos0] {
+                    widen_thread_affinity();
+                    std::string e;
+                    const bool ok = remote_run_(T, j->tok, pos0, e);
+                    j->err = e;
+                    j->state.store(ok ? 1 : -1, std::memory_order_release);
+                });
+            } catch (const std::exception& ex) {
+                err = std::string("verify: the remote stage's thread: ") + ex.what();
+                return false;
+            }
+            rl_wait_ = true;
+            rl_commit_ = 0;
+            fl_active_ = true;
+            fl_since_ms_ = fl_flush_ms_ = fl_launch_ms_ = now_ms();
+            return true;
+        }
         if (rjob_ == nullptr) {
             rjob_ = new RemoteJob;
+            rjob_->persistent = true;
+            rjob_->state.store(2, std::memory_order_relaxed);
             RemoteJob* j = rjob_;
             try {
                 j->thr = std::thread([this, j] {
@@ -7179,7 +7211,9 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
         }
         RemoteJob* j = rjob_;
         {
-            std::lock_guard<std::mutex> lk(j->mu);
+            std::unique_lock<std::mutex> lk(j->mu);
+            // Defensive invariant wait: never overwrite an in-flight job if caller forgot remote_settle().
+            if (j->has_work) j->cv.wait(lk, [j] { return !j->has_work; });
             for (int t = 0; t < T; ++t) j->tok[t] = tokens[t];
             j->T = T;
             j->pos0 = pos0;
@@ -7233,11 +7267,16 @@ int Verifier::remote_poll(std::string& err) {
     const int s = j.state.load(std::memory_order_acquire);
     if (s == 0) return 0;   // (a lost worker: the link's own read timeout ends the job with an error)
     std::string jerr;
-    if (s < 0) {
-        std::lock_guard<std::mutex> lk(j.mu);
+    if (j.persistent) {
+        if (s < 0) {
+            std::lock_guard<std::mutex> lk(j.mu);
+            jerr = j.err;
+        }
+        j.state.store(2, std::memory_order_release);
+    } else {
+        if (j.thr.joinable()) j.thr.join();
         jerr = j.err;
     }
-    j.state.store(2, std::memory_order_release);
     if (s < 0) {   // the window is over (no graph ran): a drain after the error finds nothing in flight here
         rl_wait_ = false;
         rl_commit_ = 0;
@@ -7259,11 +7298,15 @@ int Verifier::remote_poll(std::string& err) {
 
 void Verifier::remote_settle() {
     if (!rl_wait_ || rjob_ == nullptr) return;
-    {
-        std::unique_lock<std::mutex> lk(rjob_->mu);
-        rjob_->cv.wait(lk, [this] { return !rjob_->has_work; });
+    if (rjob_->persistent) {
+        {
+            std::unique_lock<std::mutex> lk(rjob_->mu);
+            rjob_->cv.wait(lk, [this] { return !rjob_->has_work; });
+        }
+        rjob_->state.store(2, std::memory_order_release);
+    } else if (rjob_->thr.joinable()) {
+        rjob_->thr.join();
     }
-    rjob_->state.store(2, std::memory_order_release);
     rl_wait_ = false;
     rl_commit_ = 0;
     fl_active_ = false;

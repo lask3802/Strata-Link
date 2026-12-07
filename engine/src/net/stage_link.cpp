@@ -483,35 +483,65 @@ bool recv_all(sock_t fd, TlsSession& tls, std::vector<char>& rx, void* p, size_t
     return true;
 }
 
-// One message going out: small consecutive parts (header + tokens + first row slice) are coalesced into one TLS
-// seal/send up to `piece`, avoiding redundant TLS record headers and syscalls on decode windows while keeping
-// large payloads zero-copy past the first piece. Wire-identical TLS stream.
+bool remote_opt_on() {
+    const char* e = std::getenv("STRATA_REMOTE_OPT");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+}
+
+// One message going out: its parts sealed in turn (put), each piece sent once it is sealed, the rest at end().
+// With opt-in STRATA_REMOTE_OPT=1 (`coalesce == true`), small consecutive parts (header + tokens + first row slice)
+// are coalesced in a reusable thread-local buffer into one TLS seal/send up to `piece`, avoiding redundant TLS record
+// headers and syscalls on decode windows while keeping large payloads zero-copy past the first piece.
+// Logically identical TLS payload stream (fewer TLS record boundaries on small parts).
 class Sealer {
 public:
-    Sealer(sock_t fd, TlsSession& tls, std::vector<char>& tx) : fd_(fd), tls_(tls), tx_(tx) { tx_.clear(); }
+    Sealer(sock_t fd, TlsSession& tls, std::vector<char>& tx, bool coalesce = remote_opt_on())
+        : fd_(fd), tls_(tls), tx_(tx), coalesce_(coalesce) {
+        tx_.clear();
+        if (coalesce_) plain_buf_().clear();
+    }
     bool put(const void* p, size_t n, std::string& err) {
         const char* c = (const char*) p;
+        if (!coalesce_) {
+            while (n > 0) {
+                const size_t piece = sealed_ < kSmallBytes ? kPiece : kBigPiece;
+                const size_t k = std::min(n, piece);
+                if (!tls_.seal(c, k, tx_, err)) { err = "remote stage: send failed: " + err; return false; }
+                c += k;
+                n -= k;
+                sealed_ += k;
+                if (tx_.size() >= piece) {
+                    if (!send_all(fd_, tx_.data(), tx_.size(), err)) return false;
+                    tx_.clear();
+                }
+            }
+            return true;
+        }
+        std::vector<char>& plain = plain_buf_();
         while (n > 0) {
-            const size_t piece = (sealed_ + plain_.size()) < kSmallBytes ? kPiece : kBigPiece;
-            if (plain_.empty() && n >= piece) {
+            const size_t piece = (sealed_ + plain.size()) < kSmallBytes ? kPiece : kBigPiece;
+            if (plain.empty() && n >= piece) {
                 if (!seal_chunk_(c, piece, err)) return false;
                 c += piece;
                 n -= piece;
                 continue;
             }
-            const size_t room = piece - plain_.size();
+            const size_t room = piece - plain.size();
             const size_t k = std::min(n, room);
-            plain_.insert(plain_.end(), c, c + k);
+            plain.insert(plain.end(), c, c + k);
             c += k;
             n -= k;
-            if (plain_.size() >= piece) {
+            if (plain.size() >= piece) {
                 if (!flush_plain_(err)) return false;
             }
         }
         return true;
     }
     bool end(std::string& err) {
-        if (!plain_.empty() && !flush_plain_(err)) return false;
+        if (coalesce_) {
+            std::vector<char>& plain = plain_buf_();
+            if (!plain.empty() && !flush_plain_(err)) return false;
+        }
         if (tx_.empty()) return true;
         const bool ok = send_all(fd_, tx_.data(), tx_.size(), err);
         tx_.clear();
@@ -519,6 +549,10 @@ public:
     }
 
 private:
+    static std::vector<char>& plain_buf_() {
+        thread_local std::vector<char> buf;
+        return buf;
+    }
     bool seal_chunk_(const char* data, size_t k, std::string& err) {
         if (!tls_.seal(data, k, tx_, err)) { err = "remote stage: send failed: " + err; return false; }
         sealed_ += k;
@@ -530,14 +564,15 @@ private:
         return true;
     }
     bool flush_plain_(std::string& err) {
-        const bool ok = seal_chunk_(plain_.data(), plain_.size(), err);
-        plain_.clear();
+        std::vector<char>& plain = plain_buf_();
+        const bool ok = seal_chunk_(plain.data(), plain.size(), err);
+        plain.clear();
         return ok;
     }
     sock_t fd_;
     TlsSession& tls_;
     std::vector<char>& tx_;
-    std::vector<char> plain_;
+    bool coalesce_ = false;
     size_t sealed_ = 0;
 };
 
@@ -1505,13 +1540,21 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
         const sock_t fd = link.fd;
 
         // ---- the receiving thread: whole messages into a queue, a prompt chunk's rows straight into a free pf_in
-        std::mutex mu;
-        std::condition_variable cv;
+        // Shared state for slot/run busy synchronization: heap-allocated via shared_ptr so async GPU host callbacks
+        // (`prefill_with_release`) cannot UAF even if a sticky CUDA error unwinds serve_stage early.
+        struct SlotSync {
+            std::mutex mu;
+            std::condition_variable cv;
+            bool slot_busy[2] = {false, false};
+            bool run_busy = false;
+        };
+        auto sync = std::make_shared<SlotSync>();
+        std::mutex& mu = sync->mu;
+        std::condition_variable& cv = sync->cv;
         std::deque<Inbox> q;
         if (have_first) q.push_back(std::move(first));   // (read with its connection: the reader starts after it)
         first = Inbox();
-        bool slot_busy[2] = {false, false};
-        bool run_busy = false;
+        const bool ropt = remote_opt_on();
         std::atomic<bool> quit{false};
         std::atomic<bool> reading{false};   // a message's header is in, the rest not yet queued
         bool admitted = false;              // (under mu) the serving thread took this connection's hello: read on
@@ -1585,12 +1628,12 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                         } else {
                             in.tok32.resize((size_t) T);
                             float* dst_rows = nullptr;
-                            if (buf.run_in != nullptr) {
+                            if (ropt && buf.run_in != nullptr) {
                                 {
                                     std::unique_lock<std::mutex> lk(mu);
-                                    cv.wait(lk, [&] { return !run_busy || quit.load(); });
+                                    cv.wait(lk, [&] { return !sync->run_busy || quit.load(); });
                                     if (quit.load()) break;
-                                    run_busy = true;
+                                    sync->run_busy = true;
                                 }
                                 in.run_direct = true;
                                 dst_rows = buf.run_in;
@@ -1616,10 +1659,10 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                         } else {
                             {   // a free buffer: the serving thread releases one when it has read that chunk
                                 std::unique_lock<std::mutex> lk(mu);
-                                cv.wait(lk, [&] { return !slot_busy[0] || !slot_busy[1] || quit.load(); });
+                                cv.wait(lk, [&] { return !sync->slot_busy[0] || !sync->slot_busy[1] || quit.load(); });
                                 if (quit.load()) break;
-                                in.slot = !slot_busy[0] ? 0 : 1;
-                                slot_busy[in.slot] = true;
+                                in.slot = !sync->slot_busy[0] ? 0 : 1;
+                                sync->slot_busy[in.slot] = true;
                             }
                             // (fp32 straight into the free buffer; another format a slice at a time, converted into it)
                             in.tok64.resize((size_t) T);
@@ -1853,8 +1896,8 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                 if (in.slot < 0 && !in.run_direct) return;
                 {
                     std::lock_guard<std::mutex> lk(mu);
-                    if (in.slot >= 0) slot_busy[in.slot] = false;
-                    if (in.run_direct) run_busy = false;
+                    if (in.slot >= 0) sync->slot_busy[in.slot] = false;
+                    if (in.run_direct) sync->run_busy = false;
                 }
                 in.slot = -1;
                 in.run_direct = false;
@@ -1978,13 +2021,13 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                 else if (h.prefill_with_release) {
                     const int pf_slot = in.slot;
                     auto done = std::make_shared<std::atomic<bool>>(false);
-                    auto rel_early = [&mu, &cv, &slot_busy, pf_slot, done]() {
+                    auto rel_early = [sync, pf_slot, done]() {
                         if (pf_slot < 0 || done->exchange(true, std::memory_order_acq_rel)) return;
                         {
-                            std::lock_guard<std::mutex> lk(mu);
-                            slot_busy[pf_slot] = false;
+                            std::lock_guard<std::mutex> lk(sync->mu);
+                            sync->slot_busy[pf_slot] = false;
                         }
-                        cv.notify_all();
+                        sync->cv.notify_all();
                     };
                     ok = h.prefill_with_release(in.tok64.data(), T, in.h.b, in.h.c & 0xff, skip, buf.pf_in[in.slot],
                                                 out, rel_early, e);

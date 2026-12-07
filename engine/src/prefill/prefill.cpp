@@ -8207,11 +8207,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
 #endif
         if (next_ != nullptr || remote_send) {
+            static const bool pf_remote_opt = [] {
+                const char* v = std::getenv("STRATA_REMOTE_OPT");
+                return v != nullptr && v[0] == '1' && v[1] == '\0';
+            }();
             // The current hand-off slot `h = m.hand[hand_buf_]` was used two chunks ago (distinct from `send_run_`,
-            // which is currently sending `m.hand[hand_buf_ ^ 1]`). Perform this chunk's D2H copy FIRST so it overlaps
-            // with the previous chunk's network send, then join `send_run_` before launching the new send.
+            // which is currently sending `m.hand[hand_buf_ ^ 1]`). With opt-in STRATA_REMOTE_OPT=1, perform this
+            // chunk's D2H copy first so it overlaps with the previous chunk's network send, then join `send_run_`.
+            // Default (unset): join `send_run_` before D2H, identical to main.
             float* h = m.hand[hand_buf_];
             const auto t_layers = Clock::now();
+            if (!pf_remote_opt && remote_send && send_run_.valid()) {
+                const SendWait wait(send_allow_s_);
+                if (!send_run_.get()) { err = send_err_; return false; }
+            }
+            const auto t_sent_pre = Clock::now();
             // (0 with remote_send: a remote stage's prompt path has no local next stage, and only that one makes the
             // pieces' events - so the remote send below always reads a hand-off the host has waited for)
             const int hp = m.hand_pieces;
@@ -8261,7 +8271,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 return false;
             }
             const auto t_d2h_done = Clock::now();
-            if (remote_send && send_run_.valid()) {
+            if (pf_remote_opt && remote_send && send_run_.valid()) {
                 const SendWait wait(send_allow_s_);
                 if (!send_run_.get()) { err = send_err_; return false; }
             }
@@ -8272,8 +8282,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 std::fprintf(stderr, "strata prefill: layers %lld-%lld, chunk T=%lld at %lld: own %.0f ms, waited %.0f ms "
                                      "for the previous send\n",
                              (long long) stage_lb_, (long long) stage_le_ - 1, (long long) T, (long long) p0,
-                             std::chrono::duration<double, std::milli>(t_d2h_done - tsetup).count(),
-                             std::chrono::duration<double, std::milli>(t_sent - t_d2h_done).count());
+                             std::chrono::duration<double, std::milli>((pf_remote_opt ? t_d2h_done : t_layers) - tsetup).count(),
+                             std::chrono::duration<double, std::milli>(pf_remote_opt ? (t_sent - t_d2h_done) : (t_sent_pre - t_layers)).count());
 #ifdef STRATA_WITH_LOOP
 #if defined(STRATA_HAVE_DFLASH2)
             // this stage's DFlash2 prompt taps: the landing waits for every tapping stage's rows (a looped adapter only:

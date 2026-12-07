@@ -2822,8 +2822,25 @@ int main(int argc, char** argv) {
         }
         wkqr.stop();
 
-        // 20c. Zero-copy Run (back-to-back T=1,2,4 across coalesced Sealer) & prefill_with_release early slot release
+        // 20c. Opt-in STRATA_REMOTE_OPT=1: Zero-copy Run (back-to-back T=1,4,5,8 across coalesced Sealer) &
+        // prefill_with_release early slot release (default tests 1..20b keep STRATA_REMOTE_OPT unset).
         {
+            struct ScopedRemoteOpt {
+                ScopedRemoteOpt() {
+#if defined(_WIN32)
+                    _putenv_s("STRATA_REMOTE_OPT", "1");
+#else
+                    setenv("STRATA_REMOTE_OPT", "1", 1);
+#endif
+                }
+                ~ScopedRemoteOpt() {
+#if defined(_WIN32)
+                    _putenv_s("STRATA_REMOTE_OPT", "");
+#else
+                    unsetenv("STRATA_REMOTE_OPT");
+#endif
+                }
+            } enable_remote_opt;
             std::atomic<int> early_releases{0};
             std::vector<float> z_rin((size_t) (8 * kQ4D), 0.0f), z_rout((size_t) (8 * kQ4D), 0.0f);
             std::vector<float> z_pfin0((size_t) (kQ4Chunk * kQ4PfD), 0.0f), z_pfin1((size_t) (kQ4Chunk * kQ4PfD), 0.0f);
