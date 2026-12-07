@@ -779,9 +779,14 @@ its listening port open while switching between a remote-stage profile (`dual`) 
   - If the remote stage is lost **mid-stream (after >= 1 token has already been emitted)**, the in-flight request ends
     with an error event (never duplicating already-emitted tokens) and schedules failover so the **next** request runs
     on `"single"` instead of repeatedly failing on a dead worker.
+  - When `auto_failover` is enabled on a non-fallback topology (such as `dual`), `ensure_loaded()` and `POST /topology`
+    attempt **1** start try (`tries=1`) instead of 3 before failing over or rolling back, trading lower tolerance for a
+    single transient startup error for fast recovery (~10 s instead of ~90 s); `stage_yield_watchdog.py` later promotes
+    the server back to `dual` once the worker GPU is idle for `cooldown_s`.
 - **Co-tenant watchdog (`terminal/tools/stage_yield_watchdog.py`)**: polls `stage_node.py`'s `GET /gpu` (mutual TLS)
-  and `GET /topology` on every tick. When non-worker VRAM or SM exceeds thresholds, it stops the worker immediately
-  (`POST /stop`) so the co-tenant gets VRAM back without OOM, switches the server to `single` (retrying on `409`), and
+  and `GET /topology` on every tick. When non-worker VRAM or SM exceeds thresholds (including while already in `single`
+  mode after a server-side auto-failover, via idempotent `POST /stop {"force": true}`), it stops any surviving worker
+  immediately so the co-tenant gets VRAM back without OOM, switches the server to `single` (retrying on `409`), and
   after a configurable idle cooldown re-probes the GPU right after starting the worker before promoting back to `dual`
   (with backoff on `409` or failure).
 

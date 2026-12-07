@@ -345,6 +345,28 @@ class StageYieldWatchdogTests(unittest.TestCase):
         self.assertEqual(w.stop(7843), [7843])
         self.assertEqual(p_grace.actions[0], "terminate")
 
+    def test_r2_1_single_mode_busy_stops_surviving_worker(self):
+        """R2-1: If the server auto-failed over to single while the remote worker is still alive on GPU,
+        seeing co-tenant activity in single mode must still call stop_worker() so the co-tenant cannot OOM."""
+        cfg = wd.WatchdogConfig(baseline_vram_mib=1450, vram_spike_mib=200, sm_threshold_pct=1, cooldown_s=60.0)
+        state = wd.WatchdogState(mode="dual")
+        events = []
+        snap_busy = {"other_vram_mib": 2100, "other_sm_pct": 35, "gpus": [{"free_mib": 400}]}
+
+        # Server already auto-failed over to single on its own while worker is still running; Halpas wakes up.
+        act = wd.step_once(
+            state, cfg, 10.0,
+            probe_gpu=lambda: snap_busy,
+            stop_worker=lambda: events.append("stop_worker"),
+            start_worker=lambda: True,
+            set_topology=lambda m, reason="", wait_s=0.0: (events.append(("topology", m)), 200)[1],
+            get_topology=lambda: (200, {"mode": "single"}),
+        )
+        self.assertEqual(act, "none")
+        self.assertEqual(state.mode, "single")
+        self.assertIsNone(state.idle_since)
+        self.assertEqual(events, ["stop_worker"])
+
 
 if __name__ == "__main__":
     unittest.main()

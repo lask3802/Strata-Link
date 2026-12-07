@@ -125,6 +125,11 @@ def step_once(state: WatchdogState, cfg: WatchdogConfig, now: float, *,
     # Currently in single mode (yielded or server auto-failed-over)
     if busy:
         state.idle_since = None
+        if not cfg.dry_run:
+            # R2-1: If the server auto-failed over to single on its own (e.g. transient link drop or tries=1 restart
+            # failure) while the remote worker is still holding GPU VRAM, stop_worker() is idempotent and guarantees
+            # the co-tenant cannot hit OOM.
+            stop_worker()
         return "none"
     if state.idle_since is None:
         state.idle_since = now
