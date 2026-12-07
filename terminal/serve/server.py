@@ -4815,6 +4815,31 @@ def topology_profiles_setting(value):
             "failover_target": failover_target}
 
 
+def apply_topology_startup_config(cfg: dict) -> tuple[dict, dict | None]:
+    """If `cfg` declares opt-in `topology_profiles`, resolve its `default` profile into the effective startup config
+    (args, env, optional exe) so startup runs through the exact same config pipeline and works even when top-level
+    `args`/`env` are omitted. Returns (effective_cfg, validated_topology_profiles_or_None)."""
+    if not isinstance(cfg, dict):
+        return cfg, None
+    tp = topology_profiles_setting(cfg.get("topology_profiles"))
+    if not tp:
+        return cfg, None
+    prof = tp["profiles"][tp["default"]]
+    out = dict(cfg)
+    out["args"] = list(prof["args"])
+    if prof.get("exe"):
+        out["exe"] = prof["exe"]
+    merged_env = dict(cfg.get("env") or {})
+    for pname, pspec in tp["profiles"].items():
+        if pname != tp["default"]:
+            for k in pspec.get("env", ()):
+                if k not in (prof.get("env") or {}):
+                    merged_env.pop(k, None)
+    merged_env.update(prof.get("env") or {})
+    out["env"] = merged_env
+    return out, tp
+
+
 def model_control_setting(value):
     """The config's "model_control" (opt-in, the Monitor's model card):
         {"this": ID, "models": [{"id": ID, "label": TEXT}, ...], "switch": [ARG, ...], "log": PATH}
@@ -4982,6 +5007,9 @@ class Service:
         self.topology_changed_at = None
         self.topology_failovers = 0
         self.topology_base_env = None
+        self.topology_cfg = None
+        self.topology_extra_args = []
+        self._pending_failover_reason = None
         self.vram_reserve = None                         # #533: the last POST /v1/vram reserve (None: the start's)
         self.vram_reserve_asked = False                  # a POST /v1/vram was made (vram_reserve None is then asked)
         self.vision_held = False                         # an elastic encoder holds VRAM the expert cache gave it
@@ -6211,39 +6239,91 @@ class Service:
         target = tp.get("failover_target", "single")
         return bool(target) and target in tp["profiles"] and self.topology_mode != target
 
+    def _build_topology_spawn(self, target: str, exe0, cwd0, log0, env0, rest0):
+        """Build the spawn tuple for `target` profile using the same engine_args() / env isolation pipeline as startup."""
+        tp = self.topology_profiles
+        prof = tp["profiles"][target]
+        exe = prof.get("exe") or exe0
+        base_env = dict(self.topology_base_env) if self.topology_base_env is not None else dict(env0 or os.environ)
+        for pname, pspec in tp["profiles"].items():
+            if pname != target:
+                for k in pspec.get("env", ()):
+                    if k not in (prof.get("env") or {}):
+                        base_env.pop(k, None)
+        base_env.update(prof.get("env") or {})
+        if isinstance(self.topology_cfg, dict):
+            prof_cfg = dict(self.topology_cfg)
+            prof_cfg["exe"] = exe
+            prof_cfg["args"] = list(prof["args"])
+            prof_cfg["env"] = dict(prof.get("env") or {})
+            args = list(engine_args(prof_cfg, exe, announce=False)) + list(self.topology_extra_args or [])
+        else:
+            args = list(prof["args"])
+            if self.vision is not None and "--vision" not in args:
+                args.append("--vision")
+        return (exe, args, cwd0, log0, base_env, *rest0)
+
     def _apply_topology_profile_locked(self, target: str, reason: str | None = None,
                                        reload_engine: bool = True) -> None:
-        """Caller holds self.fifo. Reconfigures engine spawn to `target` profile and reloads without closing HTTP."""
+        """Caller holds self.fifo. Reconfigures engine spawn to `target` profile and reloads without closing HTTP.
+        On restart failure, rolls back `engine.spawn` to the previous healthy profile (or failover_target) so the
+        server never enters a split-brain state."""
         tp = self.topology_profiles
         prof = tp["profiles"][target]
         prev = self.topology_mode
         if hasattr(self.engine, "apply_topology_profile"):
-            self.engine.apply_topology_profile(target, prof, reload_engine=reload_engine)
+            try:
+                self.engine.apply_topology_profile(target, prof, reload_engine=reload_engine)
+            except Exception:
+                if prev and prev != target and prev in tp["profiles"]:
+                    try:
+                        self.engine.apply_topology_profile(prev, tp["profiles"][prev], reload_engine=True)
+                    except Exception as rb_err:
+                        print(f"[strata] topology rollback to {prev!r} also failed: {rb_err}", flush=True)
+                raise
         elif hasattr(self.engine, "spawn") and isinstance(self.engine.spawn, tuple) and len(self.engine.spawn) >= 5:
+            prev_spawn = self.engine.spawn
             was_loaded = self.loaded()
+            exe0, _args0, cwd0, log0, env0, *rest0 = prev_spawn
+            new_spawn = self._build_topology_spawn(target, exe0, cwd0, log0, env0, rest0)
             if hasattr(self.engine, "unload"):
                 self.engine.unload()
-            exe0, _args0, cwd0, log0, env0, *rest0 = self.engine.spawn
-            exe = prof.get("exe") or exe0
-            base_env = dict(self.topology_base_env) if self.topology_base_env is not None else dict(env0 or os.environ)
-            # Remove any profile-specific overrides declared by other profiles before applying target env.
-            for pname, pspec in tp["profiles"].items():
-                if pname != target:
-                    for k in pspec.get("env", ()):
-                        if k not in (prof.get("env") or {}):
-                            base_env.pop(k, None)
-            base_env.update(prof.get("env") or {})
-            args = list(prof["args"])
-            if self.vision is not None and "--vision" not in args:
-                args.append("--vision")
-            self.engine.spawn = (exe, args, cwd0, log0, base_env, *rest0)
+            self.engine.spawn = new_spawn
             if reload_engine or was_loaded:
-                self.engine.restart()
+                try:
+                    self.engine.restart()
+                except Exception as exc:
+                    # Roll back spawn immediately so the server never stays with a broken target spawn while
+                    # reporting the previous mode (RF-1 split-brain prevention).
+                    self.engine.spawn = prev_spawn
+                    recovered = False
+                    if was_loaded:
+                        try:
+                            self.engine.restart()
+                            recovered = True
+                        except Exception as rb_err:
+                            print(f"[strata] topology rollback reload of {prev!r} failed: {rb_err}", flush=True)
+                    if not recovered:
+                        ft = tp.get("failover_target", "single")
+                        if ft and ft in tp["profiles"] and ft not in (target, prev):
+                            try:
+                                ft_spawn = self._build_topology_spawn(ft, exe0, cwd0, log0, env0, rest0)
+                                self.engine.spawn = ft_spawn
+                                self.engine.restart()
+                                self.topology_mode = ft
+                                self.topology_reason = f"rollback_failover: {exc}"
+                                self.topology_changed_at = time.time()
+                                print(f"[strata] topology rolled back to fallback {ft!r} after failed switch to {target!r}", flush=True)
+                            except Exception as fb_err:
+                                self.engine.spawn = prev_spawn
+                                print(f"[strata] topology fallback to {ft!r} also failed: {fb_err}", flush=True)
+                    raise
         else:
             raise RuntimeError("engine does not support in-process topology hot-swap")
         self.topology_mode = target
         self.topology_reason = reason
         self.topology_changed_at = time.time()
+        self._pending_failover_reason = None
         print(f"[strata] topology switched: {prev} -> {target}"
               + (f" ({reason})" if reason else ""), flush=True)
 
@@ -6255,6 +6335,8 @@ class Service:
             return 404, {"error": {"message": "topology hot-swap is off (no \"topology_profiles\" in the run config)"}}
         if not isinstance(target, str) or target not in tp["profiles"]:
             return 404, {"error": {"message": f"unknown topology profile {target!r}"}}
+        if reason is not None and not isinstance(reason, str):
+            return 400, {"error": {"message": "reason must be a string"}}
         try:
             timeout = max(0.0, float(wait_s or 0.0))
         except (TypeError, ValueError):
@@ -7365,8 +7447,30 @@ class Service:
                     # main that said `ERR remote stage...` is on its way out: its end is waited for first
                     if hasattr(self.engine, "settle_stage_exit"):
                         self.engine.settle_stage_exit()
+                    # RF-2: Consume pending failover scheduled after a mid-stream RemoteStageLost, or automatically
+                    # fail over to `failover_target` if ensure_loaded() fails with EngineDied while on a non-fallback
+                    # topology (e.g. dual engine died between requests and worker is unreachable).
+                    if not par and self._pending_failover_reason is not None and self.can_failover_single():
+                        fo_reason = self._pending_failover_reason
+                        self._pending_failover_reason = None
+                        target = (self.topology_profiles or {}).get("failover_target", "single")
+                        print(f"[strata] executing pending failover to topology {target!r} ({fo_reason})", flush=True)
+                        self.topology_failovers += 1
+                        self._apply_topology_profile_locked(target, reason=f"auto_failover: {fo_reason}",
+                                                            reload_engine=True)
                     if not par:
-                        self.ensure_loaded()
+                        try:
+                            self.ensure_loaded()
+                        except EngineDied as e:
+                            if self.can_failover_single():
+                                target = (self.topology_profiles or {}).get("failover_target", "single")
+                                print(f"[strata] engine restart failed in topology {self.topology_mode!r} ({e}); "
+                                      f"failing over in-process to {target!r}", flush=True)
+                                self.topology_failovers += 1
+                                self._apply_topology_profile_locked(target, reason=f"auto_failover: {e}",
+                                                                    reload_engine=True)
+                            else:
+                                raise
                     elif not (self.loaded() and not self._vision_down()):
                         with self._inference_fifo(deadline, cancel):
                             self.ensure_loaded()
@@ -7528,6 +7632,11 @@ class Service:
                                 stage_failover_tried = True
                                 remote_failover = str(e)
                             else:
+                                if not par and self.can_failover_single():
+                                    self._pending_failover_reason = str(e)
+                                    target = (self.topology_profiles or {}).get("failover_target", "single")
+                                    print(f"[strata] remote stage lost mid-stream ({e}); scheduling failover to "
+                                          f"topology {target!r} for the next request", flush=True)
                                 finish = "error"
                                 print(f"[strata] the engine reported an error: {e}", flush=True)
                                 raise
@@ -7560,8 +7669,13 @@ class Service:
                             print(f"[strata] remote stage lost before first token ({remote_failover}); failing over "
                                   f"in-process to topology {target!r} and retrying", flush=True)
                             self.topology_failovers += 1
-                            self._apply_topology_profile_locked(target, reason=f"auto_failover: {remote_failover}",
-                                                                reload_engine=True)
+                            try:
+                                self._apply_topology_profile_locked(target, reason=f"auto_failover: {remote_failover}",
+                                                                    reload_engine=True)
+                            except Exception as fo_err:
+                                finish = "error"
+                                print(f"[strata] automatic failover to {target!r} failed: {fo_err}", flush=True)
+                                raise RemoteStageLost(f"remote stage lost ({remote_failover}); failover to {target} failed: {fo_err}") from fo_err
                             yield "ping", None
                             continue
                         if nonfinite and not cancel.is_set():
@@ -10924,10 +11038,16 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if blocked:
             ap.error("--offline cannot be strict for this profile: " + "; ".join(blocked))
     lazy = False
+    startup_topology = None
+    topology_extra_args = []
     if a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
         cfg = apply_vision_defaults(with_component_engine(cfg))
+        try:
+            cfg, startup_topology = apply_topology_startup_config(cfg)
+        except (TypeError, ValueError) as e:
+            raise SystemExit(f"[strata] config: {e}")
         exe = engine_exe_path(cfg)                      # once: the engine check below and every start use this path
         vision = None
         # The engine's own environment. It carries the offline policy too: an engine that fetched a
@@ -10996,6 +11116,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         except split_mod.SplitConfigError as e:
             raise SystemExit(f"[strata] config {e}")
         extra_args = [*(effort_end or []), *loop_think]
+        topology_extra_args = list(extra_args)
         if groups:
             engine = start_replicas(cfg, groups, exe, extra_args, lazy, offline=a.offline)
         elif split:
@@ -11194,11 +11315,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     try:
         svc.after_unload = after_unload_setting(cfg.get("after_unload"))
         svc.model_control = model_control_setting(cfg.get("model_control"))
-        svc.topology_profiles = topology_profiles_setting(cfg.get("topology_profiles"))
+        svc.topology_profiles = startup_topology if startup_topology is not None else topology_profiles_setting(cfg.get("topology_profiles"))
     except (TypeError, ValueError) as e:
         raise SystemExit(f"[strata] config: {e}")
     if svc.topology_profiles:
         svc.topology_mode = svc.topology_profiles["default"]
+        svc.topology_cfg = dict(cfg)
+        svc.topology_extra_args = list(topology_extra_args)
         if hasattr(engine, "spawn") and isinstance(engine.spawn, tuple) and len(engine.spawn) >= 5:
             base = dict(engine.spawn[4] or os.environ)
             for pspec in svc.topology_profiles["profiles"].values():

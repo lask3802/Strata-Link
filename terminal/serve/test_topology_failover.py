@@ -81,7 +81,7 @@ def _make_service(engine):
         "default": "dual",
         "auto_failover": True,
         "profiles": {
-            "dual": {"args": ["--layer-split", "16", "--remote-stage", "10.10.10.2:7842"],
+            "dual": {"args": ["--layer-split", "16", "--remote-stage", "192.0.2.2:7842"],
                      "env": {"STRATA_REMOTE_ROWS": "bf16"}},
             "single": {"args": ["--expert-cache", "auto"], "env": {}},
         },
@@ -215,6 +215,167 @@ class TopologyHotSwapTests(unittest.TestCase):
         env_dual = eng.spawn[4]
         self.assertEqual(env_dual.get("STRATA_VERIFY_DEVICE_HITS"), "1")
         self.assertNotIn("STRATA_HOST_NICE", env_dual)
+
+    def test_rf1_switch_failure_rolls_back_spawn_and_reloads_single(self):
+        """RF-1: If POST /topology dual fails during restart(), spawn must roll back to single (no split-brain)."""
+        class FailingDualSpawnEngine:
+            def __init__(self):
+                self.max_context = 131072
+                self.single_spawn = ("/bin/strata", ["--expert-cache", "auto"], ".", None, {"PATH": "/usr/bin"})
+                self.spawn = self.single_spawn
+                self.is_loaded = True
+                self.restarts = []
+
+            def alive(self):
+                return self.is_loaded
+
+            def loaded(self):
+                return self.is_loaded
+
+            def unload(self):
+                self.is_loaded = False
+
+            def restart(self):
+                self.restarts.append(list(self.spawn[1]))
+                if "--remote-stage" in self.spawn[1]:
+                    self.is_loaded = False
+                    raise srv.EngineDied("cannot connect to remote stage")
+                self.is_loaded = True
+
+        eng = FailingDualSpawnEngine()
+        svc = _make_service(eng)
+        svc.topology_mode = "single"
+        svc.topology_base_env = {"PATH": "/usr/bin"}
+
+        code, body = svc.switch_topology("dual", reason="halpas_idle")
+        self.assertEqual(code, 500)
+        # Must roll back to healthy single spawn, NOT leave broken dual spawn in self.engine.spawn!
+        self.assertEqual(svc.topology_mode, "single")
+        self.assertNotIn("--remote-stage", eng.spawn[1])
+        self.assertTrue(eng.loaded())
+
+    def test_rf2_midstream_remote_stage_lost_fails_over_on_next_request(self):
+        """RF-2: After mid-stream (n>0) RemoteStageLost, next request must auto-failover to single, not 503 EngineDied."""
+        class MidStreamDieEngine(TopologyMockEngine):
+            def __init__(self):
+                super().__init__(fail_after_first=True)
+                self.died_after_stream = False
+
+            def alive(self):
+                return self.loaded_flag
+
+            def restart(self, tries=3):
+                if self.mode == "dual":
+                    raise srv.EngineDied("remote stage unreachable")
+                self.loaded_flag = True
+
+            def generate(self, prompt, max_new, sampling=None, cancel=None, embeddings=None):
+                self.calls.append(self.mode)
+                if self.mode == "dual" and self.fail_after_first:
+                    self.fail_after_first = False
+                    yield 9
+                    yield 10
+                    self.loaded_flag = False   # mimics main strata exiting after ERR remote stage
+                    raise srv.RemoteStageLost("remote stage: the peer closed the connection")
+                toks = [9, 10, 11, 13, 2] if self.mode == "single" else [9, 10, 12, 13, 2]
+                for t in toks:
+                    yield t
+                self.last = {"generated": len(toks) - 1, "prompt_tokens": len(prompt),
+                             "prompt_ms": 1.0, "decode_ms": 10.0, "finish": "stop"}
+
+        eng = MidStreamDieEngine()
+        svc = _make_service(eng)
+        # Request 1: fails mid-stream after emitting "Hello" (must NOT duplicate tokens)
+        emitted = []
+        with self.assertRaises(srv.RemoteStageLost):
+            for kind, ev in svc.run([1, 3, 4], True, None, 16, {}, threading.Event()):
+                if kind == "event" and ev.kind == "content":
+                    emitted.append(ev.text)
+        self.assertEqual("".join(emitted), "Hello")
+
+        # Request 2: must auto-failover to single and succeed (NOT raise EngineDied 503!)
+        evs2 = list(svc.run([1, 3, 4], True, None, 16, {}, threading.Event()))
+        content2 = "".join(ev.text for kind, ev in evs2 if kind == "event" and ev.kind == "content")
+        self.assertEqual(content2, "Hello single world")
+        self.assertEqual(svc.topology_mode, "single")
+        self.assertEqual(svc.topology_failovers, 1)
+
+    def test_rf2_ensure_loaded_engine_died_fails_over_to_single(self):
+        """RF-2b: If dual engine died between requests so ensure_loaded() raises EngineDied, failover to single."""
+        class DeadDualEngine(TopologyMockEngine):
+            def __init__(self):
+                super().__init__()
+                self.loaded_flag = False
+
+            def restart(self, tries=3):
+                if self.mode == "dual":
+                    raise srv.EngineDied("remote stage connection refused")
+                self.loaded_flag = True
+
+        eng = DeadDualEngine()
+        svc = _make_service(eng)
+        evs = list(svc.run([1, 3, 4], True, None, 16, {}, threading.Event()))
+        content = "".join(ev.text for kind, ev in evs if kind == "event" and ev.kind == "content")
+        self.assertEqual(content, "Hello single world")
+        self.assertEqual(svc.topology_mode, "single")
+        self.assertEqual(svc.topology_failovers, 1)
+
+    def test_rf3_startup_applies_default_topology_profile_and_hotswap_uses_engine_args(self):
+        """RF-3: Config with only topology_profiles resolves default args/env at startup; hot-swap runs engine_args."""
+        from unittest import mock
+        from serve import qwen4_kind as Q4K
+
+        cfg = {
+            "exe": "/opt/strata/bin/strata",
+            "arch": "qwen4exp_q4_lite",
+            "model_name": "qwen4-35b-a3b-abl",
+            "vision": {"exe": "/opt/strata/bin/strata-vision", "mmproj": "/m/mmproj.gguf"},
+            "topology_profiles": {
+                "default": "dual",
+                "auto_failover": True,
+                "profiles": {
+                    "dual": {
+                        "args": ["--pack", "/m/pack", "--native", "/m/qwen4.gguf", "--layer-split", "16"],
+                        "env": {"STRATA_REMOTE_ROWS": "bf16"},
+                    },
+                    "single": {
+                        "args": ["--pack", "/m/pack", "--native", "/m/qwen4.gguf"],
+                        "env": {"STRATA_HOST_NICE": "-10"},
+                    },
+                },
+            },
+        }
+        merged, tp = srv.apply_topology_startup_config(cfg)
+        self.assertIsNotNone(tp)
+        self.assertEqual(merged["args"], ["--pack", "/m/pack", "--native", "/m/qwen4.gguf", "--layer-split", "16"])
+        self.assertEqual(merged["env"].get("STRATA_REMOTE_ROWS"), "bf16")
+        self.assertNotIn("STRATA_HOST_NICE", merged["env"])
+
+        # Hot-swap must pass through engine_args (e.g. respecting images=0 probe instead of blindly appending --vision)
+        class SpawnRecEngine:
+            def __init__(self):
+                self.spawn = ("/opt/strata/bin/strata", list(merged["args"]), ".", None, {"PATH": "/usr/bin"})
+                self.is_loaded = True
+            def loaded(self): return self.is_loaded
+            def unload(self): self.is_loaded = False
+            def restart(self): self.is_loaded = True
+
+        eng = SpawnRecEngine()
+        svc = srv.Service(eng, FakeTok(), FakeTemplate(), model_name="qwen4-35b-a3b-abl", vision=object())
+        svc.topology_profiles = tp
+        svc.topology_mode = "dual"
+        svc.topology_cfg = merged
+        svc.topology_base_env = {"PATH": "/usr/bin"}
+        with mock.patch.object(Q4K, "probe", return_value={"arch": "qwen4", "images": "0"}):
+            code, _ = svc.switch_topology("single", reason="halpas_active")
+        self.assertEqual(code, 200)
+        self.assertNotIn("--vision", eng.spawn[1])
+
+    def test_reason_type_validation(self):
+        eng = TopologyMockEngine()
+        svc = _make_service(eng)
+        code, _ = svc.switch_topology("single", reason=12345)
+        self.assertEqual(code, 400)
 
 
 if __name__ == "__main__":
