@@ -215,17 +215,27 @@ def main(argv: list[str] | None = None) -> int:
     import stage_node  # noqa: E402
 
     ctx = stage_node.tls_context(Path(a.tls_dir), server=False)
+    opener = stage_node.https_opener(ctx)
+    node_base = stage_node.agent_url(a.node_url).rstrip("/")
     api_key = Path(a.api_key_file).read_text(encoding="utf-8").strip() if a.api_key_file else os.environ.get("STRATA_API_KEY", "")
     start_body = json.loads(Path(a.worker_start_json).read_text(encoding="utf-8")) if a.worker_start_json else {"port": a.worker_port}
 
+    def _node_json(path: str, *, body: dict | None = None, timeout: float = 15.0) -> dict:
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        headers = {"Content-Type": "application/json"} if data is not None else {}
+        req = urllib.request.Request(f"{node_base}{path}", data=data, headers=headers,
+                                     method="POST" if data is not None else "GET")
+        with opener.open(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8") or "{}")
+
     def probe_gpu() -> dict:
-        return stage_node.http_json(f"{a.node_url.rstrip('/')}/gpu", ctx=ctx, timeout=5.0)
+        return _node_json("/gpu", timeout=5.0)
 
     def stop_worker() -> None:
-        stage_node.http_json(f"{a.node_url.rstrip('/')}/stop", ctx=ctx, body={"port": a.worker_port}, timeout=15.0)
+        _node_json("/stop", body={"port": a.worker_port, "force": True}, timeout=15.0)
 
     def start_worker() -> bool:
-        r = stage_node.http_json(f"{a.node_url.rstrip('/')}/start", ctx=ctx, body=start_body, timeout=180.0)
+        r = _node_json("/start", body=start_body, timeout=180.0)
         return bool(r.get("ok"))
 
     def get_topology() -> tuple[int, dict]:

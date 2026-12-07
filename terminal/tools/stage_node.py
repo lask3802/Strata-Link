@@ -533,25 +533,29 @@ class Workers:
             if p in self.status:
                 self.status[p]["next_restart_at"] = None
 
-    def stop(self, port: int | None) -> list[int]:
+    def stop(self, port: int | None, *, force: bool = False) -> list[int]:
         with self.lock:
             ports = [port] if port is not None else list(set(self.procs) | set(self.reqs) | set(self.timers))
             self._forget(ports)
-        return self._stop_procs(ports)
+        return self._stop_procs(ports, force=force)
 
-    def _stop_procs(self, ports: list[int]) -> list[int]:
+    def _stop_procs(self, ports: list[int], *, force: bool = False) -> list[int]:
         with self.lock:
             procs = [(p, self.procs.pop(p, None)) for p in ports]
         stopped = []
         for p, proc in procs:   # waited for outside the lock: /info answers meanwhile
             if proc is None or proc.poll() is not None:
                 continue
-            proc.terminate()
-            try:
-                proc.wait(STOP_TIMEOUT_S)
-            except subprocess.TimeoutExpired:
+            if force:
                 proc.kill()
                 proc.wait(30)
+            else:
+                proc.terminate()
+                try:
+                    proc.wait(STOP_TIMEOUT_S)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(30)
             stopped.append(p)
         self.reset_clocks()
         return stopped
@@ -1199,7 +1203,7 @@ def make_handler(cfg: dict, workers: Workers, store: Store, services: Services |
                     return
                 self.reply(200, workers.start(req))
             elif path == "/stop":
-                self.reply(200, {"ok": True, "stopped": workers.stop(req.get("port"))})
+                self.reply(200, {"ok": True, "stopped": workers.stop(req.get("port"), force=bool(req.get("force", False)))})
             elif path == "/send":
                 self.reply(200, send_test(req["url"], int(req.get("mib", 64)), cfg["_client_ctx"]))
             elif path == "/service":   # one of node.json's named commands (opt-in "services")

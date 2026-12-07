@@ -249,6 +249,102 @@ class StageYieldWatchdogTests(unittest.TestCase):
         pids = [p["pid"] for p in info["processes"]]
         self.assertIn(7777, pids)
 
+    def test_main_uses_stage_node_https_opener_and_force_stop_on_yield(self):
+        """main(--once) must talk to stage_node via stage_node.https_opener (not nonexistent http_json)
+        and send force=True on yield /stop for <1s VRAM release."""
+        import io
+        import json
+        from unittest import mock
+        import stage_node
+
+        node_calls = []
+
+        class FakeResp(io.BytesIO):
+            def __init__(self, obj, status=200):
+                super().__init__(json.dumps(obj).encode("utf-8"))
+                self.status = status
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class FakeOpener:
+            def open(self, req, timeout=None):
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                body = json.loads(req.data.decode("utf-8")) if getattr(req, "data", None) else None
+                node_calls.append((url, body))
+                if url.endswith("/gpu"):
+                    return FakeResp({"ok": True, "other_vram_mib": 1200, "other_sm_pct": 40,
+                                     "gpus": [{"free_mib": 1000}]})
+                if url.endswith("/stop"):
+                    return FakeResp({"ok": True, "stopped": [7842]})
+                raise AssertionError(f"unexpected node url {url}")
+
+        srv_calls = []
+
+        def fake_http_json(url, *, method="GET", payload=None, api_key=None, timeout=30.0):
+            srv_calls.append((method, url, payload))
+            if method == "GET" and url.endswith("/topology"):
+                return 200, {"mode": "dual", "loaded": True}
+            if method == "POST" and url.endswith("/topology"):
+                return 200, {"ok": True, "mode": payload["mode"]}
+            raise AssertionError(f"unexpected server call {method} {url}")
+
+        with mock.patch.object(stage_node, "tls_context", return_value=object()), \
+             mock.patch.object(stage_node, "https_opener", return_value=FakeOpener()), \
+             mock.patch.object(wd, "_http_json", side_effect=fake_http_json):
+            rc = wd.main([
+                "--node-url", "https://192.0.2.2:7845",
+                "--tls-dir", "/tmp/fake-tls",
+                "--server-url", "http://127.0.0.1:8080",
+                "--worker-port", "7842",
+                "--once",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertTrue(any(u.endswith("/gpu") for u, _ in node_calls), node_calls)
+        stop_calls = [(u, b) for u, b in node_calls if u.endswith("/stop")]
+        self.assertEqual(len(stop_calls), 1, node_calls)
+        self.assertEqual(stop_calls[0][1], {"port": 7842, "force": True})
+        self.assertTrue(any(m == "POST" and p["mode"] == "single" for m, _, p in srv_calls), srv_calls)
+
+    def test_stage_node_stop_force_kills_immediately(self):
+        """stage_node.Workers.stop(port, force=True) must SIGKILL immediately instead of waiting STOP_TIMEOUT_S."""
+        import stage_node
+
+        class StubProc:
+            def __init__(self):
+                self.actions = []
+                self.alive = True
+
+            def poll(self):
+                return None if self.alive else -9
+
+            def terminate(self):
+                self.actions.append("terminate")
+
+            def kill(self):
+                self.actions.append("kill")
+                self.alive = False
+
+            def wait(self, timeout=None):
+                self.actions.append(("wait", timeout))
+                return -9
+
+        w = stage_node.Workers({"bind": "127.0.0.1", "log_dir": "/tmp"})
+        p_force = StubProc()
+        p_grace = StubProc()
+        w.procs[7842] = p_force
+        w.procs[7843] = p_grace
+
+        self.assertEqual(w.stop(7842, force=True), [7842])
+        self.assertEqual(p_force.actions[0], "kill")
+        self.assertNotIn("terminate", p_force.actions)
+
+        self.assertEqual(w.stop(7843), [7843])
+        self.assertEqual(p_grace.actions[0], "terminate")
+
 
 if __name__ == "__main__":
     unittest.main()
