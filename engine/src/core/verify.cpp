@@ -94,6 +94,7 @@
 #include <atomic>
 #include <map>
 #include <set>
+#include <condition_variable>
 #include <mutex>
 #include <string>
 #include <optional>
@@ -815,13 +816,25 @@ void widen_thread_affinity() {
 
 // remote-stage, pipelined: one window's remote_run_ (send the rows to the worker, its rows back into hand_in_)
 struct Verifier::RemoteJob {
+    std::mutex mu;
+    std::condition_variable cv;
     std::thread thr;
-    std::atomic<int> state{0};   // 0: running; 1: the rows are back; -1: failed (err)
+    std::atomic<int> state{2};   // 2: idle; 0: running; 1: the rows are back; -1: failed (err)
+    bool stop = false;
+    bool has_work = false;
+    int T = 0;
+    int64_t pos0 = 0;
     std::string err;
     int32_t tok[strata::kernels::kVerifyMaxT] = {};
-    ~RemoteJob() {
-        if (thr.joinable()) thr.join();   // ended: remote_poll saw it, or ~Verifier aborted the link's wait first
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv.notify_one();
+        if (thr.joinable()) thr.join();
     }
+    ~RemoteJob() { shutdown(); }
 };
 
 Verifier::~Verifier() {
@@ -4501,6 +4514,16 @@ bool Verifier::capture_commit(std::string& err) {
 }
 
 void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
+    // Remote-stage head-only verifier (lb_ == le_ == n_layers): the captured head-only graph skips tok_/step_/pos_
+    // copies and runs no layer doorbells, so only host bookkeeping is needed.
+    if (is_remote_head_only()) {
+        last_t_ = T;
+        if (rs_on_ && T >= 1 && T <= 16) ++rs_win_[T];
+        last_pos0_ = pos0;
+        for (int t = 0; t < T; ++t) last_tokens_[t] = tokens[t];
+        staged_ = true;
+        return;
+    }
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
@@ -7116,23 +7139,54 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
     trace_ev("WINDOW (pipelined)", -1, -1, pos0 * 16 + T);
     ms_host += ms_since(t0);
     fl_sl_ = sl;
-    if (remote_run_) {   // remote-stage: the worker's rows first, on a thread of its own; `service` launches the graph
-        delete rjob_;    // the previous window's job has ended (its rows came back before its graph launched)
-        rjob_ = new RemoteJob;
-        RemoteJob* j = rjob_;
-        for (int t = 0; t < T; ++t) j->tok[t] = tokens[t];
-        try {
-            j->thr = std::thread([this, j, T, pos0] {
-                widen_thread_affinity();
-                std::string e;
-                const bool ok = remote_run_(T, j->tok, pos0, e);
-                j->err = e;
-                j->state.store(ok ? 1 : -1, std::memory_order_release);
-            });
-        } catch (const std::exception& ex) {
-            err = std::string("verify: the remote stage's thread: ") + ex.what();
-            return false;
+    if (remote_run_) {   // remote-stage: persistent worker thread executes remote_run_ without per-window thread spawn/join
+        if (rjob_ == nullptr) {
+            rjob_ = new RemoteJob;
+            RemoteJob* j = rjob_;
+            try {
+                j->thr = std::thread([this, j] {
+                    widen_thread_affinity();
+                    for (;;) {
+                        int run_T = 0;
+                        int64_t run_pos0 = 0;
+                        int32_t run_tok[strata::kernels::kVerifyMaxT] = {};
+                        {
+                            std::unique_lock<std::mutex> lk(j->mu);
+                            j->cv.wait(lk, [j] { return j->has_work || j->stop; });
+                            if (j->stop && !j->has_work) break;
+                            run_T = j->T;
+                            run_pos0 = j->pos0;
+                            for (int t = 0; t < run_T; ++t) run_tok[t] = j->tok[t];
+                        }
+                        std::string e;
+                        const bool ok = remote_run_(run_T, run_tok, run_pos0, e);
+                        {
+                            std::lock_guard<std::mutex> lk(j->mu);
+                            j->err = std::move(e);
+                            j->has_work = false;
+                            j->state.store(ok ? 1 : -1, std::memory_order_release);
+                        }
+                        j->cv.notify_one();
+                    }
+                });
+            } catch (const std::exception& ex) {
+                delete rjob_;
+                rjob_ = nullptr;
+                err = std::string("verify: the remote stage's thread: ") + ex.what();
+                return false;
+            }
         }
+        RemoteJob* j = rjob_;
+        {
+            std::lock_guard<std::mutex> lk(j->mu);
+            for (int t = 0; t < T; ++t) j->tok[t] = tokens[t];
+            j->T = T;
+            j->pos0 = pos0;
+            j->err.clear();
+            j->has_work = true;
+            j->state.store(0, std::memory_order_release);
+        }
+        j->cv.notify_one();
         rl_wait_ = true;
         rl_commit_ = 0;
         fl_active_ = true;
@@ -7177,12 +7231,17 @@ int Verifier::remote_poll(std::string& err) {
     RemoteJob& j = *rjob_;
     const int s = j.state.load(std::memory_order_acquire);
     if (s == 0) return 0;   // (a lost worker: the link's own read timeout ends the job with an error)
-    if (j.thr.joinable()) j.thr.join();
+    std::string jerr;
+    if (s < 0) {
+        std::lock_guard<std::mutex> lk(j.mu);
+        jerr = j.err;
+    }
+    j.state.store(2, std::memory_order_release);
     if (s < 0) {   // the window is over (no graph ran): a drain after the error finds nothing in flight here
         rl_wait_ = false;
         rl_commit_ = 0;
         fl_active_ = false;
-        err = j.err.empty() ? std::string("verify: the remote stage failed") : j.err;
+        err = jerr.empty() ? std::string("verify: the remote stage failed") : jerr;
         return -1;
     }
     const OnDevice on_device(device_);
@@ -7199,7 +7258,11 @@ int Verifier::remote_poll(std::string& err) {
 
 void Verifier::remote_settle() {
     if (!rl_wait_ || rjob_ == nullptr) return;
-    if (rjob_->thr.joinable()) rjob_->thr.join();
+    {
+        std::unique_lock<std::mutex> lk(rjob_->mu);
+        rjob_->cv.wait(lk, [this] { return !rjob_->has_work; });
+    }
+    rjob_->state.store(2, std::memory_order_release);
     rl_wait_ = false;
     rl_commit_ = 0;
     fl_active_ = false;

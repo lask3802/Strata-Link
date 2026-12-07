@@ -338,6 +338,9 @@ public:
     /// process - its rows for the next `run` (host, pinned; one chunk) and whether the main prompt is one chunk.
     void set_hand_in(const float* rows) { hand_in_ = rows; }
     void set_single_chunk(bool on) { single_chunk_ = on; }
+    /// optional callback invoked once `hand_in_` has been uploaded to device memory (via stream host callback) so the
+    /// remote stage worker can release its pinned input slot while GPU layers execute. Cleared after each `run`.
+    std::function<void()> on_hand_in_done;
 
     /// The CPU expert pool (decode's, idle while a prompt is read). With STRATA_PREFILL_CPU_SHARE set, a chunk below
     /// stream_all_min() tokens - an agent's tool output - hands it the non-resident experts routed by at most MAXT of

@@ -16,6 +16,7 @@
 // AND IT IS PHASE 2, so hit rate is `h = 0` and the number it prints is slow on purpose
 // (`phase-2-correct-engine.md:5-9`).  What it is FOR is the honest tok/s figure and the logit dump.
 
+#include "strata/platform/cpu_relax.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/platform/numa_balancing.hpp"
 #include "strata/core/win_hip_risky.hpp"
@@ -9695,6 +9696,17 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+#if defined(__linux__)
+    // Opt-in STRATA_HOST_NICE: adjust host-thread scheduling priority (e.g. -10) to resist contention from co-located
+    // CPU-heavy workloads (such as CI builds) without altering default priority when unset.
+    if (const char* hn = std::getenv("STRATA_HOST_NICE"); hn != nullptr && hn[0] != '\0') {
+        const int prio = std::atoi(hn);
+        if (::setpriority(PRIO_PROCESS, 0, prio) == 0)
+            std::fprintf(stderr, "strata generate: STRATA_HOST_NICE=%d applied\n", prio);
+        else
+            std::fprintf(stderr, "strata generate: STRATA_HOST_NICE=%d not applied (errno=%d, continuing)\n", prio, errno);
+    }
+#endif
     if (o.pool_measure)
         o.pool_affinity = measure_pool_affinity(srcp, o.pool_workers, !o.no_host_worker, o.pool_tasks);
     strata::kernels::cpu::ExpertPool pool(o.pool_workers, /*pin=*/true, /*host_works=*/!o.no_host_worker,
@@ -14753,8 +14765,11 @@ int main(int argc, char** argv) {
                         remote_wait = remote_wait || v.remote_waiting();
                     }
                 if (!any) break;
-                // remote-stage: the worker's reply takes milliseconds, not rounds (its own timeout ends a lost one)
-                if (remote_wait) std::this_thread::sleep_for(std::chrono::microseconds(50));
+                // remote-stage: spin briefly before short sleep so fast 10GbE replies are not delayed by 50 us
+                if (remote_wait) {
+                    if (round < 64) strata_cpu_pause();
+                    else std::this_thread::sleep_for(std::chrono::microseconds(10));
+                }
             }
             pl_drain_err = e2;   // (a window's pl_finish that failed)
             for (int st = 0; st < n_stages && pipe; ++st) {
@@ -18213,6 +18228,14 @@ int main(int argc, char** argv) {
                     sp.set_hand_in(rows_in);
                     sp.set_single_chunk((flags & 1) != 0);
                     return sp.run(tokens, T, p0, e);
+                };
+                hs.prefill_with_release = [&](const int64_t* tokens, int64_t T, int64_t p0, int64_t flags, int64_t skip,
+                                              const float* rows_in, float* rows_out, std::function<void()> release_in,
+                                              std::string& e) -> bool {
+                    sp.on_hand_in_done = std::move(release_in);
+                    const bool ok = hs.prefill(tokens, T, p0, flags, skip, rows_in, rows_out, e);
+                    sp.on_hand_in_done = nullptr;
+                    return ok;
                 };
                 if (stage_relay)   // the next worker's rows of a chunk, in chunk order, on the replying thread
                     hs.prefill_reply = [&next_link, D](float* rows_out, int64_t T, int64_t skip, std::string& e) {
