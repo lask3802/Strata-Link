@@ -364,6 +364,7 @@ const char* gai_err(int rc) { return gai_strerrorA(rc); }   // the narrow one wh
 const char* gai_err(int rc) { return gai_strerror(rc); }
 #endif
 
+#if defined(__linux__) && defined(SO_BUSY_POLL)
 int busy_poll_us() {
     static const int v = [] {
         const char* e = std::getenv("STRATA_REMOTE_BUSY_POLL");
@@ -372,7 +373,9 @@ int busy_poll_us() {
     }();
     return v;
 }
+#endif
 
+#if defined(__linux__) && defined(TCP_QUICKACK)
 bool quickack_on() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_REMOTE_QUICKACK");
@@ -380,6 +383,7 @@ bool quickack_on() {
     }();
     return on;
 }
+#endif
 
 inline void rearm_quickack(sock_t fd) {
 #if defined(__linux__) && defined(TCP_QUICKACK)
