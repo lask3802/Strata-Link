@@ -402,6 +402,53 @@ def gpu_info() -> list[dict]:
     return gpus
 
 
+def gpu_processes(exclude_pids: set[int] | None = None) -> dict:
+    """Compute processes on NVIDIA GPUs and aggregate VRAM/SM usage excluding `exclude_pids` (our own stage workers).
+    Used by external watchdogs (e.g. stage_yield_watchdog.py) to detect when a co-tenant app starts using the GPU."""
+    smi = shutil.which("nvidia-smi")
+    if smi is None:
+        return {"processes": [], "other_vram_mib": 0, "other_sm_pct": 0}
+    excl = set(exclude_pids or ())
+    procs: list[dict] = []
+    sm_by_pid: dict[int, int] = {}
+    try:
+        pout = subprocess.run([smi, "pmon", "-c", "1", "-s", "u"], capture_output=True, text=True, timeout=5).stdout
+        for line in pout.splitlines():
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            parts = s.split()
+            if len(parts) >= 4 and parts[1].isdigit():
+                pid = int(parts[1])
+                sm = int(parts[3]) if parts[3].isdigit() else 0
+                sm_by_pid[pid] = max(sm_by_pid.get(pid, 0), sm)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        pass
+    try:
+        out = subprocess.run([smi, "--query-compute-apps=pid,process_name,used_memory",
+                              "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        out = ""
+    other_vram = 0
+    other_sm = 0
+    for line in out.strip().splitlines():
+        f = [x.strip() for x in line.split(",")]
+        if len(f) < 3 or not f[0].isdigit():
+            continue
+        pid = int(f[0])
+        try:
+            mib = int(float(f[2]))
+        except ValueError:
+            mib = 0
+        sm = sm_by_pid.get(pid, 0)
+        is_worker = pid in excl
+        procs.append({"pid": pid, "name": f[1], "vram_mib": mib, "sm_pct": sm, "is_worker": is_worker})
+        if not is_worker:
+            other_vram += mib
+            other_sm = max(other_sm, sm)
+    return {"processes": procs, "other_vram_mib": other_vram, "other_sm_pct": other_sm}
+
+
 def ram_info() -> dict:
     if os.name == "nt":
         import ctypes
@@ -570,6 +617,11 @@ class Workers:
             if self.procs.get(port) is proc:
                 self.procs.pop(port)
         self.exited(port, gen, code, time.time() - t0)
+
+    def running_pids(self) -> set[int]:
+        """PIDs of currently running managed stage workers (used by GET /gpu to isolate co-tenant usage)."""
+        with self.lock:
+            return {p.pid for p in self.procs.values() if p is not None and p.poll() is None}
 
     def ports(self) -> dict[str, dict]:
         """/info's "ports": each port's worker - running, restarts so far, the last exit's code and time (epoch s),
@@ -1057,6 +1109,11 @@ def make_handler(cfg: dict, workers: Workers, store: Store, services: Services |
                                  "cpus": os.cpu_count(), "gpus": gpu_info(), "ram": ram_info(),
                                  "workers": workers.running(), "ports": workers.ports(), "bind": cfg["bind"],
                                  "gpu_clocks": cfg.get("gpu_clocks"), "restart": bool(cfg.get("restart", True))})
+            elif u.path == "/gpu":
+                workers.reap()
+                wpids = workers.running_pids()
+                gp = gpu_processes(wpids)
+                self.reply(200, {"ok": True, "gpus": gpu_info(), "worker_pids": sorted(wpids), **gp})
             elif u.path == "/sha256":
                 try:
                     p = store.path(q["path"][0])

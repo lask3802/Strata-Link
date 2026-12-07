@@ -4771,6 +4771,50 @@ def after_unload_setting(value):
     raise ValueError("after_unload must be a command (a string) or a list of strings")
 
 
+def topology_profiles_setting(value):
+    """Opt-in "topology_profiles" in the run config: in-process single<->dual engine hot-swap without closing the
+    HTTP listener (e.g. yielding a shared remote worker GPU to another service like Halpas and falling back to local
+    single-GPU inference seamlessly).
+      {"default": "dual", "auto_failover": true,
+       "profiles": {"dual": {"args": [...], "env": {...}, "exe": "..."},
+                    "single": {"args": [...], "env": {...}}}}
+    Default None (feature off; existing configs unchanged)."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("topology_profiles must be an object")
+    profs = value.get("profiles")
+    if not isinstance(profs, dict) or not profs:
+        raise ValueError("topology_profiles.profiles must be a non-empty object")
+    cleaned = {}
+    for name, spec in profs.items():
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+            raise ValueError(f"topology_profiles.profiles: bad profile name {name!r}")
+        if not isinstance(spec, dict):
+            raise ValueError(f"topology_profiles.profiles.{name} must be an object")
+        args = spec.get("args")
+        if not isinstance(args, list) or not all(isinstance(x, str) for x in args):
+            raise ValueError(f"topology_profiles.profiles.{name}.args must be a list of strings")
+        env = spec.get("env") or {}
+        if not isinstance(env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items()):
+            raise ValueError(f"topology_profiles.profiles.{name}.env must be a dict of string -> string")
+        exe = spec.get("exe")
+        if exe is not None and (not isinstance(exe, str) or not exe):
+            raise ValueError(f"topology_profiles.profiles.{name}.exe must be a non-empty string")
+        cleaned[name] = {"args": list(args), "env": dict(env), "exe": exe}
+    default = value.get("default") or next(iter(cleaned))
+    if default not in cleaned:
+        raise ValueError(f"topology_profiles.default ({default!r}) must be one of {sorted(cleaned)}")
+    auto_failover = value.get("auto_failover", True)
+    if not isinstance(auto_failover, bool):
+        raise ValueError("topology_profiles.auto_failover must be true or false")
+    failover_target = value.get("failover_target", "single")
+    if failover_target is not None and not isinstance(failover_target, str):
+        raise ValueError("topology_profiles.failover_target must be a string")
+    return {"default": default, "profiles": cleaned, "auto_failover": auto_failover,
+            "failover_target": failover_target}
+
+
 def model_control_setting(value):
     """The config's "model_control" (opt-in, the Monitor's model card):
         {"this": ID, "models": [{"id": ID, "label": TEXT}, ...], "switch": [ARG, ...], "log": PATH}
@@ -4931,6 +4975,13 @@ class Service:
         # machine can serve on this port instead; a switch runs the configured command, which stops this server
         self.model_control = None
         self.switching = None                            # {"to": id, "at": time, "pid": n} once a switch started
+        # (opt-in) "topology_profiles": in-process dual<->single hot-swap without closing the HTTP port
+        self.topology_profiles = None
+        self.topology_mode = None
+        self.topology_reason = None
+        self.topology_changed_at = None
+        self.topology_failovers = 0
+        self.topology_base_env = None
         self.vram_reserve = None                         # #533: the last POST /v1/vram reserve (None: the start's)
         self.vram_reserve_asked = False                  # a POST /v1/vram was made (vram_reserve None is then asked)
         self.vision_held = False                         # an elastic encoder holds VRAM the expert cache gave it
@@ -6141,6 +6192,90 @@ class Service:
             print(f"[strata] the switch command ended with code {rc} and this server still runs", flush=True)
             self.switching = None
 
+    def topology_view(self) -> dict:
+        """GET /topology: current active engine topology and available in-process hot-swap profiles."""
+        tp = self.topology_profiles
+        if not tp:
+            return {"enabled": False}
+        return {"enabled": True, "mode": self.topology_mode, "profiles": sorted(tp["profiles"]),
+                "auto_failover": bool(tp.get("auto_failover", True)),
+                "failover_target": tp.get("failover_target", "single"),
+                "loaded": self.loaded(), "reason": self.topology_reason,
+                "changed_at": self.topology_changed_at, "failover_count": self.topology_failovers}
+
+    def can_failover_single(self) -> bool:
+        """True when an opt-in failover profile (default 'single') is configured and differs from current mode."""
+        tp = self.topology_profiles
+        if not tp or not tp.get("auto_failover", True):
+            return False
+        target = tp.get("failover_target", "single")
+        return bool(target) and target in tp["profiles"] and self.topology_mode != target
+
+    def _apply_topology_profile_locked(self, target: str, reason: str | None = None,
+                                       reload_engine: bool = True) -> None:
+        """Caller holds self.fifo. Reconfigures engine spawn to `target` profile and reloads without closing HTTP."""
+        tp = self.topology_profiles
+        prof = tp["profiles"][target]
+        prev = self.topology_mode
+        if hasattr(self.engine, "apply_topology_profile"):
+            self.engine.apply_topology_profile(target, prof, reload_engine=reload_engine)
+        elif hasattr(self.engine, "spawn") and isinstance(self.engine.spawn, tuple) and len(self.engine.spawn) >= 5:
+            was_loaded = self.loaded()
+            if hasattr(self.engine, "unload"):
+                self.engine.unload()
+            exe0, _args0, cwd0, log0, env0, *rest0 = self.engine.spawn
+            exe = prof.get("exe") or exe0
+            base_env = dict(self.topology_base_env) if self.topology_base_env is not None else dict(env0 or os.environ)
+            # Remove any profile-specific STRATA_* overrides from the previous profile before applying target env.
+            if prev and prev in tp["profiles"]:
+                for k in tp["profiles"][prev].get("env", ()):
+                    if k not in (self.topology_base_env or {}):
+                        base_env.pop(k, None)
+            base_env.update(prof.get("env") or {})
+            args = list(prof["args"])
+            if self.vision is not None and "--vision" not in args:
+                args.append("--vision")
+            self.engine.spawn = (exe, args, cwd0, log0, base_env, *rest0)
+            if reload_engine or was_loaded:
+                self.engine.restart()
+        else:
+            raise RuntimeError("engine does not support in-process topology hot-swap")
+        self.topology_mode = target
+        self.topology_reason = reason
+        self.topology_changed_at = time.time()
+        print(f"[strata] topology switched: {prev} -> {target}"
+              + (f" ({reason})" if reason else ""), flush=True)
+
+    def switch_topology(self, target, reason: str | None = None, wait_s: float = 0.0) -> tuple[int, dict]:
+        """POST /topology {"mode": NAME, "reason"?: str, "wait_s"?: float}: hot-swap engine topology in-process
+        while keeping the HTTP server open (queued requests receive SSE pings and resume on the new topology)."""
+        tp = self.topology_profiles
+        if not tp:
+            return 404, {"error": {"message": "topology hot-swap is off (no \"topology_profiles\" in the run config)"}}
+        if not isinstance(target, str) or target not in tp["profiles"]:
+            return 404, {"error": {"message": f"unknown topology profile {target!r}"}}
+        try:
+            timeout = max(0.0, float(wait_s or 0.0))
+        except (TypeError, ValueError):
+            return 400, {"error": {"message": "wait_s must be a non-negative number"}}
+        if self.topology_mode == target and self.loaded():
+            return 200, {"status": "unchanged", **self.topology_view()}
+        got = self.fifo.acquire(timeout=timeout) if timeout > 0 else self.fifo.acquire(blocking=False)
+        if not got:
+            return 409, {"error": {"message": "a request is running or queued"}}
+        try:
+            if self.switching:
+                return 409, {"error": {"message": f"a model switch to {self.switching['to']} is under way"}}
+            if self.topology_mode == target and self.loaded():
+                return 200, {"status": "unchanged", **self.topology_view()}
+            try:
+                self._apply_topology_profile_locked(target, reason=reason, reload_engine=True)
+            except Exception as e:
+                return 500, {"error": {"type": "server_error", "message": f"topology switch to {target} failed: {e}"}}
+            return 200, {"status": "switched", **self.topology_view()}
+        finally:
+            self.fifo.release()
+
     def start_idle_unload(self):
         if not self.idle_unload_s or not hasattr(self.engine, "unload"):
             return
@@ -7129,6 +7264,7 @@ class Service:
         tail = ""                                       # the last characters written (the newlines before a call)
         answered, close_retried = False, False          # #1053: content or a call came out; the thinking was closed
         nf_retried = False                              # #879: the request was sent again after non-finite logits
+        stage_failover_tried = False                    # opt-in topology_profiles: single-GPU fallback on RemoteStageLost
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
         looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
@@ -7288,6 +7424,7 @@ class Service:
                         recover_prompt = None
                         seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
                         nonfinite = False               # #879: the engine ended this pass on non-finite logits
+                        remote_failover = None          # opt-in topology_profiles: pre-first-token failover reason
                         opens = False                   # the thinking is over: write the forced call's opening
                         try:
                             # A value the frontend holds back (a tool call's array or object argument is sent
@@ -7384,6 +7521,15 @@ class Service:
                             finish = "error"
                             timed_out = True
                             raise
+                        except RemoteStageLost as e:
+                            if (not par and n == 0 and not answered and not stage_failover_tried
+                                    and self.can_failover_single()):
+                                stage_failover_tried = True
+                                remote_failover = str(e)
+                            else:
+                                finish = "error"
+                                print(f"[strata] the engine reported an error: {e}", flush=True)
+                                raise
                         except ValueError as e:             # the engine's ERR line (it may have ended after it)
                             finish = "error"
                             print(f"[strata] the engine reported an error: {e}", flush=True)
@@ -7404,6 +7550,19 @@ class Service:
                             segment_done = getattr(self.engine, "last", None)
                             if segment_done is not None and segment_done is not segment_before:
                                 segments.append(dict(segment_done))
+                        if remote_failover is not None and not cancel.is_set():
+                            target = (self.topology_profiles or {}).get("failover_target", "single")
+                            del segments[segments_before:]
+                            yield "ping", None
+                            if hasattr(self.engine, "settle_stage_exit"):
+                                self.engine.settle_stage_exit()
+                            print(f"[strata] remote stage lost before first token ({remote_failover}); failing over "
+                                  f"in-process to topology {target!r} and retrying", flush=True)
+                            self.topology_failovers += 1
+                            self._apply_topology_profile_locked(target, reason=f"auto_failover: {remote_failover}",
+                                                                reload_engine=True)
+                            yield "ping", None
+                            continue
                         if nonfinite and not cancel.is_set():
                             # #879: the engine emitted none of the poisoned window's tokens and reads its next prompt
                             # from token 0.  Nothing sent yet: the same request once more, unseen by the client
@@ -8824,6 +8983,10 @@ def make_handler(svc: Service):
                 if self._authorized():
                     self._json(200, svc.model_control_view())
                 return
+            if path == "/topology" and svc.topology_profiles:
+                if self._authorized():
+                    self._json(200, svc.topology_view())
+                return
             if path == "" or (path == "/api-monitor" and svc.api_monitor):
                 body = (ROOT / "serve" / "web" / ("monitor.html" if path else "index.html")).read_bytes()
                 self.send_response(200)
@@ -8836,11 +8999,14 @@ def make_handler(svc: Service):
                 self.end_headers()
                 self.wfile.write(body)
             elif path in ("/health", "/api/health"):
-                self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
-                                 "family": svc.family,
-                                 "images": svc.has_vision(), "api_key": bool(svc.api_key),
-                                 "image_generation": svc.images is not None,
-                                 "loaded": svc.loaded(), "service": "strata"})
+                hb = {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
+                      "family": svc.family,
+                      "images": svc.has_vision(), "api_key": bool(svc.api_key),
+                      "image_generation": svc.images is not None,
+                      "loaded": svc.loaded(), "service": "strata"}
+                if svc.topology_profiles:
+                    hb["topology"] = svc.topology_mode
+                self._json(200, hb)
             elif path.startswith("/v1/images/files/"):
                 # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
                 f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None
@@ -8869,6 +9035,8 @@ def make_handler(svc: Service):
                     s.pop(k, None)
                 if svc.key_limits is not None:      # #5004: what each api_keys entry holds right now (names, never keys)
                     s["api_keys"] = svc.key_limits.snapshot()
+                if svc.topology_profiles:
+                    s["topology"] = svc.topology_mode
                 self._json(200, s)
             elif path in ("/v1/models", "/models") or path.startswith(("/v1/models/", "/models/")):
                 if self._authorized():
@@ -8969,6 +9137,20 @@ def make_handler(svc: Service):
                     self._json(400, {"error": {"message": "send a JSON object: {\"model\": ID}"}})
                     return
                 code, body = svc.switch_model(req.get("model"))
+                self._json(code, body)
+                return
+            if path == "/topology" and svc.topology_profiles:    # in-process dual<->single hot-swap (opt-in)
+                if not self._own_page("the topology can be switched"):
+                    return
+                try:
+                    req = json.loads(self._body() or b"{}")
+                except ValueError:
+                    req = None
+                if not isinstance(req, dict):
+                    self._json(400, {"error": {"message": "send a JSON object: {\"mode\": NAME}"}})
+                    return
+                code, body = svc.switch_topology(req.get("mode"), reason=req.get("reason"),
+                                                 wait_s=req.get("wait_s", 0.0))
                 self._json(code, body)
                 return
             if path in ("/unload", "/load") and not self._control_body():
@@ -11011,8 +11193,16 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     try:
         svc.after_unload = after_unload_setting(cfg.get("after_unload"))
         svc.model_control = model_control_setting(cfg.get("model_control"))
+        svc.topology_profiles = topology_profiles_setting(cfg.get("topology_profiles"))
     except (TypeError, ValueError) as e:
         raise SystemExit(f"[strata] config: {e}")
+    if svc.topology_profiles:
+        svc.topology_mode = svc.topology_profiles["default"]
+        if hasattr(engine, "spawn") and isinstance(engine.spawn, tuple) and len(engine.spawn) >= 5:
+            svc.topology_base_env = dict(engine.spawn[4] or os.environ)
+        print(f"[strata] topology hot-swap on: default={svc.topology_mode}, "
+              f"profiles={sorted(svc.topology_profiles['profiles'])}, "
+              f"auto_failover={svc.topology_profiles['auto_failover']}", flush=True)
     if svc.model_control:
         print(f"[strata] model control on: this server runs {svc.model_control['this']}; it can switch this port to "
               + (", ".join(m["id"] for m in svc.model_control["models"] if m["id"] != svc.model_control["this"])
