@@ -91,6 +91,35 @@ class AfterUnload(Base):
             self.assertEqual(self.svc.unload(), "busy")
         self.assertFalse(mark.exists())
 
+    def test_owed_after_a_crashed_engine_or_a_failed_load(self):
+        # what before_load took is still held with no engine here: the next idle turn or POST /unload gives it back
+        log = self.tmp / "runs"
+        self.svc.after_unload = [PY, "-c", f"open({str(log)!r}, 'a').write('x')"]
+        self.svc.unload()
+        self.assertEqual(log.read_text(), "x")
+        with self.svc.fifo:
+            self.svc.ensure_loaded()
+        self.engine.unload()                                # the engine goes away by itself
+        self.svc.last_request_at = time.time()
+        self.assertEqual(self.svc.unload(idle_for=60), "not loaded")
+        self.assertEqual(log.read_text(), "x")              # not idle long enough yet
+        self.svc.last_request_at = time.time() - 120
+        self.assertEqual(self.svc.unload(idle_for=60), "not loaded")
+        self.assertEqual(self.svc.unload(idle_for=60), "not loaded")
+        self.assertEqual(log.read_text(), "xx")             # once
+        self.svc.before_load = [PY, "-c", "import sys; sys.exit(1)"]
+        self.svc.before_load_strict = True
+        self.assertEqual(self.chat()[0], 503)
+        self.assertEqual(self.req("/unload", {})[2], {"status": "not loaded"})
+        self.assertEqual(log.read_text(), "xxx")
+
+    def test_an_owed_one_that_failed_is_tried_again(self):
+        log = self.tmp / "runs"
+        self.svc.after_unload = [PY, "-c", f"import sys; open({str(log)!r}, 'a').write('x'); sys.exit(3)"]
+        self.svc.unload()
+        self.svc.unload()
+        self.assertEqual(log.read_text(), "xx")
+
     def test_a_failure_is_kept_and_the_model_stays_unloaded(self):
         self.svc.after_unload = [PY, "-c", "import sys; sys.exit(3)"]
         self.assertEqual(self.req("/unload", {})[2], {"status": "unloaded"})
