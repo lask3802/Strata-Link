@@ -345,6 +345,11 @@ struct StageHandlers {
     /// `skip`: the rows the reply leaves out (the main process does not read them)
     std::function<bool(const int64_t* tokens, int64_t T, int64_t pos0, int64_t flags, int64_t skip, const float* rows_in,
                        float* rows_out, std::string& err)> prefill;
+    /// optional early-release variant of `prefill`: when set, `release_in()` may be called (even from another thread,
+    /// e.g. a GPU stream host callback) as soon as `rows_in` has been uploaded to the device, so the reader thread can
+    /// immediately receive the next chunk into that slot while layers run. `serve_stage` still guarantees release on exit.
+    std::function<bool(const int64_t* tokens, int64_t T, int64_t pos0, int64_t flags, int64_t skip, const float* rows_in,
+                       float* rows_out, std::function<void()> release_in, std::string& err)> prefill_with_release;
     /// optional (a relay worker): fills a chunk's rows_out [skip, T) just before its reply goes out, on the replying
     /// thread, in chunk order - the serving thread reads the next chunk meanwhile.  A failure sends an error instead.
     std::function<bool(float* rows_out, int64_t T, int64_t skip, std::string& err)> prefill_reply;

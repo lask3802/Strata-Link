@@ -106,7 +106,14 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     build = qwen4_family.build_of_model_name(cfg.get("model_name"))
     be = str(cfg.get("backend") or "cuda").lower()
     metal = qwen4_family.uses_metal_converter(build, be)                   # a .strata tier on a Mac: the converted GGUF on `strata` (--mtp <rt> with the --spec 2 already in the arguments)
-    if "--vision" in args and (not qwen4_family.vision_ready(build, be) or (info is not None and info.get("images") != "1")):          # a .strata build: the engine takes no --vision yet (it would exit 2); an engine that cannot be asked (the Metal `strata` has no --info: probe gives None) keeps it
+    model_path = _model_of(args)
+    gguf_pack = (not is_strata_q4_exe(exe)) and (
+        "--pack" in args or "--native-dense-gguf" in args or str(model_path or "").lower().endswith(".gguf")
+    )
+    vision_ok = qwen4_family.vision_ready(build, be) or (
+        gguf_pack and (build is None or str(cfg.get("model_name") or "").lower() == qwen4_family.FAMILY)
+    )
+    if "--vision" in args and (not vision_ok or (info is not None and info.get("images") != "1")):          # a .strata build: the engine takes no --vision yet (it would exit 2); an engine that cannot be asked (the Metal `strata` has no --info: probe gives None) keeps it
         args = _without(args, ("--vision", "--vision-device", "--vision-max-pixels"))
         if announce:
             print(f"[strata] {NO_IMAGES_NOTE}", flush=True)

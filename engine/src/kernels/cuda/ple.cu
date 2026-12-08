@@ -392,8 +392,8 @@ void ple_block_projected(const float* projected_key, const float* projected_valu
 
 namespace {
 __constant__ int8_t kPleIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-// one thread a value: row r, block b (18 bytes: fp16 d, 16 bytes of codes), element j of 32 (j < 16: low nibble of
-// qs[j], else the high nibble of qs[j - 16] - the split halves of iq4nl_dequant_row)
+// one thread a value (default path, byte-identical to main): row r, block b (18 bytes: fp16 d, 16 bytes of codes),
+// element j of 32 (j < 16: low nibble of qs[j], else the high nibble of qs[j - 16])
 __global__ void ple_iq4nl_dequant_kernel(const uint8_t* __restrict__ raw, int64_t n, float* __restrict__ out) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -404,11 +404,40 @@ __global__ void ple_iq4nl_dequant_kernel(const uint8_t* __restrict__ raw, int64_
     const uint8_t q = blk[2 + (j & 15)];
     out[i] = d * (float) kPleIq4Nl[j < 16 ? (q & 15) : (q >> 4)];
 }
+
+// opt-in STRATA_PLE_DEQUANT_WARP=1: one block per row (PLE_HEAD_DIM threads = 128 on q4_lite or 160 on flash_next),
+// eliminates 64-bit div/mod per element and broadcasts each 32-element block's fp16 scale within the warp on CUDA.
+// Bitwise identical output to ple_iq4nl_dequant_kernel (verified by ple_iq4nl_dequant_test).
+static_assert(PLE_HEAD_DIM > 0 && PLE_HEAD_DIM <= 1024 && (PLE_HEAD_DIM % 32) == 0,
+              "ple_iq4nl_dequant_warp_kernel expects PLE_HEAD_DIM to be a positive multiple of 32 <= 1024");
+__global__ void ple_iq4nl_dequant_warp_kernel(const uint8_t* __restrict__ raw, float* __restrict__ out) {
+    const int64_t r = (int64_t) blockIdx.x;
+    const int e = (int) threadIdx.x;
+    const int b = e >> 5, j = e & 31;
+    const uint8_t* blk = raw + r * PLE_ROW_BYTES + b * 18;
+#if !defined(__HIPCC__)
+    float d = 0.0f;
+    if (j == 0) d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+    d = __shfl_sync(0xffffffffu, d, 0);
+#else
+    const float d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+#endif
+    const uint8_t q = blk[2 + (j & 15)];
+    out[r * PLE_HEAD_DIM + e] = d * (float) kPleIq4Nl[j < 16 ? (q & 15) : (q >> 4)];
+}
 }  // namespace
 
 void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream) {
+    if (rows <= 0) return;
+    static const bool warp_on = [] {
+        const char* v = std::getenv("STRATA_PLE_DEQUANT_WARP");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    if (warp_on) {
+        ple_iq4nl_dequant_warp_kernel<<<(unsigned) rows, (unsigned) PLE_HEAD_DIM, 0, (cudaStream_t) stream>>>(raw, out);
+        return;
+    }
     const int64_t n = rows * PLE_HEAD_DIM;
-    if (n <= 0) return;
     ple_iq4nl_dequant_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(raw, n, out);
 }
 

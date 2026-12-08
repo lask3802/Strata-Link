@@ -459,8 +459,54 @@ int check_tables() {
             std::printf("FAIL table: the sm_80 table is not the CMP 170HX's\n");
         }
     }
+    const bool ext_on = std::getenv("STRATA_MMVQ_IL_EXT") != nullptr &&
+                        std::string(std::getenv("STRATA_MMVQ_IL_EXT")) == "1";
+    const bool t1_off = std::getenv("STRATA_MMVQ_IL_T1") != nullptr &&
+                        std::string(std::getenv("STRATA_MMVQ_IL_T1")) == "0";
+    // Full table validation for opt-in sm_75 (kIl1Rows_75, kIlRows58_75) and sm_86 (kIlRows58_86):
+    // every entry must be in {0, 1, 2, 4} when enabled, and strictly 0 when STRATA_MMVQ_IL_EXT is unset.
+    {
+        bool any_75_58 = false, any_86_58 = false, any_75_1 = false;
+        for (int type : {23, 12, 13, 14, 11}) {
+            for (int n_out : {512, 2560, 6144, 10240, 248320}) {
+                const int r1_75 = native_mmvq_il_rows_for(75, type, 1, n_out);
+                if (r1_75 != 0 && r1_75 != 1 && r1_75 != 2 && r1_75 != 4) {
+                    ++bad;
+                    std::printf("FAIL table: sm_75 nc=1 type=%d n_out=%d rows=%d\n", type, n_out, r1_75);
+                }
+                if ((!ext_on || t1_off) && r1_75 != 0) {
+                    ++bad;
+                    std::printf("FAIL table: sm_75 nc=1 must be 0 when off (got %d)\n", r1_75);
+                }
+                any_75_1 = any_75_1 || r1_75 != 0;
+                for (int nc = 5; nc <= 8; ++nc) {
+                    const int r75 = native_mmvq_il_rows_for(75, type, nc, n_out);
+                    const int r86 = native_mmvq_il_rows_for(86, type, nc, n_out);
+                    if ((r75 != 0 && r75 != 1 && r75 != 2 && r75 != 4) ||
+                        (r86 != 0 && r86 != 1 && r86 != 2 && r86 != 4)) {
+                        ++bad;
+                        std::printf("FAIL table: invalid ext rows sm_75=%d sm_86=%d (type=%d nc=%d n_out=%d)\n",
+                                    r75, r86, type, nc, n_out);
+                    }
+                    if (!ext_on && (r75 != 0 || r86 != 0)) {
+                        ++bad;
+                        std::printf("FAIL table: sm_75/86 nc=%d must be 0 when STRATA_MMVQ_IL_EXT unset\n", nc);
+                    }
+                    any_75_58 = any_75_58 || r75 != 0;
+                    any_86_58 = any_86_58 || r86 != 0;
+                }
+            }
+        }
+        if (ext_on && (!any_75_58 || !any_86_58 || (!t1_off && !any_75_1))) {
+            ++bad;
+            std::printf("FAIL table: STRATA_MMVQ_IL_EXT=1 tables unexpectedly empty\n");
+        }
+    }
     if (native_mmvq_il_rows_for(89, 99, 2, 2560) != 0 || native_mmvq_il_rows_for(89, 12, 5, 2560) != 0 ||
-        native_mmvq_il_rows_for(86, 12, 5, 2560) != 0 || native_mmvq_il_rows_for(120, 12, 9, 2560) != 0) {
+        native_mmvq_il_rows_for(86, 12, 5, 2560) != (ext_on ? 4 : 0) ||
+        native_mmvq_il_rows_for(75, 23, 5, 6144) != (ext_on ? 2 : 0) ||
+        native_mmvq_il_rows_for(75, 12, 1, 10240) != (ext_on && !t1_off ? 2 : 0) ||
+        native_mmvq_il_rows_for(120, 12, 9, 2560) != 0) {
         ++bad;
         std::printf("FAIL table: an unknown type or ncols must be 0\n");
     }

@@ -758,3 +758,35 @@ window, a split that decodes as fast as without it, and ~32K-token prompts read 
 | two main processes take one worker from each other, requests failing on both | two main PCs (or two servers) point `--remote-stage` at the same worker: a worker serves one main process, and a second one waits until the first has been silent for `STRATA_REMOTE_TAKEOVER_S` (between its requests), then takes it over; so they take turns, and every request starts by connecting again |
 | decode slower than expected on Linux | look at `decode expert cache hit rate` on every PC; keep the adaptive tier on everywhere (do not set `--adapt-every 0`) |
 | numbers that move between runs | record the other load on every PC and repeat runs: the same configuration decoded a ~30K prompt's answer at 50.2 and 44.0 tok/s twenty minutes apart |
+
+## In-process topology hot-swap and co-tenant GPU yield (opt-in)
+
+When a worker GPU is shared with another local service (for example an image/audio generator), the HTTP server can keep
+its listening port open while switching between a remote-stage profile (`dual`) and a local fallback (`single`):
+
+- **Config (`"topology_profiles"`)**: declare `"default"`, `"auto_failover"` (default `true`), `"failover_target"`
+  (default `"single"`), and `"profiles"` mapping each mode name to `{"args": [...], "env": {...}}` (optional `"exe"`).
+  At startup, the server merges the `"default"` profile into the effective launch config and passes profile switches
+  through the same `engine_args()` / environment isolation pipeline.
+- **Control endpoints**: `GET /topology` reports the active mode, available profiles, loaded state, and failover count.
+  `POST /topology` (`{"mode": "single"|"dual", "reason": "...", "wait_s": 20}`) acquires the request FIFO, swaps the
+  engine in-process without closing the HTTP socket, and rolls back to the previous profile if reloading the target
+  fails.
+- **Failover semantics**:
+  - If the remote stage is lost **before the first token** of a request, or when starting the engine for a new request,
+    and `auto_failover` is enabled, the server transparently switches to `"failover_target"` (`single`) and serves the
+    request.
+  - If the remote stage is lost **mid-stream (after >= 1 token has already been emitted)**, the in-flight request ends
+    with an error event (never duplicating already-emitted tokens) and schedules failover so the **next** request runs
+    on `"single"` instead of repeatedly failing on a dead worker.
+  - When `auto_failover` is enabled on a non-fallback topology (such as `dual`), `ensure_loaded()` and `POST /topology`
+    attempt **1** start try (`tries=1`) instead of 3 before failing over or rolling back, trading lower tolerance for a
+    single transient startup error for fast recovery (~10 s instead of ~90 s); `stage_yield_watchdog.py` later promotes
+    the server back to `dual` once the worker GPU is idle for `cooldown_s`.
+- **Co-tenant watchdog (`terminal/tools/stage_yield_watchdog.py`)**: polls `stage_node.py`'s `GET /gpu` (mutual TLS)
+  and `GET /topology` on every tick. When non-worker VRAM or SM exceeds thresholds (including while already in `single`
+  mode after a server-side auto-failover, via idempotent `POST /stop {"force": true}`), it stops any surviving worker
+  immediately so the co-tenant gets VRAM back without OOM, switches the server to `single` (retrying on `409`), and
+  after a configurable idle cooldown re-probes the GPU right after starting the worker before promoting back to `dual`
+  (with backoff on `409` or failure).
+

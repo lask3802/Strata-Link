@@ -364,9 +364,42 @@ const char* gai_err(int rc) { return gai_strerrorA(rc); }   // the narrow one wh
 const char* gai_err(int rc) { return gai_strerror(rc); }
 #endif
 
+#if defined(__linux__) && defined(SO_BUSY_POLL)
+int busy_poll_us() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_REMOTE_BUSY_POLL");
+        const int n = e != nullptr ? std::atoi(e) : 0;
+        return n > 0 ? n : 0;
+    }();
+    return v;
+}
+#endif
+
+#if defined(__linux__) && defined(TCP_QUICKACK)
+bool quickack_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_REMOTE_QUICKACK");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    return on;
+}
+#endif
+
+inline void rearm_quickack(sock_t fd) {
+#if defined(__linux__) && defined(TCP_QUICKACK)
+    if (quickack_on()) set_opt<int>(fd, IPPROTO_TCP, TCP_QUICKACK, 1);
+#else
+    (void) fd;
+#endif
+}
+
 void tune_socket(sock_t fd) {
     set_opt<int>(fd, IPPROTO_TCP, TCP_NODELAY, 1);
     set_opt<int>(fd, SOL_SOCKET, SO_KEEPALIVE, 1);
+#if defined(__linux__) && defined(SO_BUSY_POLL)
+    if (const int bp = busy_poll_us(); bp > 0) set_opt<int>(fd, SOL_SOCKET, SO_BUSY_POLL, bp);
+#endif
+    rearm_quickack(fd);
 #if defined(SO_NOSIGPIPE)   // macOS: no MSG_NOSIGNAL, so the socket itself does not raise SIGPIPE
     set_opt<int>(fd, SOL_SOCKET, SO_NOSIGPIPE, 1);
 #endif
@@ -450,33 +483,96 @@ bool recv_all(sock_t fd, TlsSession& tls, std::vector<char>& rx, void* p, size_t
     return true;
 }
 
-// One message going out: its parts sealed in turn (put), each piece sent once it is sealed, the rest at end().  A
-// message whose rows go in the link's format (send_rows) is one of these too, its header and rows one run of records.
+bool remote_opt_on() {
+    const char* e = std::getenv("STRATA_REMOTE_OPT");
+    return e != nullptr && e[0] == '1' && e[1] == '\0';
+}
+
+// One message going out: its parts sealed in turn (put), each piece sent once it is sealed, the rest at end().
+// With opt-in STRATA_REMOTE_OPT=1 (`coalesce == true`), small consecutive parts (header + tokens + first row slice)
+// are coalesced in a reusable thread-local buffer into one TLS seal/send up to `piece`, avoiding redundant TLS record
+// headers and syscalls on decode windows while keeping large payloads zero-copy past the first piece.
+// Logically identical TLS payload stream (fewer TLS record boundaries on small parts).
 class Sealer {
 public:
-    Sealer(sock_t fd, TlsSession& tls, std::vector<char>& tx) : fd_(fd), tls_(tls), tx_(tx) { tx_.clear(); }
+    Sealer(sock_t fd, TlsSession& tls, std::vector<char>& tx, bool coalesce = remote_opt_on())
+        : fd_(fd), tls_(tls), tx_(tx), coalesce_(coalesce) {
+        tx_.clear();
+        if (coalesce_) plain_buf_().clear();
+    }
     bool put(const void* p, size_t n, std::string& err) {
         const char* c = (const char*) p;
+        if (!coalesce_) {
+            while (n > 0) {
+                const size_t piece = sealed_ < kSmallBytes ? kPiece : kBigPiece;
+                const size_t k = std::min(n, piece);
+                if (!tls_.seal(c, k, tx_, err)) { err = "remote stage: send failed: " + err; return false; }
+                c += k;
+                n -= k;
+                sealed_ += k;
+                if (tx_.size() >= piece) {
+                    if (!send_all(fd_, tx_.data(), tx_.size(), err)) return false;
+                    tx_.clear();
+                }
+            }
+            return true;
+        }
+        std::vector<char>& plain = plain_buf_();
         while (n > 0) {
-            const size_t piece = sealed_ < kSmallBytes ? kPiece : kBigPiece;
-            const size_t k = std::min(n, piece);
-            if (!tls_.seal(c, k, tx_, err)) { err = "remote stage: send failed: " + err; return false; }
+            const size_t piece = (sealed_ + plain.size()) < kSmallBytes ? kPiece : kBigPiece;
+            if (plain.empty() && n >= piece) {
+                if (!seal_chunk_(c, piece, err)) return false;
+                c += piece;
+                n -= piece;
+                continue;
+            }
+            const size_t room = piece - plain.size();
+            const size_t k = std::min(n, room);
+            plain.insert(plain.end(), c, c + k);
             c += k;
             n -= k;
-            sealed_ += k;
-            if (tx_.size() >= piece) {
-                if (!send_all(fd_, tx_.data(), tx_.size(), err)) return false;
-                tx_.clear();
+            if (plain.size() >= piece) {
+                if (!flush_plain_(err)) return false;
             }
         }
         return true;
     }
-    bool end(std::string& err) { return tx_.empty() || send_all(fd_, tx_.data(), tx_.size(), err); }
+    bool end(std::string& err) {
+        if (coalesce_) {
+            std::vector<char>& plain = plain_buf_();
+            if (!plain.empty() && !flush_plain_(err)) return false;
+        }
+        if (tx_.empty()) return true;
+        const bool ok = send_all(fd_, tx_.data(), tx_.size(), err);
+        tx_.clear();
+        return ok;
+    }
 
 private:
+    static std::vector<char>& plain_buf_() {
+        thread_local std::vector<char> buf;
+        return buf;
+    }
+    bool seal_chunk_(const char* data, size_t k, std::string& err) {
+        if (!tls_.seal(data, k, tx_, err)) { err = "remote stage: send failed: " + err; return false; }
+        sealed_ += k;
+        const size_t threshold = sealed_ <= kSmallBytes ? kPiece : kBigPiece;
+        if (tx_.size() >= threshold) {
+            if (!send_all(fd_, tx_.data(), tx_.size(), err)) return false;
+            tx_.clear();
+        }
+        return true;
+    }
+    bool flush_plain_(std::string& err) {
+        std::vector<char>& plain = plain_buf_();
+        const bool ok = seal_chunk_(plain.data(), plain.size(), err);
+        plain.clear();
+        return ok;
+    }
     sock_t fd_;
     TlsSession& tls_;
     std::vector<char>& tx_;
+    bool coalesce_ = false;
     size_t sealed_ = 0;
 };
 
@@ -984,6 +1080,7 @@ bool StageClient::run(int T, const int32_t* tokens, int64_t pos0, const float* r
         return false;
     }
     stats_.bytes_out += sizeof h + h.bytes;
+    rearm_quickack(S(fd_));
     int64_t wus = 0;
     const bool ok = read_reply_(StageMsg::RunOk, rows_out, reply_bytes, wus, err, f32 ? 0 : (size_t) T, w_out,
                                 &stats_.ms_decode);
@@ -1231,6 +1328,7 @@ struct Inbox {
     int64_t lc = 0;
     StageHello hello;
     int slot = -1;
+    bool run_direct = false;    ///< Run rows were decoded straight into buf.run_in (zero-copy)
     std::string bad;            ///< the message was malformed: reply this error
     bool closed = false;        ///< the connection ended (err says why)
     std::string err;
@@ -1442,12 +1540,21 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
         const sock_t fd = link.fd;
 
         // ---- the receiving thread: whole messages into a queue, a prompt chunk's rows straight into a free pf_in
-        std::mutex mu;
-        std::condition_variable cv;
+        // Shared state for slot/run busy synchronization: heap-allocated via shared_ptr so async GPU host callbacks
+        // (`prefill_with_release`) cannot UAF even if a sticky CUDA error unwinds serve_stage early.
+        struct SlotSync {
+            std::mutex mu;
+            std::condition_variable cv;
+            bool slot_busy[2] = {false, false};
+            bool run_busy = false;
+        };
+        auto sync = std::make_shared<SlotSync>();
+        std::mutex& mu = sync->mu;
+        std::condition_variable& cv = sync->cv;
         std::deque<Inbox> q;
         if (have_first) q.push_back(std::move(first));   // (read with its connection: the reader starts after it)
         first = Inbox();
-        bool slot_busy[2] = {false, false};
+        const bool ropt = remote_opt_on();
         std::atomic<bool> quit{false};
         std::atomic<bool> reading{false};   // a message's header is in, the rest not yet queued
         bool admitted = false;              // (under mu) the serving thread took this connection's hello: read on
@@ -1492,7 +1599,7 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                 }
                 if (first_read) {
                     // (read whole above)
-                } else if (!recv_header(fd, *link.tls, link.rx, in.h, in.err)) {
+                } else if (rearm_quickack(fd), !recv_header(fd, *link.tls, link.rx, in.h, in.err)) {
                     in.closed = true;
                 } else {
                     const StageMsg type = (StageMsg) in.h.type;
@@ -1520,9 +1627,22 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                             if (!drain(fd, *link.tls, link.rx, in.h.bytes, in.err)) in.closed = true;
                         } else {
                             in.tok32.resize((size_t) T);
-                            in.rows.resize(rows);
+                            float* dst_rows = nullptr;
+                            if (ropt && buf.run_in != nullptr) {
+                                {
+                                    std::unique_lock<std::mutex> lk(mu);
+                                    cv.wait(lk, [&] { return !sync->run_busy || quit.load(); });
+                                    if (quit.load()) break;
+                                    sync->run_busy = true;
+                                }
+                                in.run_direct = true;
+                                dst_rows = buf.run_in;
+                            } else {
+                                in.rows.resize(rows);
+                                dst_rows = in.rows.data();
+                            }
                             if (!recv_all(fd, *link.tls, link.rx, in.tok32.data(), (size_t) T * 4, in.err) ||
-                                !recv_rows(fd, *link.tls, link.rx, fmt, in.rows.data(), (size_t) T,
+                                !recv_rows(fd, *link.tls, link.rx, fmt, dst_rows, (size_t) T,
                                            (size_t) buf.handoff_floats, wire, in.decode_ms, in.err))
                                 in.closed = true;
                         }
@@ -1539,10 +1659,10 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                         } else {
                             {   // a free buffer: the serving thread releases one when it has read that chunk
                                 std::unique_lock<std::mutex> lk(mu);
-                                cv.wait(lk, [&] { return !slot_busy[0] || !slot_busy[1] || quit.load(); });
+                                cv.wait(lk, [&] { return !sync->slot_busy[0] || !sync->slot_busy[1] || quit.load(); });
                                 if (quit.load()) break;
-                                in.slot = !slot_busy[0] ? 0 : 1;
-                                slot_busy[in.slot] = true;
+                                in.slot = !sync->slot_busy[0] ? 0 : 1;
+                                sync->slot_busy[in.slot] = true;
                             }
                             // (fp32 straight into the free buffer; another format a slice at a time, converted into it)
                             in.tok64.resize((size_t) T);
@@ -1772,16 +1892,18 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                 next_host = cand_host;
                 break;
             }
-            if (in.closed) { err = in.err; break; }
             auto release = [&] {
-                if (in.slot < 0) return;
+                if (in.slot < 0 && !in.run_direct) return;
                 {
                     std::lock_guard<std::mutex> lk(mu);
-                    slot_busy[in.slot] = false;
+                    if (in.slot >= 0) sync->slot_busy[in.slot] = false;
+                    if (in.run_direct) sync->run_busy = false;
                 }
                 in.slot = -1;
+                in.run_direct = false;
                 cv.notify_all();
             };
+            if (in.closed) { release(); err = in.err; break; }
             const StageMsg type = (StageMsg) in.h.type;
             // a first message that is not a whole hello ends the connection after its answer (its reader read nothing
             // after it, nor its body: the size it claims is not counted)
@@ -1851,12 +1973,14 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
             }
             case StageMsg::Run: {
                 const int T = (int) in.h.a;
-                std::memcpy(buf.run_in, in.rows.data(), in.rows.size() * 4);
+                if (!in.run_direct && !in.rows.empty())
+                    std::memcpy(buf.run_in, in.rows.data(), in.rows.size() * 4);
                 stats.ms_decode += in.decode_ms;
                 std::string e;
                 bool ok;
                 if (!pending_err.empty() || !pos_err.empty()) { e = take_pending(); ok = false; }
                 else ok = h.run(T, in.tok32.data(), in.h.b, e);
+                release();   // buf.run_in consumed by h.run(); reader may receive the next window now
                 if (!ok) { keep = reply_error(e); break; }
                 run_pos0 = in.h.b;
                 StageHeader r;
@@ -1894,7 +2018,24 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                 // last chunk's) uses the other
                 float* const out = buf.pf_out[out_buf];
                 if (!pending_err.empty() || !pos_err.empty()) { e = take_pending(); ok = false; }
-                else ok = h.prefill(in.tok64.data(), T, in.h.b, in.h.c & 0xff, skip, buf.pf_in[in.slot], out, e);
+                else if (h.prefill_with_release) {
+                    const int pf_slot = in.slot;
+                    auto done = std::make_shared<std::atomic<bool>>(false);
+                    auto rel_early = [sync, pf_slot, done]() {
+                        if (pf_slot < 0 || done->exchange(true, std::memory_order_acq_rel)) return;
+                        {
+                            std::lock_guard<std::mutex> lk(sync->mu);
+                            sync->slot_busy[pf_slot] = false;
+                        }
+                        sync->cv.notify_all();
+                    };
+                    ok = h.prefill_with_release(in.tok64.data(), T, in.h.b, in.h.c & 0xff, skip, buf.pf_in[in.slot],
+                                                out, rel_early, e);
+                    rel_early();
+                    in.slot = -1;
+                } else {
+                    ok = h.prefill(in.tok64.data(), T, in.h.b, in.h.c & 0xff, skip, buf.pf_in[in.slot], out, e);
+                }
                 release();   // the chunk is read (its rows were uploaded before `prefill` returned)
                 if (!ok) { keep = reply_error(e); break; }
                 pos = in.h.b + T;

@@ -4580,6 +4580,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const auto tsetup = Clock::now();
         // ---- embeddings, broadcast to the four streams - or, in a later stage of a layer split, the rows the
         // previous stage handed on
+        struct HandInCbGuard {
+            cudaStream_t s = nullptr;
+            bool armed = false;
+            ~HandInCbGuard() {
+                if (armed && s != nullptr) (void) cudaStreamSynchronize(s);
+            }
+        } hand_in_cb_guard{m.cs, false};
         if (hand_in_ != nullptr && hand_ev_ != nullptr && hand_pieces_ > 0) {
             // STRATA_HANDOFF_PIPE: each piece's upload waits on the GPU for its download on the stage before.  The
             // stage before split the chunk it handed on (n rows); one chunk here is all of it, otherwise (a smaller
@@ -4616,6 +4623,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 cudaSuccess) {
                 err = "prefill: the layer split's hand-off upload failed";
                 return false;
+            }
+            if (on_hand_in_done && c0 + T >= n) {
+                auto* cb = new std::function<void()>(std::move(on_hand_in_done));
+                on_hand_in_done = nullptr;
+                if (cudaLaunchHostFunc(m.cs, [](void* p) {
+                        auto* fn = static_cast<std::function<void()>*>(p);
+                        (*fn)();
+                        delete fn;
+                    }, cb) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    delete cb;   // caller still guarantees release on run() exit
+                } else {
+                    hand_in_cb_guard.armed = true;
+                }
             }
         }
 #ifdef STRATA_WITH_LOOP
@@ -8186,16 +8207,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
 #endif
         if (next_ != nullptr || remote_send) {
-            // The current hand-off slot was used two chunks ago.
+            static const bool pf_remote_opt = [] {
+                const char* v = std::getenv("STRATA_REMOTE_OPT");
+                return v != nullptr && v[0] == '1' && v[1] == '\0';
+            }();
+            // The current hand-off slot `h = m.hand[hand_buf_]` was used two chunks ago (distinct from `send_run_`,
+            // which is currently sending `m.hand[hand_buf_ ^ 1]`). With opt-in STRATA_REMOTE_OPT=1, perform this
+            // chunk's D2H copy first so it overlaps with the previous chunk's network send, then join `send_run_`.
+            // Default (unset): join `send_run_` before D2H, identical to main.
             float* h = m.hand[hand_buf_];
-            // remote-stage: the sends go out in order, one at a time - the last chunk's first (so the one two chunks
-            // ago, which used this slot, is out too)
             const auto t_layers = Clock::now();
-            if (remote_send && send_run_.valid()) {
+            if (!pf_remote_opt && remote_send && send_run_.valid()) {
                 const SendWait wait(send_allow_s_);
                 if (!send_run_.get()) { err = send_err_; return false; }
             }
-            const auto t_sent = Clock::now();
+            const auto t_sent_pre = Clock::now();
             // (0 with remote_send: a remote stage's prompt path has no local next stage, and only that one makes the
             // pieces' events - so the remote send below always reads a hand-off the host has waited for)
             const int hp = m.hand_pieces;
@@ -8244,15 +8270,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 err = std::string("prefill: the layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
+            const auto t_d2h_done = Clock::now();
+            if (pf_remote_opt && remote_send && send_run_.valid()) {
+                const SendWait wait(send_allow_s_);
+                if (!send_run_.get()) { err = send_err_; return false; }
+            }
+            const auto t_sent = Clock::now();
             // remote-stage, STRATA_REMOTE_TIMING=1: this stage's own time per chunk (the layer-split tuner reads it)
             static const bool rt = [] { const char* v = std::getenv("STRATA_REMOTE_TIMING"); return v && v[0] == '1'; }();
             if (remote_send && rt)
                 std::fprintf(stderr, "strata prefill: layers %lld-%lld, chunk T=%lld at %lld: own %.0f ms, waited %.0f ms "
                                      "for the previous send\n",
                              (long long) stage_lb_, (long long) stage_le_ - 1, (long long) T, (long long) p0,
-                             std::chrono::duration<double, std::milli>(t_layers - tsetup).count() +
-                                 std::chrono::duration<double, std::milli>(Clock::now() - t_sent).count(),
-                             std::chrono::duration<double, std::milli>(t_sent - t_layers).count());
+                             std::chrono::duration<double, std::milli>((pf_remote_opt ? t_d2h_done : t_layers) - tsetup).count(),
+                             std::chrono::duration<double, std::milli>(pf_remote_opt ? (t_sent - t_d2h_done) : (t_sent_pre - t_layers)).count());
 #ifdef STRATA_WITH_LOOP
 #if defined(STRATA_HAVE_DFLASH2)
             // this stage's DFlash2 prompt taps: the landing waits for every tapping stage's rows (a looped adapter only:
@@ -8267,7 +8298,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             // may already have forwarded its older chunk to later GPUs.
             if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
             if (remote_send) {   // remote-stage: the worker reads the rest of the layers of this chunk
-                const int64_t flags = single_chunk ? 1 : 0;
+                static const bool async_refill = [] {
+                    const char* v = std::getenv("STRATA_REMOTE_ASYNC_REFILL");
+                    return v != nullptr && v[0] == '1' && v[1] == '\0';
+                }();
+                const bool is_last_chunk = (c0 + T >= n);
+                const int64_t flags = (single_chunk ? 1 : 0) | ((async_refill && is_last_chunk) ? 2 : 0);
                 const int64_t skip = std::max<int64_t>(0, std::min<int64_t>(remote_rows_from_ - p0, T));   // unread rows
                 send_err_.clear();
                 send_run_ = std::async(std::launch::async, [this, tokens, c0, T, p0, flags, h, skip] {
@@ -8392,6 +8428,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
+            hand_in_cb_guard.armed = false;
             const auto toc2 = Clock::now();
             if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
             if (on_chunk && !on_chunk(m.R, T, p0, err)) return false;
@@ -10440,10 +10477,20 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
 #endif
     const bool body_ok = run_impl(tokens, n, pos0, err);
 
+    bool post_send_ok = true;
+    std::string post_send_err;
+    if (body_ok && remote_send && on_remote_last_sent) {
+        post_send_ok = on_remote_last_sent(post_send_err);
+    }
+
     std::string drain_err;
     const bool drain_ok = drain_pipeline(drain_err);
 
     if (!body_ok) return false;
+    if (!post_send_ok) {
+        err = post_send_err;
+        return false;
+    }
     if (!drain_ok) {
         err = drain_err;
         return false;
