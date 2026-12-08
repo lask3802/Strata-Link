@@ -440,6 +440,8 @@ aliases `/health`, and `/v1/status` exposes `loaded` and `auto_load`.
 main process; the worker on the other PC keeps its layers in RAM. `"after_unload"` can stop it (a worker under
 `terminal/tools/stage_node.py`: its agent's `POST /stop`), and `"before_load"` start it again (`POST /start`; with
 `"before_load_strict": true` a worker that did not start makes the load answer **503** instead of loading without it).
+A worker that is one of its agent's named commands (`"services"` in node.json) is stopped and started with
+`terminal/tools/stage_service.py` instead ([REMOTE_STAGE.md](REMOTE_STAGE.md)).
 With `"model_control"` the Monitor tab shows a Model card: Unload and Load of this server's model (the header button's,
 with its checks), and Load of another model that this port can serve instead:
 
