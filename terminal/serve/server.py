@@ -4991,6 +4991,9 @@ class Service:
         self.after_unload = None
         self.after_unload_timeout_s = 300.0
         self.after_unload_result = None                  # the last run: None, "ok" or why it failed
+        # a load was tried (or the server started) since after_unload last succeeded: what before_load takes (a remote
+        # stage's worker) may be held with no engine here - a failed load, a crashed engine
+        self.after_unload_owed = False
         # (opt-in) "session_on_unload": an unload (POST /unload, the Monitor's Unload, the idle unload) saves the
         # conversation to slot_save_path first, and the next load restores it (restore_after_load)
         self.session_on_unload = False
@@ -5694,6 +5697,7 @@ class Service:
             return
         if self.loaded() and not self._vision_down():
             return
+        self.after_unload_owed = True
         hook_failed = None
         if self.before_load:
             cmd = self.before_load
@@ -6060,6 +6064,7 @@ class Service:
             if not self.engine.alive():
                 self._release_orphan_encoder()                  # POST /unload gives the card back even when the engine already died (#4352)
                 self._clear_prompt_caches()
+                self._run_owed_after_unload(idle_for)
                 return "not loaded"
             with self.status_lock:
                 if self.status.get("busy") or self.status.get("queued"):
@@ -6143,6 +6148,18 @@ class Service:
             print(f"[strata] removed {gone} temporary file{'s' if gone > 1 else ''} the ended save left in "
                   f"{self.slot_save_path}", flush=True)
 
+    def _run_owed_after_unload(self, idle_for: float | None) -> None:
+        """unload() with no engine running, under the fifo: after_unload when it is still owed, with the checks an
+        unload makes (nothing queued, idle long enough, no switch under way).  A failed one is tried again."""
+        if not self.after_unload or not self.after_unload_owed or self.switching:
+            return
+        with self.status_lock:
+            if self.status.get("busy") or self.status.get("queued"):
+                return
+        if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
+            return
+        self.run_after_unload()
+
     def run_after_unload(self) -> None:
         """The after_unload command (opt-in), once the engine has stopped.  Its failure is logged and kept in
         after_unload_result; the model is unloaded either way (the before_load command copes with what is left)."""
@@ -6174,6 +6191,7 @@ class Service:
         except (OSError, subprocess.SubprocessError) as e:
             why = f"it could not run ({e})"
         self.after_unload_result = "ok" if why is None else why
+        self.after_unload_owed = why is not None
         if why is not None:
             print(f"[strata] the after_unload command failed ({why}); the model is unloaded", flush=True)
 
@@ -11348,6 +11366,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                   f"{svc.after_unload_timeout_s:g} s", flush=True)
     try:
         svc.after_unload = after_unload_setting(cfg.get("after_unload"))
+        svc.after_unload_owed = svc.after_unload is not None   # (the worker may already run, started with this server)
         svc.model_control = model_control_setting(cfg.get("model_control"))
         svc.topology_profiles = startup_topology if startup_topology is not None else topology_profiles_setting(cfg.get("topology_profiles"))
     except (TypeError, ValueError) as e:

@@ -489,6 +489,19 @@ python3 terminal/tools/stage_node.py node.json
   that a main process elsewhere switches to, for example DeepSeek's expert server behind a server's `model_control`
   (DETAILS.md, "Sharing the GPU"). A command that leaves a daemon behind (`setsid nohup`) still returns: the output is
   read from a file, not a pipe. A daemon it starts runs in the agent's service, so restarting the agent's unit ends it.
+- **Giving the worker's VRAM back while the server is idle** (opt-in, for a worker that is one of those services):
+  an unload ends only the main process, so the server's hooks stop and start the worker with
+  `terminal/tools/stage_service.py`:
+  ```json
+  "idle_unload_s": 600,
+  "after_unload": ["python3", "tools/stage_service.py", "--agent", "https://NODE:7840", "--tls-dir", "KEYS", "worker", "stop"],
+  "before_load": ["python3", "tools/stage_service.py", "--agent", "https://NODE:7840", "--tls-dir", "KEYS", "worker", "start"],
+  "before_load_strict": true,
+  "before_load_timeout_s": 270
+  ```
+  The request that finds the model unloaded waits for both nodes to load again, and the conversation cache is gone,
+  so its whole prompt is read again. With `before_load_strict` a worker that did not start (the card is in use)
+  answers **503** with the start command's first line.
 - Shipped files are sparse: on Windows they are marked sparse and grown with `SetEndOfFile` (NTFS and ReFS would
   otherwise write the gaps as zeros), so 84.77 GiB of shards holding 8 layers took 11.94 GiB of disk. A drive that
   cannot hold sparse files (FAT32, exFAT) is refused with that reason.

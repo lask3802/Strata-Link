@@ -416,7 +416,7 @@ By default the model stays loaded until you close Strata. Three server options, 
 | `--min-free-vram-mib 11000` | `"min_free_vram_mib": 11000` | Load an unloaded model only when that much VRAM is free (it waits up to 15 s for memory being given back). Otherwise answer **503** "the GPU is in use by another program". With several GPUs it checks the first one. |
 | `--before-load "cmd"` | `"before_load": "cmd"` or `["cmd", "arg"]` | A command run before the model is loaded again, for example one that unloads another server's model. |
 | | `"before_load_timeout_s": 120` | How long that command may run. When it fails or times out, the free VRAM decides: with `min_free_vram_mib` set and not enough free, the request gets **503** with `Retry-After`; otherwise the model loads with a warning. `"before_load_strict": true` always refuses on a failure; `"before_load_ignore_failure": true` always loads. |
-| | `"after_unload": "cmd"` or `["cmd", "arg"]` | A command run after the engine stopped on an unload (`POST /unload` or the idle unload), for example one that stops a remote stage's worker on its PC. `"after_unload_timeout_s"` (default 300) bounds it; at the timeout the command and what it started are ended. A failure is logged and shown on the Monitor's Model card; the model is unloaded either way. |
+| | `"after_unload": "cmd"` or `["cmd", "arg"]` | A command run after the engine stopped on an unload (`POST /unload` or the idle unload), for example one that stops a remote stage's worker on its PC. It also runs on an unload that finds no engine (it crashed, or a load failed) while it has not yet succeeded since the last load was tried. `"after_unload_timeout_s"` (default 300) bounds it; at the timeout the command and what it started are ended. A failure is logged and shown on the Monitor's Model card; the model is unloaded either way. |
 | | `"session_on_unload": true` | Before an unload stops the engine (`POST /unload`, the Monitor's Unload, the idle unload), save the conversation to `<slot_save_path>/unload-session.bin`; the next load restores it and deletes the file. Needs `"slot_save_path"`; off with parallel requests. A failed save, or one not done in `"session_on_unload_timeout_s"` (default 120, at most 3600; the engine is then ended), is logged and the unload goes on. The unload holds the request queue meanwhile: a peer server's `before_load` that calls this server's `/unload` needs a longer `before_load_timeout_s`. On a remote stage the worker needs `--stage-session-dir` ([remote-stage/SESSIONS.md](remote-stage/SESSIONS.md)). |
 
 `POST /unload` unloads now (`409` while a request is running; `?wait=1` waits for the running turn, up to 300 s, or
@@ -440,6 +440,8 @@ aliases `/health`, and `/v1/status` exposes `loaded` and `auto_load`.
 main process; the worker on the other PC keeps its layers in RAM. `"after_unload"` can stop it (a worker under
 `terminal/tools/stage_node.py`: its agent's `POST /stop`), and `"before_load"` start it again (`POST /start`; with
 `"before_load_strict": true` a worker that did not start makes the load answer **503** instead of loading without it).
+A worker that is one of its agent's named commands (`"services"` in node.json) is stopped and started with
+`terminal/tools/stage_service.py` instead ([REMOTE_STAGE.md](REMOTE_STAGE.md)).
 With `"model_control"` the Monitor tab shows a Model card: Unload and Load of this server's model (the header button's,
 with its checks), and Load of another model that this port can serve instead:
 
