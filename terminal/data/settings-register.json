@@ -51275,6 +51275,42 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_NEMOTRON3_CUDA_FAST",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/nemotron3/nemotron3_main.cpp",
+          "line": 227,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": null,
+      "code_default": null,
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [
+        "docs/NEMOTRON_CASCADE_3.md:28",
+        "docs/NEMOTRON_CASCADE_3.md:69"
+      ],
+      "first_commit": "cb048e6dce",
+      "first_date": "2026-12-21",
+      "since": null,
+      "last_commit": "cb048e6dce",
+      "last_date": "2026-12-21",
+      "status": "opt-in",
+      "owner": "engine/nemotron3",
+      "note": "strata-nemotron3 only: =1 (anything but 0) with --cuda turns on the --cuda-fast kernels (__dp4a Q4_0/Q8_0 x Q8_0S GEMV/GEMM, device Top-K MoE, transposed Mamba-2, tiled prefill). Off by default: --cuda keeps the FP32-dequant kernels of ca73202c8. The CUDA mode is in model_hash(), so a remote stage refuses a peer in the other mode.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_NIB_GU_PROTO",
       "backends": [
         "cuda-hip"
@@ -79500,6 +79536,41 @@
       "status": "opt-in",
       "owner": "net/remote-stage",
       "note": "Strata Link: silence after which a new main may take a worker over (default 30 s)",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
+      "name": "STRATA_REMOTE_TIMEOUT_MS",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/nemotron3/nemotron3_remote.cpp",
+          "line": 101,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "int",
+      "default_state": null,
+      "code_default": "300000",
+      "engine_sets": [],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [
+        "docs/NEMOTRON_CASCADE_3.md:77"
+      ],
+      "first_commit": "ee7e5902ee",
+      "first_date": "2026-12-21",
+      "since": null,
+      "last_commit": "ee7e5902ee",
+      "last_date": "2026-12-21",
+      "status": "research",
+      "owner": "engine/nemotron3",
+      "note": "strata-nemotron3 remote stage only: socket send/receive timeout in ms for the TLS handshake, HELLO, partial frames and replies (default 300000; 0 turns the timeout off). The worker waits between whole requests with poll() and no timeout, so an idle link is not closed. The tests set 220 to check that.",
       "retire_after": "",
       "retired_in": ""
     },
