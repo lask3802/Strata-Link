@@ -3,7 +3,6 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "strata/prefill/prefill.hpp"
-#include "strata/core/tap_plan.hpp"
 #include "strata/core/env_flag.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
 #include "strata/prefill/copy_events.hpp"

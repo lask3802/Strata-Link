@@ -740,6 +740,8 @@ def pack_target(data_dir: str | Path | None = None, pack: str | Path | None = No
                 try:
                     if parts[1] in ("hidden", "vocab"):
                         want[parts[1]] = int(parts[2])
+                    elif parts[1] == "tap" and parts[2] in TAP_STYLES:
+                        want["tap"] = parts[2]
                     elif parts[1] == "taps":
                         want["taps"] = tuple(int(x) for x in parts[2].split(","))
                 except ValueError:
@@ -1233,7 +1235,8 @@ def custom_pack(cfg: dict[str, Any] | None) -> Path | None:
     if not text:
         return None
     try:
-        return Path(text).expanduser()
+        path = Path(text).expanduser()
+        return Path(cfg["cwd"]).expanduser() / path if cfg.get("cwd") and not path.is_absolute() else path
     except (OSError, ValueError):
         return None
 
@@ -1264,7 +1267,7 @@ def custom_tap(cfg: dict[str, Any] | None) -> str | None:
     if not raw:
         raw = cfg.get("draft_tap")
     text = str(raw or "").strip().lower()
-    return text if text in TAP_STYLES else None
+    return "block-input" if text in ("block", "block_input") else text if text in TAP_STYLES else None
 
 
 _PACK_MAGIC = b"DF2P"             # tools/dflash2_pack.py: "DF2P", u32 version 1, u32 index length, the index, then the tensors
@@ -1304,7 +1307,7 @@ def custom_pack_ok(path: str | Path | None) -> bool:
         marker = p.with_name(p.name + ".ok")
         try:
             known = json.loads(marker.read_text(encoding="utf-8"))
-            if known.get("size") == stat.st_size and known.get("mtime_ns") == stat.st_mtime_ns and known.get("sha256"):
+            if isinstance(known, dict) and known.get("size") == stat.st_size and known.get("mtime_ns") == stat.st_mtime_ns and known.get("sha256"):
                 return True
         except (OSError, ValueError):
             pass
@@ -1587,7 +1590,9 @@ def engine_flags(pack: str | Path, vocab: str | Path | None = None, form: str | 
     where: tuple[str, ...] = ()
     if vocab:
         where = ("--mtp", str(Path(vocab).parent)) if form == FORM_DIR else ("--mtp-draft-vocab", str(vocab))
-    extra: tuple[str, ...] = ("--draft-tap", tap) if tap in TAP_STYLES and (tap != "output" or knows_draft_tap(engine)) else ()
+    if tap in ("block", "block_input"):
+        tap = "block-input"
+    extra: tuple[str, ...] = ("--draft-tap", tap) if tap and (tap != "output" or knows_draft_tap(engine)) else ()
     return ("--draft", "dflash2", "--draft-model", str(pack), "--draft-fallback", "none", *where, "--spec", str(SPEC_WINDOW), "--draft-conf", f"{DRAFT_CONF:g}", *extra)
 
 
@@ -1745,6 +1750,8 @@ def blocked_by(args: list[Any], *, split: bool = False, slots: int = 0, named: b
 
     ``slot_drafts``: Auto on the class whose slot drafts are the default (slot_drafts_by_default says so; the caller asks it): the same as ``named`` for the request slots."""
     items = [str(a) for a in args or []]
+    if "--remote-stage" in items:
+        return True  # the worker does not return DFlash2 taps
     if str(backend or "").lower().split(":")[0] == "sycl":
         # #5747: the Intel engine runs DFlash2 for one card and one request at a time only (sycl/src/program/generate.cpp refuses a
         # layer split, --batch slots and --pipeline-windows at start, "--draft dflash2 is for one card and one request at a time"), so
@@ -2326,10 +2333,11 @@ def needs_tuned(mode: Any, *, klass: str = "other", model_name: str | None = Non
 
 
 def needs_mtp(mode: Any, *, klass: str = "other", model_name: str | None = None, family: str | None = None, backend: str | None = None,
-              archs: Any = None, mtp_here: bool | None = None, args: list[Any] | None = None, vram_mib: float | None = None, **_ignored: Any) -> bool:
+              archs: Any = None, mtp_here: bool | None = None, args: list[Any] | None = None, vram_mib: float | None = None,
+              pack: str | Path | None = None, engine=None, **_ignored: Any) -> bool:
     """Would this choice use the MTP layer, and is it not on this computer yet? (A new install fetches only the drafter it will use; this is what a later switch
     to the MTP fetches, once.)"""
-    return choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib) == "mtp" and mtp_here is False
+    return choice_of(mode, model_name=model_name, family=family, backend=backend, archs=archs, args=args, vram_mib=vram_mib, pack=pack, engine=engine) == "mtp" and mtp_here is False
 
 
 #: The engine options of the DFlash2 drafter; none of them goes with the MTP.
@@ -2508,7 +2516,7 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
         return Decision("dflash2", "dflash2", flags=flags)
     pinned_pack = _flag_value(mine, "--draft-model")     # the person's own drafter file, in either place: the config's keys or --draft-model in user_args
     name = cfg.get("model_name")
-    named_pack = custom_pack(cfg) or (Path(pinned_pack) if pinned_pack else None)     # a named pack is the person's assertion: the family gate does not apply
+    named_pack = custom_pack(cfg) or custom_pack({"draft_model": pinned_pack, "cwd": cfg.get("cwd")})     # a named pack is the person's assertion: the family gate does not apply
     fit = ""
     if not supported_model(name, family, pack=named_pack):
         # the name is not one setup writes: what the FILE is decides (a renamed Flash-Next file, a hand-written config, a feed model under its own name); Coder, NVFP4 and Swift stay out by name
@@ -2582,10 +2590,15 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     if cfg.get("mtp") is False and normalize(mode) == "auto":
         mode = "off"                                          # "Draft layer (MTP)" turned off by the person, and no drafter chosen since: no drafter
     tap = custom_tap(cfg) or (_flag_value(mine, "--draft-tap") or None)     # which tensor of each target layer the pack reads (block-input for a Qwen4-style checkpoint)
+    if named_pack and not tap:
+        tap = pack_target(data_dir, named_pack).get("tap")
+    if tap in ("block", "block_input"):
+        tap = "block-input"
+    tap_blocked = tap == "block-input" and (backend not in ("cuda", "hip") or not knows_draft_tap(engine))
     slot_drafts = slot_drafts_by_default(mode, backend=backend, archs=archs, vram_mib=vram_mib, args=args, slots=slots, split=split,
                                          drafter_here=vocab is not None and form != FORM_NONE and (pack_ready(None, named_pack) if named_pack is not None else drafter_ready(data_dir, name, backend)))
     decision = decide(mode, model_name=name, family=family, data_dir=data_dir, backend=backend, archs=archs,
-                      mtp_here=mtp_here, blocked=blocked_by(strip_draft_flags(args), split=split, slots=slots, named=normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts) or form == FORM_NONE,
+                      mtp_here=mtp_here, blocked=tap_blocked or blocked_by(strip_draft_flags(args), split=split, slots=slots, named=normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts) or form == FORM_NONE,
                       vocab_here=vocab is not None, args=strip_mtp_flags(strip_draft_flags(args)), vram_mib=vram_mib,
                       slots_none=slots_draft_nothing(args, slots), pack=named_pack, tap=tap,     # request slots with no --batch-mtp draft nothing: say that, not "DFlash2 isn't available in this mode" (MTP slot drafts keep that line)
                       mtp_dropped=batch_mtp_dropped(args, slots, stages))                # --batch-mtp on a layer split with pipelined groups: the engine drops it, same line
