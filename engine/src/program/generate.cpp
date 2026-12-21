@@ -6067,8 +6067,14 @@ int main(int argc, char** argv) {
                                   (o.stage_end >= 0 && (o.stage_end <= o.stage_begin ||
                                                         o.stage_end >= strata::core::kCompiledGeometry.n_layers))))
             why = "a relay worker needs both --stage-end K2 (--stage-begin < K2 < the layer count) and --stage-next HOST:PORT";
-        else if (o.batch > 0 || o.peer_device >= 0)
-            why = "it does not support --batch or --peer-device";
+        else if (o.peer_device >= 0)
+            why = "it does not support --peer-device";
+        else if (o.batch > 0 && stage_worker && o.stage_end >= 0)
+            why = "a relay --stage-worker does not support --batch";
+        else if (o.batch > 0 && o.batch_groups > 1)
+            why = "remote-stage --batch runs in one serial group (do not set --batch-groups > 1)";
+        else if (o.batch > 0 && o.pipeline_windows > 0)
+            why = "remote-stage does not combine --batch with --pipeline-windows";
         else if (stage_worker && o.pipeline_windows > 0)   // the main process's flag: the worker runs no speculative window
             why = "--pipeline-windows is the main process's (--remote-stage), not a worker's";
         // (0.1.44: the head-alias loan is laid out for a single-GPU whole model; the worker has no head)
@@ -10021,7 +10027,8 @@ int main(int argc, char** argv) {
     uint64_t batch_direct_slot_saved_ss_bytes = 0;
     auto eval_batch_direct_slot = [&](bool batch_df2_req, bool batch_mtp_on) {
         strata::program::batch_direct_slot::Config cfg;
-        cfg.env_on = strata::program::batch_direct_slot::env_enabled(::strata::program::RuntimeConfig::value("STRATA_BATCH_DIRECT_SLOT"));
+        cfg.env_on = !remote_main && !stage_worker &&
+                     strata::program::batch_direct_slot::env_enabled(::strata::program::RuntimeConfig::value("STRATA_BATCH_DIRECT_SLOT"));
         cfg.serve = o.serve;
         cfg.batch = o.batch;
 #if defined(STRATA_GPU_METAL)
@@ -10550,7 +10557,7 @@ int main(int argc, char** argv) {
         if (asked && !shared_kv_arenas.empty()) {
             if (!slot_kv_default) std::fprintf(stderr, "strata generate: STRATA_SLOT_KV_ELASTIC is off (superseded by STRATA_SHARED_KV_POOL=1)\n");
         } else {
-            slot_kv_elastic = asked && !multi_gpu && o.kv_resident <= 0 && !o.vram_elastic && o.peer_device < 0 &&
+            slot_kv_elastic = asked && !multi_gpu && !remote_main && !stage_worker && o.kv_resident <= 0 && !o.vram_elastic && o.peer_device < 0 &&
                               strata::core::vmm_available() && !strata::core::qsa_kv_elastic();
             if (asked && !slot_kv_elastic && !slot_kv_default)
                 std::fprintf(stderr, "strata generate: STRATA_SLOT_KV_ELASTIC is off (requires one GPU, resident KV, VMM, no --vram-elastic/--peer-device)\n");
@@ -10561,7 +10568,7 @@ int main(int argc, char** argv) {
             bool gdn_explicit = false;
             const bool gdn_req = strata::core::slot_gdn_elastic_requested(slot_gdn_env, strata::core::kqp_parallel_active());
             (void) strata::core::slot_gdn_elastic_parse(slot_gdn_env, gdn_explicit);
-            slot_gdn_elastic = gdn_req && !multi_gpu && stages.empty() && !o.vram_elastic && o.peer_device < 0 &&
+            slot_gdn_elastic = gdn_req && !multi_gpu && !remote_main && !stage_worker && stages.empty() && !o.vram_elastic && o.peer_device < 0 &&
                                strata::core::vmm_available() && !strata::core::qsa_kv_elastic();
             if (gdn_req && !slot_gdn_elastic && gdn_explicit)
                 std::fprintf(stderr, "strata generate: STRATA_SLOT_GDN_ELASTIC is off (requires single-GPU CUDA with VMM and no --vram-elastic/--peer-device)\n");
@@ -10725,8 +10732,8 @@ int main(int argc, char** argv) {
         } slot_e12_scope;
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
-            const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
-            const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
+            const int64_t lo = k == 0 ? own_lo : stages[k - 1]->lb;
+            const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : own_hi) : stages[k - 1]->le;
             const strata::core::OnDevice on_k(dev);
             strata::core::SessionState& main_k = k == 0 ? ss : stages[k - 1]->ss;
             strata::core::SharedKvSessionConfig slot_cfg{};
@@ -18101,6 +18108,18 @@ int main(int argc, char** argv) {
                 ver_same.set_remote(remote_run_of(out0, rx),
                                     [&remote_link](int n_keep, std::string& e) { return remote_link.commit(n_keep, e); },
                                     [&remote_link] { remote_link.abort(); });
+                if (o.batch > 0) {
+                    ver_same.set_remote_batch(
+                        [&remote_link, out0, rx, HBF, D = g.hc * g.n_embd](const int* rows, int S, const int32_t* tokens,
+                                                                           const int64_t* pos, std::string& e) {
+                            const size_t reply_w = remote_link.return_r() ? (size_t) D : (size_t) HBF;
+                            return remote_link.batch_run(rows, S, tokens, pos, out0, (size_t) S * HBF, rx,
+                                                         (size_t) S * reply_w, e);
+                        },
+                        [&remote_link](const int* keep, int n_slots, std::string& e) {
+                            return remote_link.batch_commit(keep, n_slots, e);
+                        });
+                }
             }
 #ifdef STRATA_WITH_LOOP
             size_t cyc_visits = 0;
@@ -18304,6 +18323,8 @@ int main(int argc, char** argv) {
             // as a middle stage of a split does
             ver.set_stage(own_lo, own_hi, in_d, stage_relay ? relay_d : out_d);
             ver.set_no_head(!stage_relay);
+            if (o.batch > strata::kernels::kVerifyNarrowT)
+                ver.set_handoff_rows(strata::kernels::kVerifyMaxT);
         }
         ver.set_remote_expert_opt(remote_opt.get());
         // A physical hit can still be a CPU job for the reference cache.
@@ -18645,6 +18666,14 @@ int main(int argc, char** argv) {
                 if (piped_mtp && bslot_ss.size() > 1 &&
                     !vk.init_deferred_commit(std::max<int>(strata::kernels::kVerifyNarrowT, pm_group_rows() * std::max(1, o.batch_groups)), err)) {
                     std::fprintf(stderr, "strata serve: STRATA_PIPED_MTP, stage %zu: %s\n", k + 1, err.c_str());
+                    return 1;
+                }
+            }
+            if (remote_main) {
+                std::vector<strata::core::SessionState*> ptrs;
+                for (auto& u : bslot_ss[0]) ptrs.push_back(u.get());
+                if (!ver_same.init_slots(ptrs, err)) {
+                    std::fprintf(stderr, "strata serve: --batch, remote head stage: %s\n", err.c_str());
                     return 1;
                 }
             }
@@ -19053,11 +19082,18 @@ int main(int argc, char** argv) {
         strata::core::ConversationSpill spill;
         std::optional<strata::core::SessionFileIdentity> spill_id;
         strata::core::SpillCost spill_cost;   // only conversations whose re-read costs more than the disk round trip go there
-        // (not with --remote-stage: a parked conversation's other half is the worker's park, which a file here would not hold)
-        if (conversations.enabled() && stages.empty() && remote_main && o.conversation_spill_mib > 0)
-            std::fprintf(stderr, "strata serve: conversation cache: no SSD tier: --remote-stage (the worker holds the other half "
-                                 "of each parked conversation)\n");
-        if (conversations.enabled() && stages.empty() && !remote_main && o.conversation_spill_mib != 0) {
+        // remote-stage session files (docs/remote-stage/SESSIONS.md): the worker of the current connection keeps its
+        // half of SAVE / RESTORE and persistent SSD spill (its hello lists kStageCapSession; set at every connect)
+        bool remote_session_on = false;
+        bool remote_spill_warned = false;
+        // batch slot hooks bound once `bs` exists (remote_roots keeps slot checkpoints; remote_relink clears cached slots)
+        std::function<void(std::vector<int64_t>&)> remote_slot_ids;
+        std::function<void()> remote_clear_slots;
+        std::function<bool()> spill_park_idle_slot;
+        // Opt-in on --remote-stage: enabled when --conversation-spill-persist or --conversation-spill-mib > 0 is passed
+        // (and runtime-gated on remote_session_on so workers without --stage-session-dir never write half-files).
+        if (conversations.enabled() && stages.empty() && o.conversation_spill_mib != 0 &&
+            (!remote_main || o.conversation_spill_persist || o.conversation_spill_mib > 0)) {
             std::filesystem::path root;
             if (!o.conversation_spill_dir.empty()) {
                 root = o.conversation_spill_dir;
@@ -19111,6 +19147,16 @@ int main(int argc, char** argv) {
         // and the model's identity is known (it is fingerprinted once, here, never on the writer thread).
         auto spill_ready = [&](const strata::core::SavedConversation& img, const char* why) -> bool {
             if (!spill.enabled() || !img.stage_images.empty()) return false;
+            if (remote_main) {
+                if (!remote_session_on || !remote_link.connected()) {
+                    if (!remote_spill_warned && !remote_session_on) {
+                        remote_spill_warned = true;
+                        std::fprintf(stderr, "strata serve: conversation cache: remote-stage SSD tier inactive "
+                                             "(start the worker with --stage-session-dir to persist its half)\n");
+                    }
+                    return false;
+                }
+            }
             const int64_t tokens = (int64_t) img.live.ids.size();
             const uint64_t bytes = (uint64_t) img.bytes();
             {
@@ -19140,14 +19186,63 @@ int main(int argc, char** argv) {
             }
             return true;
         };
+        // Main-thread helper for remote-stage SSD spill: persists the worker's half to --stage-session-dir under a
+        // fresh 128-bit token BEFORE any local SSD write (never called from spill_writer's background thread).
+        auto remote_spill_persist_worker = [&](const strata::core::SavedConversation& img, bool from_live,
+                                               strata::core::SessionToken& tok_out, int64_t& ckpt_tokens_out,
+                                               const char* why) -> bool {
+            tok_out = {};
+            ckpt_tokens_out = -1;
+            if (!remote_main) return true;
+            if (!remote_session_on || !remote_link.connected() || img.live.ids.empty()) return false;
+            int64_t ckpt_id = 0, Lc = 0;
+            for (const auto& c : img.checkpoints) {
+                if (c.remote_id != 0 && (int64_t) c.ids.size() > Lc && (int64_t) c.ids.size() <= (int64_t) img.live.ids.size()) {
+                    ckpt_id = c.remote_id;
+                    Lc = (int64_t) c.ids.size();
+                }
+            }
+            const int64_t L = (int64_t) img.live.ids.size();
+            const int wait_s = std::max(120, (int) (L / 1000) + 60);
+            tok_out = strata::core::session_token_new();
+            int64_t wbytes = 0;
+            bool part_missing = false;
+            std::string we;
+            const bool use_park = !from_live && img.remote_park > 0;
+            bool ok = use_park
+                ? remote_link.park_session_put(img.remote_park, ckpt_id, L, tok_out, Lc, wbytes, part_missing, we, wait_s)
+                : remote_link.session_put(ckpt_id, L, tok_out, Lc, wbytes, part_missing, we, wait_s);
+            if (!ok && part_missing && ckpt_id != 0) {
+                ckpt_id = 0;
+                Lc = 0;
+                we.clear();
+                ok = use_park
+                    ? remote_link.park_session_put(img.remote_park, 0, L, tok_out, 0, wbytes, part_missing, we, wait_s)
+                    : remote_link.session_put(0, L, tok_out, 0, wbytes, part_missing, we, wait_s);
+            }
+            if (!ok) {
+                std::fprintf(stderr, "strata serve: conversation cache: remote stage did not persist its half (%s): %s\n",
+                             why, we.c_str());
+                tok_out = {};
+                return false;
+            }
+            ckpt_tokens_out = Lc;
+            return true;
+        };
         // Writes one parked conversation to the SSD tier (on either thread, once spill_ready said yes); its SSD serial, 0 when it
         // could not be written.  Never throws.
-        auto spill_write = [&](const strata::core::SavedConversation& img, const char* why) -> uint64_t {
+        auto spill_write = [&](const strata::core::SavedConversation& img, const char* why,
+                               const strata::core::SessionToken* tok_override = nullptr,
+                               int64_t ckpt_override = -2) -> uint64_t {
             try {
                 std::string e;
                 uint64_t serial = 0;
+                const strata::core::SessionToken* wt = tok_override != nullptr ? tok_override
+                    : (!strata::core::session_token_zero(img.remote_token) ? &img.remote_token : nullptr);
+                const int64_t only_ck = ckpt_override != -2 ? ckpt_override : img.remote_ckpt_tokens;
+                if (remote_main && (wt == nullptr || strata::core::session_token_zero(*wt))) return 0;
                 const auto t0 = Clock::now();
-                const bool ok = spill_id && spill.put(img, *spill_id, e, &serial);
+                const bool ok = spill_id && spill.put(img, *spill_id, e, &serial, wt, only_ck);
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 if (ok) {
                     if (const auto en = spill.find(serial)) {
@@ -19177,12 +19272,15 @@ int main(int argc, char** argv) {
             return ok;
         };
         // writes it now, on this thread (the RAM floor after a capture needs the memory back at once)
-        auto spill_put = [&](const strata::core::SavedConversation& img, const char* why) -> bool {
+        auto spill_put = [&](strata::core::SavedConversation& img, const char* why) -> bool {
             if (!spill_ready(img, why)) return false;
             if (!spill_join(img)) {
                 std::fprintf(stderr, "strata serve: conversation cache: skipping %s spill after failed async copy\n", why);
                 return false;
             }
+            if (remote_main && !remote_spill_persist_worker(img, img.remote_park == 0, img.remote_token,
+                                                            img.remote_ckpt_tokens, why))
+                return false;
             return spill_write(img, why) != 0;
         };
         // P2 step 2c: an evicted conversation is written by a background writer, so the request that evicted it does not wait
@@ -19233,6 +19331,9 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "strata serve: conversation cache: dropping evicted snapshot after failed async copy\n");
                         return;
                     }
+                    if (remote_main && !remote_spill_persist_worker(v, false, v.remote_token, v.remote_ckpt_tokens,
+                                                                    "evicted from RAM"))
+                        return;
                     spill_writer->push(std::move(v));
                 }
             });
@@ -19244,14 +19345,18 @@ int main(int argc, char** argv) {
         std::function<bool(const char*)> spill_persist_one;
         // --conversation-spill-persist: a snapshot the RAM tier cannot take (larger than its budget, or physical RAM short) is written here at once
         // instead of being dropped; true when it is on the SSD tier
-        std::function<bool(const strata::core::SavedConversation&)> spill_direct;
+        std::function<bool(strata::core::SavedConversation&)> spill_direct;
         if (spill.enabled() && spill.persistent() && o.conversation_spill_idle_s >= 0) {
-            spill_direct = [&](const strata::core::SavedConversation& img) -> bool {
+            spill_direct = [&](strata::core::SavedConversation& img) -> bool {
                 if (!spill_ready(img, "direct")) return false;
                 if (!spill_join(img)) {
                     std::fprintf(stderr, "strata serve: conversation cache: skipping direct spill after failed async copy\n");
                     return false;
                 }
+                if (remote_main && strata::core::session_token_zero(img.remote_token) &&
+                    !remote_spill_persist_worker(img, img.remote_park == 0, img.remote_token, img.remote_ckpt_tokens,
+                                                 "direct"))
+                    return false;
                 const uint64_t key = spill_key(img);
                 const uint64_t serial = spill_write(img, "direct");
                 if (serial != 0) {
@@ -19261,6 +19366,9 @@ int main(int argc, char** argv) {
                 return serial != 0;
             };
             spill_persist_one = [&](const char* why) -> bool {
+                if (spill_park_idle_slot && spill_park_idle_slot()) {
+                    // parked an idle batch slot into `conversations`; fall through to persist it below
+                }
                 for (size_t i = 0; i < conversations.size(); ++i) {
                     const strata::core::SavedConversation* img = conversations.find(conversations.serial_at(i));
                     if (img == nullptr || !conversations.wants((int64_t) img->live.ids.size())) continue;
@@ -19272,7 +19380,14 @@ int main(int argc, char** argv) {
                         spill_failed.insert(key);
                         continue;
                     }
-                    const uint64_t serial = spill_write(*img, why);
+                    strata::core::SessionToken wtok{};
+                    int64_t wck = -1;
+                    if (remote_main && !remote_spill_persist_worker(*img, false, wtok, wck, why)) {
+                        spill_failed.insert(key);
+                        continue;
+                    }
+                    const uint64_t serial = spill_write(*img, why, remote_main ? &wtok : nullptr,
+                                                        remote_main ? wck : -2);
                     if (serial != 0) {
                         spill_done[key] = serial;
                         spill_failed.erase(key);
@@ -19320,6 +19435,7 @@ int main(int argc, char** argv) {
             bool with_reuse;                              ///< the retained K/V describes this source (the main session's)
             std::string what;                             ///< the log's words after the token count ("", " from slot 1")
             bool to_disk = false;                         ///< write the snapshot to the persistent SSD tier and free it, not park it in RAM
+            int slot = -1;                                ///< -1: main session `ss`; >= 0: batch slot `slot`
         };
         // Save only on a switch/rewind, not on each continuing request. No graph
         // addresses change: all parked images live in ordinary host vectors.
@@ -19379,14 +19495,12 @@ int main(int argc, char** argv) {
         // the cache but not restored yet (a root the cache no longer lists)
         bool remote_park_on = false;
         std::vector<int64_t> remote_park_extra;
-        // remote-stage session files (docs/remote-stage/SESSIONS.md): the worker of the current connection keeps its
-        // half of SAVE / RESTORE (its hello lists kStageCapSession; set at every connect)
-        bool remote_session_on = false;
         // every worker id the main process still holds, once each and in this order: `v` (a chain's checkpoint parts),
-        // then the parked conversations' parks and parts, then remote_park_extra.  Without parks it is `v` as given.
+        // then the parked conversations' parks and parts, then batch slots' checkpoints, then remote_park_extra.
         auto remote_roots = [&](std::vector<int64_t> v) {
             std::vector<int64_t> more;
             conversations.remote_ids(more);
+            if (remote_slot_ids) remote_slot_ids(more);
             more.insert(more.end(), remote_park_extra.begin(), remote_park_extra.end());
             return strata::net::stage_keep_roots(std::move(v), more);
         };
@@ -19410,11 +19524,14 @@ int main(int argc, char** argv) {
             // session (a batch slot's state is not the worker's session), only with a worker that keeps parks, and
             // not after a pipelined window failed (the worker's session is not confirmed then)
             if (remote_main) {
-                const char* why = !remote_park_on ? "the remote stage keeps no parked conversations"
-                                  : !src.with_reuse ? "a batch slot with a remote stage"
-                                  : !pl_drain_err.empty() ? "a pipelined window failed"
-                                  : remote_ckpt_id == INT32_MAX ? "the remote stage's ids are used up"
-                                  : nullptr;
+                const char* why = src.to_disk
+                                      ? (!remote_session_on ? "the remote stage keeps no session files (--stage-session-dir)"
+                                         : !pl_drain_err.empty() ? "a pipelined window failed" : nullptr)
+                                      : (!remote_park_on ? "the remote stage keeps no parked conversations"
+                                         : (!src.with_reuse && src.slot < 0) ? "a batch slot with a remote stage"
+                                         : !pl_drain_err.empty() ? "a pipelined window failed"
+                                         : remote_ckpt_id == INT32_MAX ? "the remote stage's ids are used up"
+                                         : nullptr);
                 if (why != nullptr) {
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (%s)\n", why);
                     return true;
@@ -19680,7 +19797,7 @@ int main(int argc, char** argv) {
                 // out).  Not kept there: no park here either.  An error skips it too: a lost link is made again by
                 // the request's next message, and a worker's error leaves a session the request replaces next.
                 int32_t park_id = 0;
-                if (remote_main) {
+                if (remote_main && !disk_only) {
                     std::vector<int64_t> keep;
                     for (const ConvCheckpoint& k : view.checkpoints)
                         if (k.remote_id != 0) keep.push_back(k.remote_id);
@@ -19690,13 +19807,13 @@ int main(int argc, char** argv) {
                     bool kept = false;
                     std::string re;
                     const auto tw = Clock::now();
-                    if (!remote_link.park_save(park_id, (int64_t) src.ids.size(), keep, kept, re) || !kept) {
+                    if (!remote_link.park_save(park_id, (int64_t) src.ids.size(), keep, kept, re, src.slot) || !kept) {
                         std::fprintf(stderr, "strata serve: conversation cache: skip parking (%s)\n",
                                      kept || !re.empty() ? re.c_str() : "the remote stage did not keep its half");
                         return true;
                     }
-                    std::fprintf(stderr, "strata serve: remote stage: parked conversation %lld (%zu tokens) kept on the "
-                                         "worker in %.1f ms\n", (long long) park_id, src.ids.size(),
+                    std::fprintf(stderr, "strata serve: remote stage: parked conversation %lld (%zu tokens%s) kept on the "
+                                         "worker in %.1f ms\n", (long long) park_id, src.ids.size(), src.what.c_str(),
                                  std::chrono::duration<double, std::milli>(Clock::now() - tw).count());
                 }
                 strata::core::SavedConversation image;
@@ -22971,7 +23088,9 @@ int main(int argc, char** argv) {
             me.n_layers = (int32_t) g.n_layers;
             me.n_expert = (int32_t) g.n_expert;
             me.layer_begin = (int32_t) (stage_worker ? own_lo : split_at[0]);
-            me.max_t = (int32_t) std::max(o.spec, 1);
+            me.max_t = (int32_t) std::max(std::max(o.spec, 1), std::min(o.batch, (int) strata::kernels::kVerifyMaxT));
+            me.batch_slots = o.batch > 0 ? (int32_t) o.batch : 0;
+            if (o.batch > 0) me.row_formats |= strata::net::kStageCapBatch;
             me.kv_type = g.n_qsa_layers() > 0 ? (int32_t) ss.qsa_states[ss.qsa_primary()].kv_mode : -1;
             // the K/V element type (--kv; none without attention K/V), which both sides must store alike
             me.row_formats |= g.n_qsa_layers() > 0 ? strata::net::stage_kv_elem_bits(o.kv) : strata::net::kStageCapKvElem;
@@ -23139,6 +23258,12 @@ int main(int argc, char** argv) {
                         e = "the main process's context (" + std::to_string(theirs.max_context) + ") or window (" +
                             std::to_string(theirs.max_t) + ") is larger than this worker's (" +
                             std::to_string(o.max_context) + ", " + std::to_string(me.max_t) + ")";
+                        return false;
+                    }
+                    if (theirs.batch_slots > o.batch) {
+                        e = "the main process runs --batch " + std::to_string(theirs.batch_slots) +
+                            ", this worker has " + std::to_string(o.batch) + " batch slots (start it with --batch " +
+                            std::to_string(theirs.batch_slots) + ")";
                         return false;
                     }
                     // its conversation checkpoints: this worker's part of each (its layers' running state) must fit in
@@ -23444,7 +23569,7 @@ int main(int argc, char** argv) {
                         if (!next_link.connected() && !connect_next(e)) return false;
                         if (!next_link.reset(keep, e)) return false;
                     }
-                    if (!ver.wait_commit(e) || !refill(e)) return false;
+                    if (!ver.wait_commit(e) || !ver.commit_slot_prefixes_wait(e) || !refill(e)) return false;
                     apply_pending(true);
                     strata::core::session_zero(ss, g, nullptr, main_cs);
                     if (cudaStreamSynchronize(main_stream) != cudaSuccess) return false;
@@ -23452,6 +23577,117 @@ int main(int argc, char** argv) {
                     park_store.prune(keep);
                     return true;
                 };
+                if (o.batch > 0 && !stage_relay) {
+                    hs.batch_run = [&](const int* rows, int S, const int32_t* tokens, const int64_t* pos_b,
+                                       std::string& e) -> bool {
+                        const WkBusy busy("stage worker batch window");
+                        if (!refill(e)) return false;
+                        if (adapt_nowait()) apply_pending(false);
+                        else if (aov && !pending.empty() && !aflipped) {
+                            if (src.complement_ready() && !src.soft_commit_exchanges()) {
+                                apply_pending(true);
+                            } else {
+                                for (const auto& [i, slot] : pending) host_res[(size_t) i] = slot;
+                                res_upload();
+                                aflipped = true;
+                                ++aov_flips;
+                                agate.active.store(true, std::memory_order_release);
+                            }
+                        } else if (pending.empty() || ++pending_age >= adapt_lag()) {
+                            apply_pending(true);
+                        }
+                        if (!ver.run_slot_rows(rows, S, tokens, pos_b, win_pool_fn, win_pool_user, wk_outv.data(), e) ||
+                            drive.d.failed) {
+                            if (drive.d.failed && drive.d.fail) e = drive.d.fail;
+                            return false;
+                        }
+                        if (aflipped) apply_pending(true);
+                        return true;
+                    };
+                    hs.batch_commit = [&](const int* keep, int n_slots, std::string& e) -> bool {
+                        const WkBusy busy("stage worker batch commit");
+                        if (n_slots != (int) bslot_ss[0].size()) {
+                            e = "stage worker: batch commit slot count mismatch";
+                            return false;
+                        }
+                        if (!ver.commit_slot_prefixes_async(keep, e)) return false;
+                        if (!drive.d.usage.empty() && o.adapt_every > 0 && (++wk_rounds % o.adapt_every) == 0 &&
+                            pending.empty()) {
+                            if (!ver.commit_slot_prefixes_wait(e)) return false;
+                            if (!adapt(snapshot_usage())) {
+                                e = "stage worker: an adaptive refill failed";
+                                return false;
+                            }
+                        }
+                        return true;
+                    };
+                    hs.slot_copy = [&](bool to_slot, int slot, int64_t upto, int64_t ckpt_id,
+                                       const std::vector<int64_t>&, std::string& e) -> bool {
+                        const WkBusy busy(to_slot ? "stage worker copy to slot" : "stage worker copy from slot");
+                        if (slot < 0 || bslot_ss.empty() || (size_t) slot >= bslot_ss[0].size()) {
+                            e = "stage worker: invalid batch slot " + std::to_string(slot);
+                            return false;
+                        }
+                        if (upto < 0 || upto > o.max_context) {
+                            e = "stage worker: invalid slot copy length " + std::to_string(upto);
+                            return false;
+                        }
+                        if (!ver.wait_commit(e) || !ver.commit_slot_prefixes_wait(e) || !refill(e)) return false;
+                        apply_pending(true);
+                        const strata::net::StageCkptStore::Part* part = nullptr;
+                        if (!to_slot && ckpt_id != 0) {
+                            part = ckpt_store.find(ckpt_id);
+                            if (part == nullptr) {
+                                e = strata::net::kStageCkptMissing + std::to_string(ckpt_id);
+                                return false;
+                            }
+                            if (part->L != upto) {
+                                e = "checkpoint " + std::to_string(ckpt_id) + " was saved at " +
+                                    std::to_string(part->L) + ", not at " + std::to_string(upto);
+                                return false;
+                            }
+                        }
+                        if (const cudaError_t se = cudaDeviceSynchronize(); se != cudaSuccess) {
+                            e = std::string("stage worker: slot copy sync: ") + cudaGetErrorString(se);
+                            return false;
+                        }
+                        strata::core::SessionState& from = to_slot ? ss : *bslot_ss[0][(size_t) slot];
+                        strata::core::SessionState& to = to_slot ? *bslot_ss[0][(size_t) slot] : ss;
+                        if (part != nullptr) {
+                            if (!strata::core::conversation_checkpoint_restore(part->state, to, g, (size_t) upto, e))
+                                return false;
+                        } else {
+                            strata::core::ConversationCheckpoint ck;
+                            if (!strata::core::conversation_checkpoint_save(ck, from, g, (size_t) upto, e) ||
+                                !strata::core::conversation_checkpoint_restore(ck, to, g, (size_t) upto, e))
+                                return false;
+                        }
+                        for (int64_t j = 0; j < from.qsa_alloc; ++j) {
+                            strata::core::ConversationKv img;
+                            if (!strata::core::conversation_kv_save(img, from.qsa_states[from.qsa_ord0 + j], g, upto, true, e))
+                                return false;
+                            if (cudaDeviceSynchronize() != cudaSuccess) { e = "stage worker: slot copy sync failed"; return false; }
+                            if (!strata::core::conversation_kv_restore(img, to.qsa_states[to.qsa_ord0 + j], g, upto, true, e))
+                                return false;
+                        }
+                        if (cudaDeviceSynchronize() != cudaSuccess) { e = "stage worker: slot copy finish sync failed"; return false; }
+                        return true;
+                    };
+                    hs.slot_zero = [&](int slot, std::string& e) -> bool {
+                        const WkBusy busy("stage worker slot zero");
+                        if (slot < 0 || bslot_ss.empty() || (size_t) slot >= bslot_ss[0].size()) {
+                            e = "stage worker: invalid batch slot " + std::to_string(slot);
+                            return false;
+                        }
+                        if (!ver.commit_slot_prefixes_wait(e)) return false;
+                        strata::core::session_zero(*bslot_ss[0][(size_t) slot], g, nullptr, main_cs);
+                        if (cudaStreamSynchronize(main_stream) != cudaSuccess) {
+                            e = "stage worker: slot zero sync failed";
+                            return false;
+                        }
+                        return true;
+                    };
+                }
                 // a relay: the next worker first, synchronously (its reply then decides this worker's step)
                 hs.ckpt_save = [&](int64_t id, int64_t L, const std::vector<int64_t>& keep, std::string& e) -> int {
                     const WkBusy busy("stage worker checkpoint save");
@@ -23544,25 +23780,28 @@ int main(int argc, char** argv) {
                 // parked conversations (docs/remote-stage/PARKING.md); unset when this worker does not keep them (its
                 // hello does not list the bit, so no main process sends these)
                 if (wk_parks) {
-                    hs.park_save = [&](int64_t id, int64_t L, const std::vector<int64_t>& keep, std::string& e) -> int {
+                    auto park_save_from = [&](strata::core::SessionState& src_ss, const char* from_label,
+                                              int64_t id, int64_t L, const std::vector<int64_t>& keep,
+                                              std::string& e) -> int {
                         const WkBusy busy("stage worker park save");
                         if (!main_parks) {
                             e = "the main process did not say at its hello that it parks conversations";
                             return -1;
                         }
-                        if (!ver.wait_commit(e)) return -1;
+                        if (!ver.wait_commit(e) || !ver.commit_slot_prefixes_wait(e)) return -1;
                         // the main process applied its evictions before it sent this: what keep[] does not name goes
                         // first, whatever comes of the save (docs/remote-stage/PARKING.md)
                         ckpt_store.prune(keep);
                         park_store.prune(keep);
                         auto not_stored = [&](const std::string& why) -> int {
-                            std::fprintf(stderr, "strata stage worker: parked conversation %lld (%lld tokens) not kept "
+                            std::fprintf(stderr, "strata stage worker: parked conversation %lld (%lld tokens%s) not kept "
                                                  "(%s); %zu parked, %llu MiB\n", (long long) id, (long long) L,
-                                         why.c_str(), park_store.size(), (unsigned long long) (park_store.bytes() >> 20));
+                                         from_label, why.c_str(), park_store.size(),
+                                         (unsigned long long) (park_store.bytes() >> 20));
                             return 0;
                         };
                         size_t need = 0;
-                        if (!strata::core::conversation_part_bytes(ss, g, (size_t) L, need, e)) return -1;
+                        if (!strata::core::conversation_part_bytes(src_ss, g, (size_t) L, need, e)) return -1;
                         std::string why;
                         if (!strata::net::stage_park_fits(park_budget, park_store.bytes() + need, ckpt_store.size(),
                                                           need, strata::core::available_host_bytes(), why))
@@ -23576,22 +23815,37 @@ int main(int argc, char** argv) {
                             strata::net::StageParkStore<WkPark>::Park p;
                             p.L = L;
                             p.bytes = need;
-                            if (!strata::core::conversation_part_save(p.payload.kv, p.payload.state, ss, g, (size_t) L, e))
+                            if (!strata::core::conversation_part_save(p.payload.kv, p.payload.state, src_ss, g, (size_t) L, e))
                                 return -1;
                             park_store.put(id, std::move(p));
                         } catch (const std::bad_alloc&) {   // host RAM: not stored (the prune above stands)
                             return not_stored("allocation failed");
                         }
-                        std::fprintf(stderr, "strata stage worker: parked conversation %lld: %lld tokens, %llu MiB in "
-                                             "%.0f ms; %zu parked, %llu MiB\n", (long long) id, (long long) L,
+                        std::fprintf(stderr, "strata stage worker: parked conversation %lld: %lld tokens%s, %llu MiB in "
+                                             "%.0f ms; %zu parked, %llu MiB\n", (long long) id, (long long) L, from_label,
                                      (unsigned long long) (need >> 20),
                                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                                      park_store.size(), (unsigned long long) (park_store.bytes() >> 20));
                         return 1;
                     };
+                    hs.park_save = [&, park_save_from](int64_t id, int64_t L, const std::vector<int64_t>& keep,
+                                                       std::string& e) -> int {
+                        return park_save_from(ss, "", id, L, keep, e);
+                    };
+                    if (o.batch > 0 && !stage_relay) {
+                        hs.park_save_slot = [&, park_save_from](int slot, int64_t id, int64_t L,
+                                                                const std::vector<int64_t>& keep, std::string& e) -> int {
+                            if (slot < 0 || bslot_ss.empty() || (size_t) slot >= bslot_ss[0].size()) {
+                                e = "stage worker: invalid batch slot " + std::to_string(slot);
+                                return -1;
+                            }
+                            const std::string lbl = " from slot " + std::to_string(slot);
+                            return park_save_from(*bslot_ss[0][(size_t) slot], lbl.c_str(), id, L, keep, e);
+                        };
+                    }
                     hs.park_restore = [&](int64_t id, int64_t L, const std::vector<int64_t>& keep, std::string& e) -> bool {
                         const WkBusy busy("stage worker park restore");
-                        if (!ver.wait_commit(e) || !refill(e)) return false;
+                        if (!ver.wait_commit(e) || !ver.commit_slot_prefixes_wait(e) || !refill(e)) return false;
                         apply_pending(true);
                         // STRATA_REMOTE_PARK_DROP=1 (testing): the parks are emptied first, so the main process's
                         // fallback (the prompt from token 0) runs
@@ -23731,6 +23985,79 @@ int main(int argc, char** argv) {
                                      removed ? (", " + std::to_string(removed) + " older removed").c_str() : "");
                         return true;
                     };
+                    if (wk_parks) {
+                        hs.park_session_put = [&, wk_moving, wk_blocking, wk_identity, wk_path](
+                                                  int64_t park_id, int64_t ckpt_id, int64_t L,
+                                                  const strata::net::StageToken& token, int64_t Lc,
+                                                  int64_t& bytes, std::string& e) -> bool {
+                            const WkBusy busy("stage worker parked session save");
+                            const auto t0 = Clock::now();
+                            auto failed = [&](strata::core::SessionError kind, const std::string& why) {
+                                e = std::string(strata::core::session_error_name(kind)) + ": " + why;
+                                std::fprintf(stderr, "strata stage worker: parked session file not saved: %s\n", e.c_str());
+                                return false;
+                            };
+                            const auto* pk = park_store.find(park_id);
+                            if (pk == nullptr) {
+                                e = std::string(strata::net::kStageCkptMissing) + "parked conversation " +
+                                    std::to_string(park_id);
+                                return false;
+                            }
+                            if (pk->L != L)
+                                return failed(strata::core::SessionError::invalid,
+                                              "parked conversation " + std::to_string(park_id) + " was saved at " +
+                                                  std::to_string(pk->L) + ", not at " + std::to_string(L));
+                            const strata::net::StageCkptStore::Part* part = nullptr;
+                            if (ckpt_id != 0) {
+                                part = ckpt_store.find(ckpt_id);
+                                if (part == nullptr) {
+                                    e = strata::net::kStageCkptMissing + std::to_string(ckpt_id);
+                                    return false;
+                                }
+                                if (part->L != Lc)
+                                    return failed(strata::core::SessionError::invalid,
+                                                  "checkpoint " + std::to_string(ckpt_id) + " was saved at " +
+                                                      std::to_string(part->L) + ", not at " + std::to_string(Lc));
+                            }
+                            strata::core::SessionFileIdentity id;
+                            if (!wk_identity(id, e)) return failed(strata::core::SessionError::io, e);
+                            const std::string path = wk_path(token);
+                            strata::core::SessionStatus st;
+                            size_t written = 0;
+                            try {
+                                strata::core::StageSessionImage img;
+                                std::vector<strata::core::SessionKvSource> sources;
+                                if (!strata::core::conversation_park_sources(sources, img.head, pk->payload.kv, ss, g,
+                                                                             (size_t) L, e))
+                                    return failed(strata::core::SessionError::io, e);
+                                img.head.token = token;
+                                img.head.ckpt_tokens = (uint64_t) Lc;
+                                img.state = pk->payload.state;
+                                if (part != nullptr) img.ckpt = part->state;
+                                strata::core::SessionWriteOptions wo;
+                                wo.min_free_bytes = (uint64_t) std::max<int64_t>(o.session_min_free_mib, 0) << 20;
+                                wo.progress = wk_moving;
+                                wo.phase = wk_blocking;
+                                if (!strata::core::stage_session_write(path, img, &sources, id, written, e, wo, &st))
+                                    return failed(st.error == strata::core::SessionError::none
+                                                      ? strata::core::SessionError::io : st.error, e);
+                            } catch (const std::bad_alloc&) {
+                                return failed(strata::core::SessionError::memory, "not enough RAM to save parked session");
+                            }
+                            std::string pe;
+                            const size_t removed = strata::core::stage_session_prune(
+                                o.stage_session_dir, (size_t) o.stage_session_keep,
+                                strata::core::stage_session_file_name(token), pe);
+                            if (!pe.empty()) std::fprintf(stderr, "strata stage worker: session files: %s\n", pe.c_str());
+                            bytes = (int64_t) written;
+                            std::fprintf(stderr, "strata stage worker: parked session %lld persisted: %lld tokens "
+                                                 "(checkpoint %lld), %zu bytes to %s in %.0f ms%s\n",
+                                         (long long) park_id, (long long) L, (long long) Lc, written, path.c_str(),
+                                         std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                                         removed ? (", " + std::to_string(removed) + " older removed").c_str() : "");
+                            return true;
+                        };
+                    }
                     hs.session_get = [&, wk_moving, wk_blocking, wk_identity, wk_path](int64_t ckpt_id, int64_t L,
                                                                  const strata::net::StageToken& token, int64_t Lc,
                                                                  const std::vector<int64_t>& keep,
@@ -23745,7 +24072,7 @@ int main(int argc, char** argv) {
                             std::fprintf(stderr, "strata stage worker: session file not restored: %s\n", e.c_str());
                             return false;
                         };
-                        if (!ver.wait_commit(e) || !refill(e)) return false;
+                        if (!ver.wait_commit(e) || !ver.commit_slot_prefixes_wait(e) || !refill(e)) return false;
                         apply_pending(true);
                         if (ckpt_id != 0 && !ckpt_store.admits(ckpt_id, keep))
                             return missing("the checkpoint store is full (64 parts)");
@@ -23873,6 +24200,7 @@ int main(int argc, char** argv) {
                     ckpt_store.clear();   // a new main process is a new id space
                     park_store.clear();   // (its parked conversations too)
                     (void) ver.wait_commit(e);
+                    (void) ver.commit_slot_prefixes_wait(e);
                     // a picture's positions do not reach the next main process's text (a relay's next worker resets
                     // its own when this relay closes the link below)
                     if (o.vision && !wk_mrope_identity && !wk_positions_set(nullptr, 0, e))
@@ -24165,6 +24493,7 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "strata serve: conversation cache: dropped %zu parked conversation%s "
                                              "(the remote stage's halves went with the link)\n", dropped,
                                      dropped == 1 ? "" : "s");
+                if (remote_clear_slots) remote_clear_slots();
             }
             if (!made ||
                 (remote_pos_cells >= 0 &&
@@ -25182,6 +25511,10 @@ int main(int argc, char** argv) {
                 }
                 if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch admission: device sync failed"; return false; }
             }
+            if (remote_main) {
+                bool missing = false;
+                if (!remote_link.slot_copy(true, b, upto, 0, {}, missing, e)) return false;
+            }
             if (batch_df2) {
                 // The solo drafter's ring holds the prompt (its taps came with the prompt read): the slot's drafter starts from an exact copy of it.
 #if defined(STRATA_HAVE_DFLASH2)
@@ -25318,6 +25651,15 @@ int main(int argc, char** argv) {
                         return false;
                 }
                 if (cudaDeviceSynchronize() != cudaSuccess) { e = "batch slot restore: device sync failed"; return false; }
+            }
+            if (remote_main) {
+                if (at != nullptr && at->remote_id == 0) {
+                    e = "batch slot restore: checkpoint has no remote stage part";
+                    return false;
+                }
+                bool missing = false;
+                if (!remote_link.slot_copy(false, b, upto, at != nullptr ? at->remote_id : 0, {}, missing, e))
+                    return false;
             }
             if (batch_df2) {
 #if defined(STRATA_HAVE_DFLASH2)
@@ -25515,7 +25857,7 @@ int main(int argc, char** argv) {
 #endif
                            (n_st > 0 && !mtp_first) || !batch_mtp || batch_df2 ? nullptr : &slot_mtp[(size_t) b]->kv_state(),
                            batch_mtp && !batch_df2 && !mtp_first && n_st > 0 ? &slot_mtp[(size_t) b]->kv_state() : nullptr, false,
-                           " from slot " + std::to_string(b)};
+                           " from slot " + std::to_string(b), false, b};
             for (size_t k = 1; k < bslot_ss.size(); ++k) src.stage_sessions.push_back(bslot_ss[k][(size_t) b].get());
             try {
                 if (park_source(src, 0)) return;
@@ -25529,6 +25871,37 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking slot %d\n", b);
             }
         };
+        if (o.batch > 0) {
+            remote_slot_ids = [&](std::vector<int64_t>& out) {
+                for (const BSlot& sl : bs)
+                    if (sl.active || sl.cached)
+                        for (const ConvCheckpoint& c : sl.checks)
+                            if (c.remote_id != 0) out.push_back(c.remote_id);
+            };
+            remote_clear_slots = [&] {
+                for (BSlot& sl : bs) {
+                    sl.cached = false;
+                    sl.partial = false;
+                    sl.checks.clear();
+                }
+            };
+            if (spill_persist_one) {
+                spill_park_idle_slot = [&]() -> bool {
+                    for (int b = 0; b < (int) bs.size(); ++b) {
+                        const BSlot& sl = bs[(size_t) b];
+                        if (sl.active || !sl.cached || sl.tainted || sl.img || sl.ids.empty()) continue;
+                        if (!conversations.wants((int64_t) sl.ids.size())) continue;
+                        const uint64_t key = spill_key_of(sl.ids, {}, sl.cvec, 0);
+                        if (spill_held_key(key) || spill_failed.count(key)) continue;
+                        const size_t before = conversations.size();
+                        park_slot(b);
+                        if (conversations.size() > before) return true;
+                        spill_failed.insert(key);
+                    }
+                    return false;
+                };
+            }
+        }
         auto mtp_shared_binding = [&]() -> strata::core::SharedKvBinding* {
             return (use_mtp && mtp.kv_state().shared_kv && mtp.kv_state().shared_kv->arena)
                        ? mtp.kv_state().shared_kv.get() : nullptr;
@@ -28774,6 +29147,7 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (line.rfind("BCO ", 0) == 0) {   // BCO <slot> <id,id,...>: kept for the next BGEN
+                if (remote_main) continue;   // remote-stage runs each BGEN through standard prefill + slot_copy
                 CoReq cr;
                 char* e1 = nullptr;
                 cr.slot = (int) std::strtol(line.c_str() + 4, &e1, 10);
@@ -30075,7 +30449,8 @@ int main(int argc, char** argv) {
                         slot_ck = nullptr;
                     }
                     for (const ConvCheckpoint& c : sl.checks)
-                        if ((int64_t) c.ids.size() > std::max(resume, slot_tokens) && starts_with(c.ids, c.imgs)) {
+                        if ((!remote_main || c.remote_id != 0) && (int64_t) c.ids.size() > std::max(resume, slot_tokens) &&
+                            starts_with(c.ids, c.imgs)) {
                             slot_source = b;
                             slot_tokens = (int64_t) c.ids.size();
                             slot_ck = &c;
@@ -30391,6 +30766,7 @@ int main(int argc, char** argv) {
             // every RAM entry is read back (the session RESTORE's limits and RAM check); one that does not read back is dropped
             // and the RAM tier's choice stands.  Never borrowed from (it comes back whole).
             bool from_ssd = false;
+            uint64_t from_ssd_serial = 0;
             strata::core::ConversationCache::Match taken = parked;   // the match whose image is restored: RAM's, or the SSD tier's
             // 2c: a conversation the background writer still holds is still in RAM: when it serves this prompt best it is taken
             // back as it is (waiting for the one write in flight, if it is that one) and its SSD copy dropped - no read.
@@ -30460,7 +30836,7 @@ int main(int argc, char** argv) {
                 bs[(size_t) direct_slot].pad_ready = false;
             }
             spill_reclaim();   // what the writer finished meanwhile is on the SSD tier: its RAM goes back before this request parks
-            if (!from_ssd && spill.enabled() && spill.size() > 0 && stages.empty()) {
+            if (!from_ssd && spill.enabled() && spill.size() > 0 && stages.empty() && (!remote_main || remote_session_on)) {
 #ifdef STRATA_WITH_LOOP
                 const auto sp = spill.best(ids, req_imgs, want_cvec, want_loop_key);
 #else
@@ -30538,8 +30914,11 @@ int main(int argc, char** argv) {
                         bool ram_short = false;
                         if (strata::core::conversation_session_read_limits(limits, active_ss(0), g, use_mtp ? &active_mtp().kv_state() : nullptr,
                                 (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
-                            spill.take_serial(sp.serial, *spill_id, limits, image, why, &ram_short))
+                            spill.take_serial(sp.serial, *spill_id, limits, image, why, &ram_short,
+                                              remote_main ? &image.remote_token : nullptr)) {
                             from_ssd = true;
+                            from_ssd_serial = sp.serial;
+                        }
                         else if (!ram_short)
                             spill.drop_serial(sp.serial);   // (limits that cannot be formed: the entry cannot be read here either)
                         else if (spill.persistent())
@@ -31346,43 +31725,98 @@ int main(int argc, char** argv) {
                 // 0 (the reset below); a lost link is made again, which holds none.  Anything else ends the engine.
                 bool remote_half_missing = false;
                 if (remote_main) {
-                    const int32_t park_id = incoming->remote_park;
+                    const bool from_worker_disk = !strata::core::session_token_zero(incoming->remote_token);
                     remote_park_extra.clear();   // (taken: its checkpoints are this chain's now)
                     const auto tw = Clock::now();
-                    bool missing = park_id == 0;
-                    if (!missing &&
-                        !remote_link.park_restore(park_id, (int64_t) live.size(), remote_keep(), missing, err)) {
-                        if (!missing && strata::net::stage_link_lost(err)) {
-                            if (!remote_relink(err)) {
-                                std::printf("ERR %s (restoring a parked conversation)\n", err.c_str());
-                                std::fflush(stdout);
-                                if (remote_cancelled) continue;   // (a STOP: the link stays closed, the engine stays)
+                    if (from_worker_disk) {
+                        const int64_t Lc = checks.empty() ? 0 : (int64_t) checks[0].ids.size();
+                        const int32_t remote_new_id = (Lc > 0 && remote_ckpt_id < INT32_MAX) ? ++remote_ckpt_id : 0;
+                        std::vector<int64_t> keep;
+                        if (remote_new_id != 0) keep.push_back(remote_new_id);
+                        keep = remote_roots(std::move(keep));
+                        const int wait_s = std::max(120, (int) (live.size() / 1000) + 60);
+                        bool missing = false;
+                        if (!remote_link.session_get(remote_new_id, (int64_t) live.size(), incoming->remote_token,
+                                                     remote_new_id != 0 ? Lc : 0, keep, missing, err, wait_s)) {
+                            if (!missing && strata::net::stage_link_lost(err)) {
+                                if (!remote_relink(err)) {
+                                    std::printf("ERR %s (restoring a persisted conversation)\n", err.c_str());
+                                    std::fflush(stdout);
+                                    if (remote_cancelled) continue;
+                                    return 1;
+                                }
+                                // Retry once on the fresh connection: the worker's --stage-session-dir persists on disk!
+                                err.clear();
+                                std::vector<int64_t> keep2;
+                                if (remote_new_id != 0) keep2.push_back(remote_new_id);
+                                if (!remote_link.session_get(remote_new_id, (int64_t) live.size(), incoming->remote_token,
+                                                             remote_new_id != 0 ? Lc : 0, keep2, missing, err, wait_s)) {
+                                    if (!missing && strata::net::stage_link_lost(err)) missing = true;
+                                }
+                            }
+                            if (!missing && !err.empty()) {
+                                if (err.rfind("remote stage", 0) == 0)
+                                    std::printf("ERR %s (restoring a persisted conversation)\n", err.c_str());
+                                else
+                                    std::printf("ERR restoring a persisted conversation failed: %s\n", err.c_str());
                                 return 1;
                             }
-                            missing = true;
                         }
-                        if (!missing) {   // the worker's session is lost: the engine stops (the server starts it again)
-                            if (err.rfind("remote stage", 0) == 0)
-                                std::printf("ERR %s (restoring a parked conversation)\n", err.c_str());
-                            else
-                                std::printf("ERR restoring a parked conversation failed: %s\n", err.c_str());
-                            return 1;
+                        if (missing) {
+                            std::fprintf(stderr, "strata serve: the remote stage does not hold persisted session %s "
+                                                 "(%s): reading the prompt from token 0\n",
+                                         strata::core::session_token_hex(incoming->remote_token).c_str(), err.c_str());
+                            if (from_ssd_serial != 0) spill.drop_serial(from_ssd_serial);
+                            err.clear();
+                            remote_half_missing = true;
+                            resume = 0;
+                            from_live = false;
+                            checks.clear();
+                        } else {
+                            if (remote_new_id != 0 && !checks.empty()) checks[0].remote_id = remote_new_id;
+                            else checks.clear();
+                            std::fprintf(stderr, "strata serve: remote stage: persisted session (%zu tokens, checkpoint %lld) "
+                                                 "restored on the worker in %.1f ms\n", live.size(),
+                                         (long long) (remote_new_id != 0 ? Lc : 0),
+                                         std::chrono::duration<double, std::milli>(Clock::now() - tw).count());
                         }
-                    }
-                    if (missing) {
-                        std::fprintf(stderr, "strata serve: the remote stage does not hold parked conversation %lld "
-                                             "(%s): reading the prompt from token 0\n", (long long) park_id,
-                                     park_id == 0 ? "none was kept" : remote_fresh ? "the link was made again"
-                                                                                   : err.c_str());
-                        err.clear();
-                        remote_half_missing = true;
-                        resume = 0;
-                        from_live = false;
-                        checks.clear();
                     } else {
-                        std::fprintf(stderr, "strata serve: remote stage: parked conversation %lld (%zu tokens) "
-                                             "restored on the worker in %.1f ms\n", (long long) park_id, live.size(),
-                                     std::chrono::duration<double, std::milli>(Clock::now() - tw).count());
+                        const int32_t park_id = incoming->remote_park;
+                        bool missing = park_id == 0;
+                        if (!missing &&
+                            !remote_link.park_restore(park_id, (int64_t) live.size(), remote_keep(), missing, err)) {
+                            if (!missing && strata::net::stage_link_lost(err)) {
+                                if (!remote_relink(err)) {
+                                    std::printf("ERR %s (restoring a parked conversation)\n", err.c_str());
+                                    std::fflush(stdout);
+                                    if (remote_cancelled) continue;   // (a STOP: the link stays closed, the engine stays)
+                                    return 1;
+                                }
+                                missing = true;
+                            }
+                            if (!missing) {   // the worker's session is lost: the engine stops (the server starts it again)
+                                if (err.rfind("remote stage", 0) == 0)
+                                    std::printf("ERR %s (restoring a parked conversation)\n", err.c_str());
+                                else
+                                    std::printf("ERR restoring a parked conversation failed: %s\n", err.c_str());
+                                return 1;
+                            }
+                        }
+                        if (missing) {
+                            std::fprintf(stderr, "strata serve: the remote stage does not hold parked conversation %lld "
+                                                 "(%s): reading the prompt from token 0\n", (long long) park_id,
+                                         park_id == 0 ? "none was kept" : remote_fresh ? "the link was made again"
+                                                                                       : err.c_str());
+                            err.clear();
+                            remote_half_missing = true;
+                            resume = 0;
+                            from_live = false;
+                            checks.clear();
+                        } else {
+                            std::fprintf(stderr, "strata serve: remote stage: parked conversation %lld (%zu tokens) "
+                                                 "restored on the worker in %.1f ms\n", (long long) park_id, live.size(),
+                                         std::chrono::duration<double, std::milli>(Clock::now() - tw).count());
+                        }
                     }
                 }
                 if (!swapped_parked && ::strata::program::RuntimeConfig::value("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr && !remote_half_missing) {
@@ -33507,7 +33941,7 @@ int main(int argc, char** argv) {
             if (strata::core::kqp_parallel_coalesce_bgen() && admit_slot >= 0 && !geni && req_imgs.empty() &&
                 req_logprobs < 0 && req_pin == 0 && req_hold_n < 0 && req_bias.empty() && req_sp.greedy &&
                 hist_n == 0 && !piped && stages.empty() && !multi_gpu && !batch_df2 &&
-                !(batch_mtp && strata::core::kqp_strix_active()) && !o.vram_elastic &&
+                !remote_main && !(batch_mtp && strata::core::kqp_strix_active()) && !o.vram_elastic &&
                 o.peer_device < 0 && co_set.empty() && resume == 0 && !ss.shared_kv && o.prefill_chunk > 0 &&
                 mrope_identity && n >= 2 && (kqp_coalesce_stacked || (n - 1 > req_short_read)) &&
                 !strata::kernels::cvec().loaded()) {

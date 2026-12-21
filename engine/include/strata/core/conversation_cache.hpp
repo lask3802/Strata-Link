@@ -258,6 +258,10 @@ struct SavedConversation {
     // A remote stage (docs/remote-stage/PARKING.md): the id the worker keeps its half of this conversation under (its
     // layers' K/V and running state; 0 = none).  The checkpoints' own `remote_id`s name their worker parts.
     int32_t remote_park = 0;
+    /// remote-stage persistent SSD tier: the 128-bit token of the worker's half in --stage-session-dir (all zeros: none)
+    std::array<uint64_t, 2> remote_token{};
+    /// remote-stage persistent SSD tier: checkpoint length matched by the worker's half (-1: all, 0: none, >0: Lc)
+    int64_t remote_ckpt_tokens = -1;
 
     /// the worker ids this image holds (its park and its checkpoints' parts), appended to `out`
     void remote_ids(std::vector<int64_t>& out) const {

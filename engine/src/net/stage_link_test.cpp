@@ -2929,6 +2929,163 @@ int main(int argc, char** argv) {
             check(early_releases.load() == 6, "20c prefill_with_release invoked 6 times");
             wkz.stop();
         }
+
+        // 21. Parallel batch (--batch N) + slot park + parked session persistence (ParkSessionPut)
+        {
+            const int64_t kBD = 16, kBPfD = 8;
+            std::vector<float> b_rin((size_t) (4 * kBD), 0.0f), b_rout((size_t) (4 * kBD), 0.0f);
+            std::vector<float> b_pfin0((size_t) (4 * kBPfD)), b_pfin1((size_t) (4 * kBPfD));
+            std::vector<float> b_pfout0((size_t) (4 * kBPfD)), b_pfout1((size_t) (4 * kBPfD));
+            StageBuffers bbuf{};
+            bbuf.run_in = b_rin.data();
+            bbuf.run_out = b_rout.data();
+            bbuf.run_floats = b_rin.size();
+            bbuf.pf_in[0] = b_pfin0.data();
+            bbuf.pf_in[1] = b_pfin1.data();
+            bbuf.pf_out[0] = b_pfout0.data();
+            bbuf.pf_out[1] = b_pfout1.data();
+            bbuf.pf_floats = b_pfin0.size();
+            bbuf.handoff_floats = kBD;
+            bbuf.pf_row_floats = kBPfD;
+            auto b_hello = [&](int32_t bslots, uint32_t caps) {
+                StageHello hm = hello_of();
+                hm.n_embd = 4;
+                hm.hc = 2;
+                hm.handoff_floats = kBD;
+                hm.batch_slots = bslots;
+                hm.row_formats = caps;
+                return hm;
+            };
+            std::vector<int> got_rows, got_commit;
+            std::vector<int64_t> got_pos;
+            int slot_copy_calls = 0, slot_zero_calls = 0, park_slot_got = -1;
+            int64_t park_session_park = 0, park_session_ckpt = 0, park_session_lc = 0;
+            StageToken park_session_tok{};
+            StageHandlers bhs{};
+            bhs.hello = [&](const StageHello& theirs, StageHello& m, std::string& e) {
+                if (theirs.batch_slots > 2) {
+                    e = "too many batch slots";
+                    return false;
+                }
+                m = b_hello(2, kStageRowsAll | kStageCapReturnR | kStageCapBatch | kStageCapPark | kStageCapSession);
+                return true;
+            };
+            bhs.run = [&](int, const int32_t*, int64_t, std::string&) { return true; };
+            bhs.commit = [&](int, std::string&) { return true; };
+            bhs.prefill = [&](const int64_t*, int64_t, int64_t, int64_t, int64_t, const float*, float*, std::string&) {
+                return true;
+            };
+            bhs.reset = [&](const std::vector<int64_t>&, std::string&) { return true; };
+            bhs.batch_run = [&](const int* rows, int S, const int32_t* tok, const int64_t* pos_b, std::string&) {
+                got_rows.assign(rows, rows + S);
+                got_pos.assign(pos_b, pos_b + S);
+                for (int t = 0; t < S; ++t) {
+                    const float bias = (float) (rows[t] * 100 + tok[t] + (int) pos_b[t]);
+                    for (int64_t j = 0; j < kBPfD; ++j)
+                        b_rout[(size_t) t * (size_t) kBPfD + (size_t) j] =
+                            b_rin[(size_t) t * (size_t) kBD + (size_t) j] + bias;
+                }
+                return true;
+            };
+            bhs.batch_commit = [&](const int* keep, int n_slots, std::string&) {
+                got_commit.assign(keep, keep + n_slots);
+                return true;
+            };
+            bhs.slot_copy = [&](bool to_slot, int slot, int64_t upto, int64_t ckpt_id, const std::vector<int64_t>&,
+                                std::string& e) {
+                ++slot_copy_calls;
+                if (!to_slot && ckpt_id == 999) {
+                    e = std::string(kStageCkptMissing) + "999";
+                    return false;
+                }
+                return slot >= 0 && slot < 2 && upto >= 0;
+            };
+            bhs.slot_zero = [&](int slot, std::string&) {
+                ++slot_zero_calls;
+                return slot >= 0 && slot < 2;
+            };
+            bhs.park_save = [&](int64_t, int64_t, const std::vector<int64_t>&, std::string&) { return 1; };
+            bhs.park_save_slot = [&](int slot, int64_t, int64_t, const std::vector<int64_t>&, std::string&) {
+                park_slot_got = slot;
+                return 1;
+            };
+            bhs.park_session_put = [&](int64_t park_id, int64_t ckpt_id, int64_t L, const StageToken& tok, int64_t Lc,
+                                       int64_t& bytes, std::string&) {
+                park_session_park = park_id;
+                park_session_ckpt = ckpt_id;
+                park_session_lc = Lc;
+                park_session_tok = tok;
+                bytes = L * 1024;
+                return true;
+            };
+            Worker wkb;
+            if (!wkb.start(bhs, bbuf)) {
+                std::printf("stage_link_test: no loopback port for batch test\n");
+                return 1;
+            }
+            {
+                Client bad;
+                StageHello peer;
+                std::string err;
+                check(!bad.connect(wkb.where, b_hello(4, kStageRowsAll | kStageCapBatch), peer, err) &&
+                          contains(err, "too many batch slots"),
+                      "21 batch_slots > worker slots refused in hello");
+                bad.close();
+            }
+            {
+                Client cl;
+                StageHello peer;
+                std::string err;
+                const uint32_t caps = kStageRowsAll | kStageCapReturnR | kStageCapBatch | kStageCapPark;
+                check(cl.connect(wkb.where, b_hello(2, caps), peer, err) && cl.return_r(),
+                      "21 batch worker connect with kStageCapBatch + kStageCapReturnR");
+                // prefill 4 tokens so worker pos == 4, then copy main -> slot 0 and slot 1
+                std::vector<int64_t> ptok(4, 1);
+                std::vector<float> pin((size_t) (4 * kBPfD), 0.5f), pout((size_t) (4 * kBPfD), 0.0f);
+                check(cl.prefill_send(ptok.data(), 4, 0, 1, pin.data(), (size_t) kBPfD, 0, err) &&
+                          cl.prefill_recv(pout.data(), (size_t) kBPfD, 4, 0, err),
+                      "21 prefill advances worker pos to 4");
+                bool missing = false;
+                check(cl.slot_copy(true, 0, 4, 0, {}, missing, err) &&
+                          cl.slot_copy(true, 1, 4, 0, {}, missing, err),
+                      "21 slot_copy main -> slot 0 and slot 1");
+                // batch_run over slots {1, 0} at distinct positions
+                const int rows[2] = {1, 0};
+                const int32_t toks[2] = {11, 22};
+                const int64_t pos_b[2] = {4, 7};
+                std::vector<float> bin((size_t) (2 * kBD), 2.0f), bout((size_t) (2 * kBPfD), 0.0f);
+                check(cl.batch_run(rows, 2, toks, pos_b, bin.data(), bin.size(), bout.data(), bout.size(), err),
+                      "21 batch_run succeeds");
+                check(got_rows == std::vector<int>({1, 0}) && got_pos == std::vector<int64_t>({4, 7}),
+                      "21 batch_run delivers rows and positions");
+                const float w0 = f32_from_bf16(bf16_from_f32(2.0f + 100.0f + 11.0f + 4.0f));
+                const float w1 = f32_from_bf16(bf16_from_f32(2.0f + 0.0f + 22.0f + 7.0f));
+                check(bout[0] == w0 && bout[(size_t) kBPfD] == w1, "21 batch_run ReturnR BF16 output matches");
+                const int keep_b[2] = {1, 1};
+                check(cl.batch_commit(keep_b, 2, err), "21 batch_commit succeeds");
+                // park from batch slot 1
+                bool stored = false;
+                check(cl.park_save(42, 8, {42}, stored, err, 1) && stored && park_slot_got == 1,
+                      "21 park_save(slot=1) invokes park_save_slot(1)");
+                check(got_commit == std::vector<int>({1, 1}), "21 batch_commit arrived before park_save");
+                // persist parked conversation 42 to disk via ParkSessionPut
+                const StageToken tok = {0x123456789abcdef0ull, 0xfedcba9876543210ull};
+                int64_t wbytes = 0;
+                check(cl.park_session_put(42, 7, 8, tok, 4, wbytes, missing, err) && wbytes == 8192 &&
+                          park_session_park == 42 && park_session_ckpt == 7 && park_session_lc == 4 &&
+                          park_session_tok == tok,
+                      "21 park_session_put persists worker park under 128-bit token");
+                // slot_copy slot -> main missing checkpoint returns missing=true
+                check(!cl.slot_copy(false, 0, 4, 999, {}, missing, err) && missing,
+                      "21 slot_copy missing checkpoint reports missing=true");
+                // slot_copy slot -> main and slot_zero
+                check(cl.slot_copy(false, 0, 4, 0, {}, missing, err) && cl.slot_zero(1, err) &&
+                          slot_copy_calls == 4 && slot_zero_calls == 1,
+                      "21 slot_copy slot -> main and slot_zero succeed");
+                cl.close();
+            }
+            wkb.stop();
+        }
     }
     std::error_code rm;
     std::filesystem::remove_all(g_tmp, rm);

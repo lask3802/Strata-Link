@@ -707,12 +707,23 @@ void put_kv_layers(Out& o, const std::vector<ConversationKv>& kv, const std::vec
     }
 }
 
-void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKvSource>* sources = nullptr) {
+void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKvSource>* sources = nullptr,
+                 int64_t only_ckpt_tokens = -1) {
     for (int64_t g : s.geometry) o.i64(g);
     o.i64(s.layer_lo); o.i64(s.layer_hi); o.u64(s.cvec ? 1 : 0);
     put_checkpoint(o, s.live);
-    o.u64(s.checkpoints.size());
-    for (const auto& c : s.checkpoints) put_checkpoint(o, c);
+    if (only_ckpt_tokens < 0) {
+        o.u64(s.checkpoints.size());
+        for (const auto& c : s.checkpoints) put_checkpoint(o, c);
+    } else if (only_ckpt_tokens == 0) {
+        o.u64(0);
+    } else {
+        const ConversationCheckpoint* kept = nullptr;
+        for (const auto& c : s.checkpoints)
+            if ((int64_t) c.ids.size() == only_ckpt_tokens) { kept = &c; break; }
+        o.u64(kept ? 1 : 0);
+        if (kept) put_checkpoint(o, *kept);
+    }
     put_kv_layers(o, s.kv, sources);
 #ifdef STRATA_WITH_LOOP
     constexpr uint64_t kLoopKeyMagic = 0x4c4f4f504b455931ull;   // "LOOPKEY1"
@@ -1229,7 +1240,7 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     if (has_stage_parts(image)) { error = "session file: layer-split state cannot be saved"; return false; }
     if (sources && !image.kv.empty()) { error = "session file: K/V given both in the image and as sources"; return false; }
     return write_file(path, kMagic, kVersion, kEnd, opt.worker_token,
-                      [&](Out& o) { put_payload(o, image, sources); }, id, bytes, error, opt, st);
+                      [&](Out& o) { put_payload(o, image, sources, opt.only_checkpoint_tokens); }, id, bytes, error, opt, st);
 }
 
 bool stage_write_impl(const std::string& path, const StageSessionImage& image,

@@ -643,6 +643,40 @@ bool conversation_part_sources(std::vector<SessionKvSource>& sources, Conversati
     return true;
 }
 
+bool conversation_park_sources(std::vector<SessionKvSource>& sources, StageSessionHead& head,
+                               const std::vector<ConversationKv>& kv, const SessionState& ss, const ModelGeometry& g,
+                               size_t tokens, std::string& error) {
+    if (tokens < 1) return fail(error, "an empty parked conversation");
+    if (kv.size() != owned_qsa(ss)) return fail(error, "parked K/V layer count does not match this worker");
+    std::vector<SessionKvSource> out(kv.size());
+    for (size_t j = 0; j < kv.size(); ++j) {
+        const ConversationKv& layer = kv[j];
+        SessionKvSource& dst = out[j];
+        dst.format = layer.format;
+        dst.cells = layer.cells;
+        dst.heads = layer.heads;
+        dst.head_dim = layer.head_dim;
+        dst.page_size = layer.page_size;
+        dst.pooled_rows = layer.pooled_rows;
+        dst.idx_dim = layer.idx_dim;
+        dst.sizes = {layer.k.size(), layer.v.size(), layer.k_scale.size(), layer.v_scale.size(), layer.pooled.size()};
+        const ConversationKv* lp = &layer;
+        dst.read = [lp](size_t part, size_t offset, void* out_buf, size_t n) -> bool {
+            const ConversationBuffer* b = part == 0 ? &lp->k : part == 1 ? &lp->v : part == 2 ? &lp->k_scale
+                                        : part == 3 ? &lp->v_scale : part == 4 ? &lp->pooled : nullptr;
+            if (b == nullptr || offset > b->size() || n > b->size() - offset) return false;
+            if (n > 0) std::memcpy(out_buf, b->data() + offset, n);
+            return true;
+        };
+    }
+    head.geometry = geometry_key(g);
+    head.layer_lo = ss.layer_lo;
+    head.layer_hi = ss.layer_hi;
+    head.tokens = tokens;
+    sources = std::move(out);
+    return true;
+}
+
 bool conversation_part_read_limits(SessionReadLimits& limits, const SessionState& ss, const ModelGeometry& g,
                                    size_t tokens, std::string& error) {
     ConversationStateSizes z;

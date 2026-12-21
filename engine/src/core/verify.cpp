@@ -2862,7 +2862,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // layer's mixer) cross PCIe on side 1 beside the embedding and the first hyper-connection read.
     // Remote-stage head-only verifier (lb_ == le_ == n_layers): runs no layers (only output_hc/norm/lm_head/argmax on R_),
     // so tok_, step_, pos_, bo_, and inj2_ are never read.
-    const bool head_only_rec = is_remote_head_only() && !batch_rec_;
+    const bool head_only_rec = is_remote_head_only();
     bool inputs_pending = false;
     cudaStream_t in_s = cs;
     if (!head_only_rec) {
@@ -7243,7 +7243,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         cudaGraphExec_t run_exec = has_active_tree()
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
-        const cudaError_t le = cudaGraphLaunch(run_exec, cs_);
+        if (remote_run_batch_ && !remote_run_batch_(rows, S, tokens, pos, err)) return false;
+    const cudaError_t le = cudaGraphLaunch(run_exec, cs_);
 #endif
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         graph_launched = true;
@@ -9593,8 +9594,10 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
             !evict_batch_graph(key, evicted, err))
             return false;
         bm_used_[key] = ++bm_tick_;
-        // (a pipelined window that commits after the verdict has its own commit graph: capture_deferred)
-        if (!capture_batch(rows, S, hbase, err) || (!staging_deferred_ && !capture_commit_batch(rows, S, hbase, err)))
+        // (a pipelined window that commits after the verdict has its own commit graph: capture_deferred;
+        // a remote head-only stage owns no layers/state and needs no GPU commit graph)
+        if (!capture_batch(rows, S, hbase, err) ||
+            (!staging_deferred_ && !is_remote_head_only() && !capture_commit_batch(rows, S, hbase, err)))
             return false;
     }
     const Clock::time_point t0 = Clock::now();
@@ -9720,6 +9723,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     } else {
         run_exec = exec_bm_[bkey(rows, S, 0)];
     }
+    if (remote_run_batch_ && !remote_run_batch_(rows, S, tokens, pos, err)) return false;
     const cudaError_t le = cudaGraphLaunch(run_exec, cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
@@ -9770,7 +9774,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         }
         if (prof_on_) collect_profile();
         ++windows;
-        if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
+        if (le_ < g.n_layers || no_head_) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
         if (!sample_rows(S, err)) return false;
         for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
         note_nonfinite(S, last_pos_b_);
@@ -9849,7 +9853,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     }
     if (prof_on_) collect_profile();
     ++windows;
-    if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
+    if (le_ < g.n_layers || no_head_) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
     if (!sample_rows(S, err)) return false;
     for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     note_nonfinite(S, last_pos_b_);
@@ -9927,6 +9931,12 @@ bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
     if (batch_commit_pending_ && !commit_slot_prefixes_wait(err)) return false;
     const OnDevice on_device(device_);
     if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
+    if (is_remote_head_only()) {
+        if (remote_commit_batch_ && !remote_commit_batch_(keep, (int) slots_.size(), err)) return false;
+        return next_ == nullptr || next_->commit_slot_prefixes_async(keep, err);
+    }
+    const bool remote_head_next = next_ != nullptr && next_->is_remote_head_only();
+    if (remote_head_next && !next_->commit_slot_prefixes_async(keep, err)) return false;
     const int S = last_t_;
     batch_commit_t0_ = Clock::now();
     const int64_t CB = 2 + max_t_;
@@ -9975,7 +9985,7 @@ bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
         }
     batch_commit_pending_ = true;
     batch_commit_need_sync_ = need_sync;
-    return next_ == nullptr || next_->commit_slot_prefixes_async(keep, err);
+    return remote_head_next || next_ == nullptr || next_->commit_slot_prefixes_async(keep, err);
 }
 
 bool Verifier::commit_slot_prefixes_wait(std::string& err) {

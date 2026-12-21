@@ -142,6 +142,10 @@ bool conversation_checkpoint_validate(const ConversationCheckpoint& checkpoint, 
 bool conversation_part_sources(std::vector<SessionKvSource>& sources, ConversationCheckpoint& state,
                                StageSessionHead& head, const SessionState& session, const ModelGeometry& g,
                                size_t tokens, std::string& error);
+// Zero-copy streamed K/V sources directly from an already-parked host `kv` vector (remote-stage worker ParkSessionPut).
+bool conversation_park_sources(std::vector<SessionKvSource>& sources, StageSessionHead& head,
+                               const std::vector<ConversationKv>& kv, const SessionState& session,
+                               const ModelGeometry& g, size_t tokens, std::string& error);
 // The read limits of such a file for this session at exactly `tokens`: its layer range and geometry, the exact
 // running-state sizes, each owned layer's K/V part sizes at `tokens`, no token ids (stage_session_read).
 bool conversation_part_read_limits(SessionReadLimits& limits, const SessionState& session, const ModelGeometry& g,

@@ -345,6 +345,14 @@ public:
         remote_commit_ = std::move(remote_commit);
         remote_abort_ = std::move(remote_abort);
     }
+    /// REMOTE STAGE, parallel batch (--batch N on --remote-stage): the head-only verifier forwards batch windows and
+    /// slot-prefix commits to the remote worker before launching its head graph / committing.
+    void set_remote_batch(
+        std::function<bool(const int* rows, int S, const int32_t* tokens, const int64_t* pos, std::string& err)> remote_run_batch,
+        std::function<bool(const int* keep, int n_slots, std::string& err)> remote_commit_batch) {
+        remote_run_batch_ = std::move(remote_run_batch);
+        remote_commit_batch_ = std::move(remote_commit_batch);
+    }
     bool remote() const { return (bool) remote_run_; }
     /// True for a remote-stage head-only verifier (`lb_ == le_ == n_layers`): runs no layers, only the head on R_.
     bool is_remote_head_only() const { return (bool) remote_run_ && lb_ == le_; }
@@ -905,6 +913,8 @@ private:
     std::function<bool(int, const int32_t*, int64_t, std::string&)> remote_run_;   ///< set_remote
     std::function<bool(int, std::string&)> remote_commit_;
     std::function<void()> remote_abort_;
+    std::function<bool(const int*, int, const int32_t*, const int64_t*, std::string&)> remote_run_batch_;
+    std::function<bool(const int*, int, std::string&)> remote_commit_batch_;
     bool writes_handoff() const { return le_ < g_->n_layers || no_head_; }   ///< no head here: the residual goes on
 #ifdef STRATA_WITH_LOOP
     // set_cyclic: this stage's visits, their hand-offs, the shared itinerary, the visit being recorded / run, and

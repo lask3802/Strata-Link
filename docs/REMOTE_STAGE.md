@@ -241,6 +241,24 @@ process's rank goes in the hello and every worker uses it, as the stages of a sp
 so in one line when its own differed). The other routing variables that change answers
 (`STRATA_ROUTE_PRIOR`, `STRATA_ROUTE_RESIDENT` and their kin) are not sent: set them alike on every PC.
 
+## Parallel inference (`--batch`) and persistent KV cache (`--conversation-spill-persist`)
+
+Both features are opt-in and leave the default solo `--remote-stage` path unchanged.
+
+- **Parallel requests (`--batch N` / `"parallel": N`)**: start both the worker and the main process with `--batch N`
+  (or `"parallel": N` in the main config, with the worker's `--batch` at least as large; single-worker remote stage,
+  not relay or `--pipeline-windows`). Each side allocates `N` batch slot sessions for its own layer range, copies
+  admitted prompts between the live session and slot sessions in lockstep (`SlotCopy`), runs batched verify windows
+  over the active slots (`BatchRun` / `BatchCommit`), and parks idle slot states when overwritten.
+- **Persistent KV cache across restarts (`--conversation-spill-persist`)**: start the worker with
+  `--stage-session-dir DIR --stage-session-keep K` (and `--stage-park-mib` > 0) and the main process with
+  `--prompt-cache`, `--conversation-cache-mib`, and `--conversation-spill-persist` (plus optional
+  `--conversation-spill-dir`, `--conversation-spill-mib`, `--conversation-spill-idle-s`). On eviction, idle, or
+  graceful stop, the main process persists the worker's half into `--stage-session-dir` under a 128-bit token
+  (`SessionPut` / `ParkSessionPut`) and stores the main half with that token in the spill folder. After a restart of
+  either or both machines, matching prompts restore both halves automatically (`SessionGet`) and fall back cleanly to
+  reading from token 0 if the worker's half was pruned.
+
 ## More than two PCs (relay workers)
 
 A middle worker runs a range of layers and hands its rows to the next worker; the next worker's reply comes back

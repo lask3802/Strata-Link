@@ -374,7 +374,9 @@ public:
     /// Writes `image` as an entry (its serial in `*serial_out`).  False (with `error`) when the tier is off, the image is larger
     /// than the whole tier, or the write failed; nothing of this call is then left on the disk.  The file is written outside the
     /// lock, under a budget reserved for it.
-    bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr) {
+    bool put(const SavedConversation& image, const SessionFileIdentity& id, std::string& error,
+             uint64_t* serial_out = nullptr, const SessionToken* worker_token = nullptr,
+             int64_t only_checkpoint_tokens = -1) {
         const uint64_t need = (uint64_t) image.bytes() + (uint64_t(1) << 20);   // the payload and the file's own tables
         uint64_t serial = 0;
         std::filesystem::path f;
@@ -394,7 +396,10 @@ public:
             f = ns_.file_for(serial);
         }
         size_t written = 0;
-        const bool ok = session_file_write(f.string(), image, id, written, error);
+        SessionWriteOptions wo;
+        if (worker_token != nullptr) wo.worker_token = *worker_token;
+        wo.only_checkpoint_tokens = only_checkpoint_tokens;
+        const bool ok = session_file_write(f.string(), image, id, written, error, wo);
         if (!ok) {
             std::error_code ec;
             std::filesystem::remove(f, ec);
@@ -407,7 +412,15 @@ public:
             e.serial = serial; e.file = f; e.bytes = written; e.cvec = image.cvec;
 #endif
             e.live = stub(image.live);
-            for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
+            if (only_checkpoint_tokens < 0) {
+                for (const auto& c : image.checkpoints) e.checkpoints.push_back(stub(c));
+            } else if (only_checkpoint_tokens > 0) {
+                for (const auto& c : image.checkpoints)
+                    if ((int64_t) c.ids.size() == only_checkpoint_tokens) {
+                        e.checkpoints.push_back(stub(c));
+                        break;
+                    }
+            }
         }
         std::lock_guard<std::mutex> lk(mu_);
         budget_.finish(need, ok ? written : 0);
@@ -464,8 +477,9 @@ public:
     /// A persistent tier keeps an entry that was refused only for RAM (`*ram_short`: limits.admit said no, or an allocation
     /// failed): the file is intact and reads back once RAM allows.
     bool take_serial(uint64_t serial, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out,
-                     std::string& error, bool* ram_short = nullptr) {
+                     std::string& error, bool* ram_short = nullptr, SessionToken* worker_token_out = nullptr) {
         if (ram_short) *ram_short = false;
+        if (worker_token_out) *worker_token_out = SessionToken{};
         std::filesystem::path f;
         bool peer = false, keep = false;
         {
@@ -488,9 +502,11 @@ public:
         SavedConversation image;
         size_t read = 0;
         SessionStatus st;
+        SessionReadLimits lim = limits;
+        if (worker_token_out != nullptr) lim.worker_token = true;
         bool ok = false;
         try {
-            ok = session_file_read(f.string(), id, image, read, error, limits, &st);
+            ok = session_file_read(f.string(), id, image, read, error, lim, &st);
         } catch (const std::bad_alloc&) {
             st.error = SessionError::memory;
             error = "not enough RAM to read it";
@@ -508,7 +524,10 @@ public:
                 else drop_locked(i);   // (a file that does not read back is not tried again; one refused for RAM is)
             }
         }
-        if (ok) out = std::move(image);
+        if (ok) {
+            out = std::move(image);
+            if (worker_token_out != nullptr) *worker_token_out = st.worker_token;
+        }
         return ok;
     }
     bool take(size_t i, const SessionFileIdentity& id, const SessionReadLimits& limits, SavedConversation& out, std::string& error) {

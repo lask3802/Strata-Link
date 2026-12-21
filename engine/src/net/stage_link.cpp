@@ -967,6 +967,12 @@ bool StageClient::connect(const std::string& host_port, const StageHello& mine, 
         close();
         return false;
     }
+    if (mine.batch_slots > 0 && ((peer.row_formats & kStageCapBatch) == 0 || mine.batch_slots > peer.batch_slots)) {
+        err = "remote stage: the worker has " + std::to_string(peer.batch_slots) +
+              " batch slots (start it with --batch " + std::to_string(mine.batch_slots) + " or more)";
+        close();
+        return false;
+    }
     rows_ = stage_rows_agreed(mine.row_formats, peer.row_formats);
     return_r_ = ((mine.row_formats & peer.row_formats) & kStageCapReturnR) != 0 &&
                 mine.hc > 0 && mine.n_embd > 0 && (int64_t) mine.hc * (int64_t) mine.n_embd <= mine.handoff_floats;
@@ -1186,7 +1192,7 @@ bool StageClient::prefill_recv(float* rows_out, size_t row_floats, int64_t T, in
 }
 
 bool StageClient::keep_call_(StageMsg type, StageMsg want, int64_t a, int64_t b, const std::vector<int64_t>& keep,
-                             int64_t& reply_a, std::string& err) {
+                             int64_t& reply_a, std::string& err, int64_t c) {
     std::lock_guard<std::mutex> ls(send_mu_);
     std::lock_guard<std::mutex> lr(recv_mu_);
     if (!connected()) { err = "remote stage: not connected"; return false; }
@@ -1194,6 +1200,7 @@ bool StageClient::keep_call_(StageMsg type, StageMsg want, int64_t a, int64_t b,
     h.type = (uint32_t) type;
     h.a = a;
     h.b = b;
+    h.c = c;
     h.bytes = keep.size() * sizeof(int64_t);   // (a Reset that keeps nothing is the header alone, as before checkpoints)
     if (!send_msg(S(fd_), *tls_, tls_tx_, h, keep.data(), (size_t) h.bytes, nullptr, 0, err)) { break_(); return false; }
     // a Reset is counted as before checkpoints (in `resets`, not in bytes_out); the checkpoint messages' bytes are
@@ -1225,10 +1232,12 @@ bool StageClient::ckpt_restore(int64_t id, int64_t L, const std::vector<int64_t>
     return false;
 }
 
-bool StageClient::park_save(int64_t id, int64_t L, const std::vector<int64_t>& keep, bool& stored, std::string& err) {
+bool StageClient::park_save(int64_t id, int64_t L, const std::vector<int64_t>& keep, bool& stored, std::string& err,
+                            int slot) {
     int64_t a = 0;
     stored = false;
-    if (!keep_call_(StageMsg::ParkSave, StageMsg::ParkSaveOk, id, L, keep, a, err)) return false;
+    const int64_t c = slot >= 0 ? (int64_t) slot + 1 : 0;
+    if (!keep_call_(StageMsg::ParkSave, StageMsg::ParkSaveOk, id, L, keep, a, err, c)) return false;
     stored = a == 1;
     return true;
 }
@@ -1243,9 +1252,87 @@ bool StageClient::park_restore(int64_t id, int64_t L, const std::vector<int64_t>
     return false;
 }
 
+bool StageClient::batch_run(const int* rows, int n_rows, const int32_t* tokens, const int64_t* pos, const float* rows_in,
+                            size_t in_floats, float* rows_out, size_t out_floats, std::string& err) {
+    std::lock_guard<std::mutex> ls(send_mu_);
+    std::lock_guard<std::mutex> lr(recv_mu_);
+    if (!connected()) { err = "remote stage: not connected"; return false; }
+    if (n_rows < 1 || rows == nullptr || tokens == nullptr || pos == nullptr) {
+        err = "remote stage: bad batch window arguments";
+        return false;
+    }
+    const auto t0 = Clock::now();
+    const bool f32 = rows_ == StageRows::F32;
+    const size_t w_in = in_floats / (size_t) n_rows, w_out = out_floats / (size_t) n_rows;
+    if (!f32 && (w_in * (size_t) n_rows != in_floats || w_out * (size_t) n_rows != out_floats)) {
+        err = "remote stage: a batch window's rows are not S whole rows";
+        return false;
+    }
+    std::vector<int32_t> r32((size_t) n_rows);
+    for (int t = 0; t < n_rows; ++t) r32[(size_t) t] = (int32_t) rows[t];
+    const size_t in_bytes = f32 ? in_floats * sizeof(float) : stage_rows_bytes(rows_, (size_t) n_rows, w_in);
+    const size_t reply_bytes = f32 ? out_floats * sizeof(float) : stage_rows_bytes(rows_, (size_t) n_rows, w_out);
+    StageHeader h;
+    h.type = (uint32_t) StageMsg::BatchRun;
+    h.a = n_rows;
+    h.bytes = (uint64_t) n_rows * (sizeof(int32_t) + sizeof(int32_t) + sizeof(int64_t)) + in_bytes;
+    Sealer out(S(fd_), *tls_, tls_tx_);
+    if (!out.put(&h, sizeof h, err) ||
+        !out.put(r32.data(), (size_t) n_rows * sizeof(int32_t), err) ||
+        !out.put(tokens, (size_t) n_rows * sizeof(int32_t), err) ||
+        !out.put(pos, (size_t) n_rows * sizeof(int64_t), err) ||
+        !(f32 ? out.put(rows_in, in_bytes, err)
+              : send_rows(out, rows_, rows_in, (size_t) n_rows, w_in, tx_, stats_.ms_encode, err)) ||
+        !out.end(err)) {
+        break_();
+        return false;
+    }
+    stats_.bytes_out += sizeof h + h.bytes;
+    rearm_quickack(S(fd_));
+    int64_t wus = 0;
+    const bool ok = read_reply_(StageMsg::BatchRunOk, rows_out, reply_bytes, wus, err, f32 ? 0 : (size_t) n_rows, w_out,
+                                &stats_.ms_decode);
+    const double ms = ms_since(t0);
+    ++stats_.runs;
+    stats_.ms_run += ms;
+    stats_.ms_run_worker += (double) wus / 1000.0;
+    return ok;
+}
+
+bool StageClient::batch_commit(const int* keep, int n_slots, std::string& err) {
+    std::lock_guard<std::mutex> lk(send_mu_);
+    if (!connected()) { err = "remote stage: not connected"; return false; }
+    if (n_slots < 1 || keep == nullptr) { err = "remote stage: bad batch commit"; return false; }
+    std::vector<int32_t> k32((size_t) n_slots);
+    for (int i = 0; i < n_slots; ++i) k32[(size_t) i] = (int32_t) keep[i];
+    StageHeader h;
+    h.type = (uint32_t) StageMsg::BatchCommit;
+    h.a = n_slots;
+    h.bytes = (uint64_t) n_slots * sizeof(int32_t);
+    if (!send_msg(S(fd_), *tls_, tls_tx_, h, k32.data(), (size_t) h.bytes, nullptr, 0, err)) { break_(); return false; }
+    stats_.bytes_out += sizeof h + h.bytes;
+    ++stats_.commits;
+    return true;
+}
+
+bool StageClient::slot_copy(bool to_slot, int slot, int64_t upto, int64_t ckpt_id, const std::vector<int64_t>& keep,
+                            bool& missing, std::string& err) {
+    int64_t a = 0;
+    missing = false;
+    const int64_t c = (ckpt_id << 1) | (to_slot ? 1 : 0);
+    if (keep_call_(StageMsg::SlotCopy, StageMsg::SlotCopyOk, slot, upto, keep, a, err, c)) return true;
+    missing = connected() && err.rfind(std::string("remote stage (worker): ") + kStageCkptMissing, 0) == 0;
+    return false;
+}
+
+bool StageClient::slot_zero(int slot, std::string& err) {
+    int64_t a = 0;
+    return keep_call_(StageMsg::SlotZero, StageMsg::SlotZeroOk, slot, 0, {}, a, err);
+}
+
 bool StageClient::session_call_(StageMsg type, StageMsg want, int64_t a, int64_t b, const StageToken& token,
                                 int64_t Lc, const std::vector<int64_t>& keep, int64_t& reply_a, std::string& err,
-                                int wait_s) {
+                                int wait_s, int64_t c) {
     std::lock_guard<std::mutex> ls(send_mu_);
     std::lock_guard<std::mutex> lr(recv_mu_);
     if (!connected()) { err = "remote stage: not connected"; return false; }
@@ -1253,6 +1340,7 @@ bool StageClient::session_call_(StageMsg type, StageMsg want, int64_t a, int64_t
     h.type = (uint32_t) type;
     h.a = a;
     h.b = b;
+    h.c = c;
     int64_t pre[3];
     std::memcpy(&pre[0], &token[0], 8);
     std::memcpy(&pre[1], &token[1], 8);
@@ -1276,6 +1364,17 @@ bool StageClient::session_call_(StageMsg type, StageMsg want, int64_t a, int64_t
         }
     }
     return read_reply_(want, nullptr, 0, reply_a, err);
+}
+
+bool StageClient::park_session_put(int64_t park_id, int64_t ckpt_id, int64_t L, const StageToken& token, int64_t Lc,
+                                   int64_t& bytes, bool& missing, std::string& err, int wait_s) {
+    bytes = 0;
+    missing = false;
+    if (session_call_(StageMsg::ParkSessionPut, StageMsg::ParkSessionPutOk, park_id, L, token, Lc, {}, bytes, err,
+                      wait_s, ckpt_id))
+        return true;
+    missing = connected() && err.rfind(std::string("remote stage (worker): ") + kStageCkptMissing, 0) == 0;
+    return false;
 }
 
 bool StageClient::session_put(int64_t ckpt_id, int64_t L, const StageToken& token, int64_t Lc, int64_t& bytes,
@@ -1320,6 +1419,7 @@ namespace {
 // One message as the receiving thread read it.  A prompt chunk's rows are already in buf.pf_in[slot].
 struct Inbox {
     StageHeader h;
+    std::vector<int32_t> slot_rows;
     std::vector<int32_t> tok32;
     std::vector<int64_t> tok64;
     std::vector<float> rows;    ///< a window's rows, fp32 (copied to run_in by the serving thread)
@@ -1685,7 +1785,8 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                             if (!recv_all(fd, *link.tls, link.rx, in.tok32.data(), (size_t) cells * 12, in.err)) in.closed = true;
                         }
                     } else if (type == StageMsg::Reset || type == StageMsg::CkptSave || type == StageMsg::CkptRestore ||
-                               type == StageMsg::ParkSave || type == StageMsg::ParkRestore) {
+                               type == StageMsg::ParkSave || type == StageMsg::ParkRestore ||
+                               type == StageMsg::SlotCopy) {
                         // a worker that keeps parks (its hello lists kStageCapPark) reads the longer keep[] a
                         // parking main process sends (docs/remote-stage/PARKING.md); any other, kStageCkptMax ids
                         const uint64_t keep_max = h.park_save ? (uint64_t) kStageKeepMax : (uint64_t) kStageCkptMax;
@@ -1694,15 +1795,70 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                             if (!drain(fd, *link.tls, link.rx, in.h.bytes, in.err)) in.closed = true;
                         } else {
                             in.keep.resize((size_t) (in.h.bytes / 8));
-                            if (!recv_all(fd, *link.tls, link.rx, in.keep.data(), (size_t) in.h.bytes, in.err))
+                            if (!in.keep.empty() &&
+                                !recv_all(fd, *link.tls, link.rx, in.keep.data(), (size_t) in.h.bytes, in.err))
                                 in.closed = true;
                         }
-                    } else if (type == StageMsg::SessionPut || type == StageMsg::SessionGet) {
+                    } else if (type == StageMsg::SlotZero) {
+                        if (in.h.bytes != 0) {
+                            in.bad = "bad slot zero payload";
+                            if (!drain(fd, *link.tls, link.rx, in.h.bytes, in.err)) in.closed = true;
+                        }
+                    } else if (type == StageMsg::BatchRun) {
+                        const int64_t S = in.h.a;
+                        const int64_t max_t =
+                            (int64_t) (buf.run_floats / (size_t) std::max<int64_t>(buf.handoff_floats, 1));
+                        const bool fits = S >= 1 && S <= max_t;
+                        const size_t rows = fits ? (size_t) S * (size_t) buf.handoff_floats : 0;
+                        const size_t rows_bytes =
+                            fits ? stage_rows_bytes(fmt, (size_t) S, (size_t) buf.handoff_floats) : 0;
+                        if (!fits || in.h.bytes != (uint64_t) S * 16 + rows_bytes) {
+                            in.bad = "bad batch window size";
+                            if (!drain(fd, *link.tls, link.rx, in.h.bytes, in.err)) in.closed = true;
+                        } else {
+                            in.slot_rows.resize((size_t) S);
+                            in.tok32.resize((size_t) S);
+                            in.tok64.resize((size_t) S);
+                            float* dst_rows = nullptr;
+                            if (ropt && buf.run_in != nullptr) {
+                                {
+                                    std::unique_lock<std::mutex> lk(mu);
+                                    cv.wait(lk, [&] { return !sync->run_busy || quit.load(); });
+                                    if (quit.load()) break;
+                                    sync->run_busy = true;
+                                }
+                                in.run_direct = true;
+                                dst_rows = buf.run_in;
+                            } else {
+                                in.rows.resize(rows);
+                                dst_rows = in.rows.data();
+                            }
+                            if (!recv_all(fd, *link.tls, link.rx, in.slot_rows.data(), (size_t) S * 4, in.err) ||
+                                !recv_all(fd, *link.tls, link.rx, in.tok32.data(), (size_t) S * 4, in.err) ||
+                                !recv_all(fd, *link.tls, link.rx, in.tok64.data(), (size_t) S * 8, in.err) ||
+                                !recv_rows(fd, *link.tls, link.rx, fmt, dst_rows, (size_t) S,
+                                           (size_t) buf.handoff_floats, wire, in.decode_ms, in.err))
+                                in.closed = true;
+                        }
+                    } else if (type == StageMsg::BatchCommit) {
+                        const int64_t n_slots = in.h.a;
+                        if (n_slots < 1 || n_slots > 256 || in.h.bytes != (uint64_t) n_slots * 4) {
+                            in.bad = "bad batch commit";
+                            if (!drain(fd, *link.tls, link.rx, in.h.bytes, in.err)) in.closed = true;
+                        } else {
+                            in.slot_rows.resize((size_t) n_slots);
+                            if (!recv_all(fd, *link.tls, link.rx, in.slot_rows.data(), (size_t) n_slots * 4, in.err))
+                                in.closed = true;
+                        }
+                    } else if (type == StageMsg::SessionPut || type == StageMsg::SessionGet ||
+                               type == StageMsg::ParkSessionPut) {
                         // the token, Lc, and (SessionGet) keep[] as for the messages above
                         const uint64_t keep_max = h.park_save ? (uint64_t) kStageKeepMax : (uint64_t) kStageCkptMax;
                         const uint64_t pre = 24;
                         if (in.h.bytes < pre || in.h.bytes % 8 != 0 ||
-                            (type == StageMsg::SessionPut ? in.h.bytes != pre : (in.h.bytes - pre) / 8 > keep_max)) {
+                            ((type == StageMsg::SessionPut || type == StageMsg::ParkSessionPut)
+                                 ? in.h.bytes != pre
+                                 : (in.h.bytes - pre) / 8 > keep_max)) {
                             in.bad = "bad session file message";
                             if (!drain(fd, *link.tls, link.rx, in.h.bytes, in.err)) in.closed = true;
                         } else {
@@ -1921,6 +2077,10 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                 // failure would be (an immediate Error would answer the next request in its place)
                 if (type == StageMsg::Positions) {
                     pos_err = in.bad;
+                    continue;
+                }
+                if (type == StageMsg::BatchCommit) {
+                    if (pending_err.empty()) pending_err = in.bad;
                     continue;
                 }
                 if (!reply_error(in.bad)) break;
@@ -2167,22 +2327,27 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                 break;
             }
             case StageMsg::ParkSave: {
-                // as a CkptSave: after every reply and window before it, only where the session is, and a failed
-                // Commit or position table is this save's error.  A failed position table stays pending too: the main
-                // process skips a park that fails and goes on, so the message that replaces the session next (a
+                // as a CkptSave: after every reply and window before it, only where the session is (for main `c == 0`),
+                // and a failed Commit or position table is this save's error.  A failed position table stays pending too:
+                // the main process skips a park that fails and goes on, so the message that replaces the session next (a
                 // Reset, a CkptRestore, a ParkRestore) must report it again - the request's positions are wrong
                 std::string e;
                 int stored = -1;
                 if (!replies_out()) { keep = false; break; }
+                const int park_slot = in.h.c > 0 ? (int) (in.h.c - 1) : -1;
                 if (!pending_err.empty() || !pos_err.empty()) {
                     const std::string kept_pos = pos_err;
                     e = take_pending();
                     pos_err = kept_pos;
                 }
-                else if (in.h.b != pos)
+                else if (park_slot < 0 && in.h.b != pos)
                     e = "a parked conversation at " + std::to_string(in.h.b) + ", the worker's session is at " +
                         std::to_string(pos);
                 else if (in.h.b < 1) e = "an empty parked conversation";
+                else if (park_slot >= 0) {
+                    if (!h.park_save_slot) e = "this worker does not park batch slots";
+                    else stored = h.park_save_slot(park_slot, in.h.a, in.h.b, in.keep, e);
+                }
                 else if (!h.park_save) e = "this worker keeps no parked conversations";
                 else stored = h.park_save(in.h.a, in.h.b, in.keep, e);
                 if (stored < 0) { keep = reply_error(e); break; }
@@ -2283,6 +2448,145 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                 pos = in.h.b;
                 StageHeader r;
                 r.type = (uint32_t) StageMsg::SessionGetOk;
+                if (!send_msg(link, r, nullptr, 0, nullptr, 0, err)) keep = false;
+                break;
+            }
+            case StageMsg::BatchRun: {
+                const int S = (int) in.h.a;
+                if (!in.run_direct && !in.rows.empty())
+                    std::memcpy(buf.run_in, in.rows.data(), in.rows.size() * 4);
+                stats.ms_decode += in.decode_ms;
+                std::string e;
+                bool ok = false;
+                if (!pending_err.empty() || !pos_err.empty()) { e = take_pending(); ok = false; }
+                else if (!h.batch_run) { e = "this worker was started without --batch"; ok = false; }
+                else {
+                    std::vector<int> rows_i((size_t) S);
+                    for (int t = 0; t < S; ++t) rows_i[(size_t) t] = (int) in.slot_rows[(size_t) t];
+                    ok = h.batch_run(rows_i.data(), S, in.tok32.data(), in.tok64.data(), e);
+                }
+                release();
+                if (!ok) { keep = reply_error(e); break; }
+                StageHeader r;
+                r.type = (uint32_t) StageMsg::BatchRunOk;
+                r.a = (int64_t) (ms_since(t0) * 1000.0);
+                const size_t rw = reply_row_floats > 0 ? reply_row_floats : (size_t) buf.handoff_floats;
+                r.bytes = (uint64_t) S * rw * 4;
+                if (rows_fmt == StageRows::F32) {
+                    if (!replies_out() || !send_msg(link, r, buf.run_out, (size_t) r.bytes, nullptr, 0, err)) keep = false;
+                } else {
+                    r.bytes = stage_rows_bytes(rows_fmt, (size_t) S, rw);
+                    if (!replies_out() ||
+                        !send_rows_msg(link, r, rows_fmt, buf.run_out, (size_t) S, rw, run_tx,
+                                       stats.ms_encode, err))
+                        keep = false;
+                }
+                stats.bytes_out += sizeof r + r.bytes;
+                ++stats.runs;
+                stats.ms_run += ms_since(t0);
+                break;
+            }
+            case StageMsg::BatchCommit: {
+                std::string e;
+                if (pending_err.empty()) {
+                    if (!h.batch_commit) pending_err = "this worker was started without --batch";
+                    else {
+                        std::vector<int> keep_i(in.slot_rows.size());
+                        for (size_t i = 0; i < in.slot_rows.size(); ++i) keep_i[i] = (int) in.slot_rows[i];
+                        if (!h.batch_commit(keep_i.data(), (int) keep_i.size(), e)) pending_err = e;
+                    }
+                }
+                ++stats.commits;
+                break;
+            }
+            case StageMsg::SlotCopy: {
+                std::string e;
+                if (!replies_out()) { keep = false; break; }
+                const bool to_slot = (in.h.c & 1) != 0;
+                const int64_t ckpt_id = in.h.c >> 1;
+                const int slot = (int) in.h.a;
+                const int64_t upto = in.h.b;
+                if (to_slot) {
+                    if (!pending_err.empty() || !pos_err.empty()) {
+                        const std::string kept_pos = pos_err;
+                        e = take_pending();
+                        pos_err = kept_pos;
+                        keep = reply_error(e);
+                        break;
+                    }
+                    if (upto != pos) {
+                        keep = reply_error("a slot copy from " + std::to_string(upto) + ", the worker's session is at " +
+                                           std::to_string(pos));
+                        break;
+                    }
+                } else {
+                    if (!pending_err.empty()) {
+                        std::fprintf(stderr, "strata stage worker: a commit failed before a slot restore: %s\n",
+                                     pending_err.c_str());
+                        pending_err.clear();
+                    }
+                    if (!pos_err.empty()) {
+                        e = pos_err;
+                        pos_err.clear();
+                        keep = reply_error(e);
+                        break;
+                    }
+                }
+                if (!h.slot_copy) {
+                    keep = reply_error("this worker was started without --batch");
+                    break;
+                }
+                if (!h.slot_copy(to_slot, slot, upto, ckpt_id, in.keep, e)) {
+                    if (!to_slot && e.rfind(kStageCkptMissing, 0) != 0) pos = -1;
+                    keep = reply_error(e.empty() ? std::string("slot copy failed") : e);
+                    break;
+                }
+                if (!to_slot) pos = upto;
+                StageHeader r;
+                r.type = (uint32_t) StageMsg::SlotCopyOk;
+                if (!send_msg(link, r, nullptr, 0, nullptr, 0, err)) keep = false;
+                break;
+            }
+            case StageMsg::SlotZero: {
+                std::string e;
+                if (!replies_out()) { keep = false; break; }
+                if (!h.slot_zero) {
+                    keep = reply_error("this worker was started without --batch");
+                    break;
+                }
+                if (!h.slot_zero((int) in.h.a, e)) {
+                    keep = reply_error(e.empty() ? std::string("slot zero failed") : e);
+                    break;
+                }
+                StageHeader r;
+                r.type = (uint32_t) StageMsg::SlotZeroOk;
+                if (!send_msg(link, r, nullptr, 0, nullptr, 0, err)) keep = false;
+                break;
+            }
+            case StageMsg::ParkSessionPut: {
+                // Persist a worker-side parked conversation to --stage-session-dir without touching the live session.
+                std::string e;
+                bool ok = false;
+                int64_t bytes = 0;
+                if (!replies_out()) { keep = false; break; }
+                if (!pending_err.empty() || !pos_err.empty()) {
+                    const std::string kept = pending_err, kept_pos = pos_err;
+                    e = take_pending();
+                    pending_err = kept;
+                    pos_err = kept_pos;
+                }
+                else if (in.h.a < 1) e = "a parked session file without a park id";
+                else if (in.h.b < 1) e = "an empty parked session";
+                else if (in.token[0] == 0 && in.token[1] == 0) e = "a session file without a token";
+                else if (in.lc < 0 || in.lc > in.h.b || (in.lc == 0) != (in.h.c == 0))
+                    e = "a parked session file's checkpoint at " + std::to_string(in.lc) + " (part " +
+                        std::to_string(in.h.c) + ") of " + std::to_string(in.h.b) + " tokens";
+                else if (!h.park_session_put) e = "this worker keeps no session files for parked conversations";
+                else ok = h.park_session_put(in.h.a, in.h.c, in.h.b, in.token, in.lc, bytes, e);
+                if (!ok) { keep = reply_error(e.empty() ? std::string("the parked session file was not written") : e); break; }
+                StageHeader r;
+                r.type = (uint32_t) StageMsg::ParkSessionPutOk;
+                r.a = bytes;
                 if (!send_msg(link, r, nullptr, 0, nullptr, 0, err)) keep = false;
                 break;
             }

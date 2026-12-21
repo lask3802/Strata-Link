@@ -489,6 +489,54 @@ int main() {
         }
         sp.close();
     }
+    {   // remote-stage persistent SSD tier: worker_token + only_checkpoint_tokens survive reopen
+        const fs::path rroot = root / "remote-persist";
+        fs::remove_all(rroot, ec);
+        const SessionFileIdentity rid{77, 88};
+        const SessionToken want_tok{0x0123456789abcdefull, 0x1020304050607080ull};
+        SavedConversation img;
+        img.cvec = false;
+        img.live.ids = {10, 20, 30, 40, 50};
+        img.live.gdn.assign(64, 5);
+        ConversationCheckpoint ck1, ck2;
+        ck1.ids = {10, 20};
+        ck1.gdn.assign(64, 1);
+        ck2.ids = {10, 20, 30, 40};
+        ck2.gdn.assign(64, 2);
+        img.checkpoints.push_back(ck1);
+        img.checkpoints.push_back(ck2);
+        std::string err;
+        uint64_t serial = 0;
+        {
+            ConversationSpill sp;
+            check(sp.open(rroot, uint64_t(64) << 20, err, nullptr, &rid), "remote persist open");
+            check(sp.put(img, rid, err, &serial, &want_tok, 4) && serial != 0,
+                  "remote persist put with worker_token and only_checkpoint_tokens=4");
+            const auto en = sp.find(serial);
+            check(en && en->checkpoints.size() == 1 && en->checkpoints[0].ids == ck2.ids,
+                  "remote persist entry keeps only the 4-token checkpoint");
+            sp.close();
+        }
+        {
+            ConversationSpill sp2;
+            size_t adopted = 0;
+            check(sp2.open(rroot, uint64_t(64) << 20, err, nullptr, &rid, &adopted) && adopted == 1,
+                  "remote persist reopen adopts entry");
+            const auto m = sp2.best(std::vector<int32_t>{10, 20, 30, 40, 50, 60}, {}, false);
+            check(m.tokens == 5 && m.live, "remote persist match after reopen");
+            SavedConversation back;
+            SessionToken got_tok{};
+            check(!sp2.take_serial(m.serial, rid, {}, back, err),
+                  "take_serial without worker_token_out refuses remote-token spill file");
+            // note: failed non-RAM read dropped the entry in persistent mode, so write again and read with worker_token_out
+            check(sp2.put(img, rid, err, &serial, &want_tok, 4), "remote persist re-put");
+            check(sp2.take_serial(serial, rid, {}, back, err, nullptr, &got_tok) && got_tok == want_tok &&
+                      back.checkpoints.size() == 1 && back.checkpoints[0].ids == ck2.ids && back.live.ids == img.live.ids,
+                  "take_serial with worker_token_out recovers token and single checkpoint");
+            sp2.close();
+        }
+        fs::remove_all(rroot, ec);
+    }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;
