@@ -4327,6 +4327,13 @@ int main(int argc, char** argv) {
         if (const char* dv = std::getenv("STRATA_DETERMINISTIC")) det = det || (dv[0] != '\0' && dv[0] != '0');
         if (det) {
             g_deterministic = true;
+            if (std::getenv("STRATA_DETERMINISTIC") == nullptr) {
+#if defined(_WIN32)
+                _putenv_s("STRATA_DETERMINISTIC", "1");
+#else
+                setenv("STRATA_DETERMINISTIC", "1", 0);
+#endif
+            }
             const char* sh = std::getenv("STRATA_PREFILL_CPU_SHARE");
             std::string share_note;
             if (sh == nullptr) {
@@ -4364,6 +4371,30 @@ int main(int argc, char** argv) {
                 setenv(kv[0], kv[1], 0);
 #endif
                 share_note += std::string(", ") + kv[0] + "=" + kv[1];
+            }
+            // Heterogeneous remote-stage parity under --deterministic: disable per-SM arch override tables unless
+            // explicitly set (mirrors #6423 mixed-arch multi-GPU rule so e.g. sm_75 and sm_86 run identical kernels).
+            bool has_remote_flag = false;
+            for (int i = 1; i < argc; ++i) {
+                if (std::strcmp(argv[i], "--remote-stage") == 0 || std::strcmp(argv[i], "--stage-worker") == 0) {
+                    has_remote_flag = true;
+                    break;
+                }
+            }
+            if (has_remote_flag) {
+                const char* sm_tables[] = {
+                    "STRATA_SM60_PERF", "STRATA_SM70_PERF", "STRATA_SM80_PERF", "STRATA_SM86_PERF",
+                    "STRATA_SM89_PERF", "STRATA_SM90_PERF", "STRATA_SM120_PERF", "STRATA_SM121_PERF",
+                };
+                for (const char* k : sm_tables) {
+                    if (std::getenv(k) != nullptr) continue;
+#if defined(_WIN32)
+                    _putenv_s(k, "0");
+#else
+                    setenv(k, "0", 0);
+#endif
+                }
+                share_note += ", remote-stage arch tables OFF";
             }
             std::fprintf(stderr, "strata: deterministic mode ON (--deterministic / STRATA_DETERMINISTIC=1): every missed expert is computed on the GPU "
                                  "(--pcie-frac 1 unless you give one) and %s, so the same prompt and settings give the same answer on every run. "
@@ -20868,7 +20899,8 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                     if (g_deterministic && f != strata::net::StageRows::F32) {
-                        std::fprintf(stderr, "strata serve: warning: --deterministic with STRATA_REMOTE_ROWS=%s truncates inter-stage rows; unset STRATA_REMOTE_ROWS or use fp32 for 0-loss remote-stage parity\n", v);
+                        std::fprintf(stderr, "strata serve: --deterministic requires lossless fp32 inter-stage rows (refusing STRATA_REMOTE_ROWS=%s)\n", v);
+                        return 1;
                     }
                     me.row_formats |= 1u << (uint32_t) f;
                 }
