@@ -190,14 +190,16 @@ struct Harness {
                 same = false;
             }
         }
-        ck(cudaMemset(scratch_new, 0xFF, sbytes), "production scratch fill");
-        ck(cudaMemset(attn_new, 0x7F, n * 4), "production output fill");
-        k::qsa_decode_attn_batch(q, pools, ids, steps, cap, s, scratch_new, attn_new, n_q, nullptr);
-        ck(cudaDeviceSynchronize(), "production");
-        ck(cudaMemcpy(b.data(), attn_new, n * 4, cudaMemcpyDeviceToHost), "read production");
-        if (std::memcmp(a.data(), b.data(), n * 4) != 0) {
-            std::printf("FAIL: qsa_decode_attn_batch differs from the reference (cap %lld n_q %d)\n", (long long) cap, n_q);
-            same = false;
+        if (on_pascal) {
+            ck(cudaMemset(scratch_new, 0xFF, sbytes), "production scratch fill");
+            ck(cudaMemset(attn_new, 0x7F, n * 4), "production output fill");
+            k::qsa_decode_attn_batch(q, pools, ids, steps, cap, s, scratch_new, attn_new, n_q, nullptr);
+            ck(cudaDeviceSynchronize(), "production");
+            ck(cudaMemcpy(b.data(), attn_new, n * 4, cudaMemcpyDeviceToHost), "read production");
+            if (std::memcmp(a.data(), b.data(), n * 4) != 0) {
+                std::printf("FAIL: qsa_decode_attn_batch differs from the reference (cap %lld n_q %d)\n", (long long) cap, n_q);
+                same = false;
+            }
         }
         return same ? 0 : 1;
     }

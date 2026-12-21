@@ -58,7 +58,6 @@ constexpr int G = strata::core::kCompiledGeometry.n_head / strata::core::kCompil
 static_assert(HD == strata::core::kCompiledGeometry.head_dim &&
               G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv,
               "qsa_pattn is compiled for core/geometry.hpp");
-static_assert(G >= 1 && G <= 16, "qsa_pattn: query heads per KV head must be 1..16");
 constexpr int CHUNK = 64;
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
@@ -137,11 +136,8 @@ constexpr int NCM = 33;   // chunks the value kernel keeps (cap <= 2112)
 // The last XOR 1 joins identical head indices; the even lane writes head P_L(0) for its half-warp's cell.
 __device__ __forceinline__ int px_head(int i, int lane) {
     if constexpr (G == 8) return i ^ ((lane >> 1) & 7);
-    else if constexpr (G == 12) {
-        const int b3 = (lane >> 3) & 1, b2 = (lane >> 2) & 1;
-        return 6 * ((i / 6) ^ b3) + ((i % 6 + 3 * b2) % 6);
-    }
-    return i;
+    const int b3 = (lane >> 3) & 1, b2 = (lane >> 2) & 1;
+    return 6 * ((i / 6) ^ b3) + ((i % 6 + 3 * b2) % 6);
 }
 __device__ __forceinline__ void load_q_perm(const float* __restrict__ qh, int lane, float4 (&qa)[G], float4 (&qb)[G]) {
 #pragma unroll
@@ -277,7 +273,7 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
                                                          const float* __restrict__ blocks, int n_kv_heads, int n_chunks,
                                                          float* __restrict__ attn) {
     constexpr int NT = 64;
-    static_assert((G * CHUNK) % NT == 0, "whole transpose passes");
+    static_assert(G % 4 == 0 && (G * CHUNK) % NT == 0, "aligned float4 weight rows and whole transpose passes");
     static_assert(PS_BLK % 2 == 0 && (G * CHUNK) % 2 == 0, "aligned int64 row indices in every chunk");
     const int kvh = blockIdx.x, z = blockIdx.y;
     const int t = threadIdx.x;
@@ -333,29 +329,19 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
         const auto fold4 = [&](int cl, uint32_t codes, float sc) {
             const float v0 = (float) (int8_t) (codes & 0xFF) * sc, v1 = (float) (int8_t) ((codes >> 8) & 0xFF) * sc;
             const float v2 = (float) (int8_t) ((codes >> 16) & 0xFF) * sc, v3 = (float) (int8_t) (codes >> 24) * sc;
-            float ww[G];
-            if constexpr (G == 12) {   // Flash-Next: the three float4 loads this kernel has always had
-                const float4* w4 = reinterpret_cast<const float4*>(spt[cl]);
-                const float4 w0 = w4[0], w1 = w4[1], w2 = w4[2];
-                const float t12[12] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w, w2.x, w2.y, w2.z, w2.w};
-#pragma unroll
-                for (int h = 0; h < 12; ++h) ww[h] = t12[h];
-            } else if constexpr (G % 4 == 0) {   // aligned vector loads (q4_lite: G = 8 -> two float4 loads)
-                const float4* w4 = reinterpret_cast<const float4*>(spt[cl]);
-#pragma unroll
-                for (int h = 0; h < G; h += 4) {
-                    const float4 w = w4[h / 4];
-                    ww[h] = w.x; ww[h + 1] = w.y; ww[h + 2] = w.z; ww[h + 3] = w.w;
-                }
-            } else {                             // other widths: plain loads, any G
-#pragma unroll
-                for (int h = 0; h < G; ++h) ww[h] = spt[cl][h];
-            }
             const float v[4] = {v0, v1, v2, v3};
+            const float4* w4 = reinterpret_cast<const float4*>(spt[cl]);
 #pragma unroll
-            for (int h = 0; h < G; ++h)
+            for (int h = 0; h < G; h += 4) {
+                const float4 w = w4[h / 4];
 #pragma unroll
-                for (int d = 0; d < 4; ++d) a[d][h] = fmaf(ww[h], v[d], a[d][h]);
+                for (int d = 0; d < 4; ++d) {
+                    a[d][h]     = fmaf(w.x, v[d], a[d][h]);
+                    a[d][h + 1] = fmaf(w.y, v[d], a[d][h + 1]);
+                    a[d][h + 2] = fmaf(w.z, v[d], a[d][h + 2]);
+                    a[d][h + 3] = fmaf(w.w, v[d], a[d][h + 3]);
+                }
+            }
         };
         const auto vld = [&](int cl, uint32_t& codes, float& sc) {
             const long long r = srow[cl];

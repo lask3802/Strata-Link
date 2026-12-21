@@ -645,14 +645,16 @@ EVP_PKEY* ed25519_key() {
 }
 X509* cert_for(EVP_PKEY* key, const char* cn, X509* by, EVP_PKEY* by_key, bool ca, long from_days) {
     X509* x = X509_new();
-    bool ok = x != nullptr && key != nullptr && X509_set_version(x, 2) == 1 &&
+    X509_NAME* nm = X509_NAME_new();
+    bool ok = x != nullptr && key != nullptr && nm != nullptr && X509_set_version(x, 2) == 1 &&
               ASN1_INTEGER_set(X509_get_serialNumber(x), 1000 + from_days) == 1 &&
               X509_gmtime_adj(X509_getm_notBefore(x), from_days * 86400L) != nullptr &&
               X509_gmtime_adj(X509_getm_notAfter(x), (from_days + 365) * 86400L) != nullptr &&
               X509_set_pubkey(x, key) == 1 &&
-              X509_NAME_add_entry_by_txt(X509_get_subject_name(x), "CN", MBSTRING_ASC, (const unsigned char*) cn, -1,
-                                         -1, 0) == 1 &&
-              X509_set_issuer_name(x, X509_get_subject_name(by != nullptr ? by : x)) == 1;
+              X509_NAME_add_entry_by_txt(nm, "CN", MBSTRING_ASC, (const unsigned char*) cn, -1, -1, 0) == 1 &&
+              X509_set_subject_name(x, nm) == 1 &&
+              X509_set_issuer_name(x, by != nullptr ? X509_get_subject_name(by) : nm) == 1;
+    X509_NAME_free(nm);
     X509V3_CTX v3;
     X509V3_set_ctx(&v3, by != nullptr ? by : x, x, nullptr, nullptr, 0);
     const std::pair<int, const char*> exts[] = {

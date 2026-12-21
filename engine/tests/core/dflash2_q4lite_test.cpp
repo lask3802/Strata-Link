@@ -60,7 +60,7 @@ uint64_t digest(const void* ptr, size_t n, uint64_t h = 14695981039346656037ull)
     return h;
 }
 
-void attention(Shape s, int anchor, int window, int slots, bool tc) {
+void attention(Shape s, int anchor, int window, int slots, bool tc, bool causal) {
     const int width = s.heads * hd;
     auto q = samples(rows * width, 42);
     auto kr = samples(s.kv * slots * hd, 53), vr = samples(kr.size(), 67);
@@ -78,9 +78,9 @@ void attention(Shape s, int anchor, int window, int slots, bool tc) {
     check(cudaMemset(xd.p, 0xff, q.size() / 32 * sizeof(float)));
     check(cudaMemset(xq.p, 0x80, q.size()));
     if (s.heads == flash.heads)
-        df2_attention(dq.p, dkr.p, dvr.p, dkb.p, dvb.p, dp.p, slots, window, part.p, xq.p, xd.p, nullptr, dt.p, de.p);
+        df2_attention(dq.p, dkr.p, dvr.p, dkb.p, dvb.p, dp.p, slots, window, part.p, xq.p, xd.p, nullptr, dt.p, de.p, causal);
     else
-        df2_attention(dq.p, dkr.p, dvr.p, dkb.p, dvb.p, dp.p, slots, window, s.heads, s.kv, part.p, xq.p, xd.p, nullptr, dt.p, de.p);
+        df2_attention(dq.p, dkr.p, dvr.p, dkb.p, dvb.p, dp.p, slots, window, s.heads, s.kv, part.p, xq.p, xd.p, nullptr, dt.p, de.p, causal);
     check(cudaDeviceSynchronize());
     check(cudaGetLastError());
     const auto codes = xq.read(q.size());
@@ -105,7 +105,7 @@ void attention(Shape s, int anchor, int window, int slots, bool tc) {
                 const size_t from = (kh * slots + j % slots) * hd;
                 add(kr.data() + from, vr.data() + from);
             }
-            for (int b = 0; b < rows; ++b) {
+            for (int b = 0; b < (causal ? r + 1 : rows); ++b) {
                 const size_t from = (b * s.kv + kh) * hd;
                 add(kb.data() + from, vb.data() + from);
             }
@@ -135,8 +135,8 @@ void attention(Shape s, int anchor, int window, int slots, bool tc) {
     }
     const double rel = std::sqrt(sum_error / sum_ref);
     const uint64_t hash = digest(codes.data(), codes.size(), digest(scales.data(), scales.size() * sizeof(float)));
-    std::printf("attention %d:%d anchor=%d window=%d tc=%d max_code=%d max_rel_scale=%.6f rel_rms=%.6f hash=%016llx\n",
-                s.heads, s.kv, anchor, window, tc, worst_code, worst_scale, rel, (unsigned long long)hash);
+    std::printf("attention %d:%d anchor=%d window=%d tc=%d causal=%d max_code=%d max_rel_scale=%.6f rel_rms=%.6f hash=%016llx\n",
+                s.heads, s.kv, anchor, window, tc, causal, worst_code, worst_scale, rel, (unsigned long long)hash);
     require(worst_code <= (tc ? 3 : 1) && worst_scale < (tc ? .015f : .0001f) && rel < .012, "attention disagrees with FP32 reference");
 }
 
@@ -229,7 +229,7 @@ void graph(const std::filesystem::path& dir, Shape s) {
         const int col = (i * 31) % s.hidden;
         const size_t at = i * rowbytes + (col / 32) * 34;
         head[at + 1] = 0x38;
-        head[at + 2 + col % 32] = 1 + i % 7;
+        head[at + 2 + col % 32] = (uint8_t) (1 + i % 7);
     }
     Device<uint8_t> weights(head);
     Dflash2Drafter d;
@@ -280,9 +280,11 @@ int main(int argc, char** argv) {
         const char* env = std::getenv("STRATA_DF2_ATTN_TC");
         const bool tc = !env || env[0] != '0';
         for (Shape s : {flash, qwen4}) {
-            attention(s, 0, 2048, 2064, tc);
-            attention(s, 97, 19, 32, tc);
-            attention(s, 2183, 2048, 2064, tc);
+            for (bool causal : {false, true}) {
+                attention(s, 0, 2048, 2064, tc, causal);
+                attention(s, 97, 19, 32, tc, causal);
+                attention(s, 2183, 2048, 2064, tc, causal);
+            }
             if (argc > 1) graph(argv[1], s);
         }
     } catch (const std::exception& e) {

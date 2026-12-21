@@ -454,7 +454,7 @@ class Qwen4ServiceTests(unittest.TestCase):
 
             # 4) clean_shared_defaults accepts xhigh and off when qwen4=True (and keeps rejecting xhigh for default)
             self.assertEqual(clean_shared_defaults({"reasoning_effort": "xhigh"}, qwen4=True), {"reasoning_effort": "xhigh"})
-            self.assertEqual(clean_shared_defaults({"reasoning_effort": "off"}, qwen4=True), {"reasoning_effort": "off"})
+            self.assertEqual(clean_shared_defaults({"reasoning_effort": "off"}, qwen4=True), {"reasoning_effort": "none"})
             with self.assertRaises(ValueError):
                 clean_shared_defaults({"reasoning_effort": "xhigh"}, hy4=False, qwen4=False)
 
