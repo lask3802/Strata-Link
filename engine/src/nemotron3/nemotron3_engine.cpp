@@ -242,6 +242,7 @@ uint64_t Nemotron3Engine::model_hash() const {
     mix((uint64_t) c.ssm_state_size);
     mix((uint64_t) model_->total_weight_bytes());
     mix((uint64_t) (cuda_active_ ? KvDtype::FP32 : opt_.kv_dtype));
+    mix((uint64_t) (cuda_active_ ? (opt_.cuda_fast ? 2 : 1) : 0));
     // Content fingerprint of all GGUF shards so same-shape weight revisions cannot silently mix (only called for split runs).
     const auto& shards = model_->shards();
     std::vector<uint64_t> words(524288);  // 4 MiB chunk for fast sequential hashing on 17+ GiB models
@@ -363,7 +364,7 @@ bool Nemotron3Engine::init(const Nemotron3Model* model, const EngineOptions& opt
     cuda_active_ = false;
     if (opt_.use_cuda) {
 #ifdef STRATA_NEMOTRON3_CUDA
-        cuda_ctx_ = cuda_create(model_, max_ctx_, opt_.cuda_device, layer_begin_, layer_end_, load_head_, err);
+        cuda_ctx_ = cuda_create(model_, max_ctx_, opt_.cuda_device, layer_begin_, layer_end_, load_head_, opt_.cuda_fast, err);
         if (!cuda_ctx_) return false;
         cuda_active_ = true;
 #else

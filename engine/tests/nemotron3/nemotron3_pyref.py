@@ -660,6 +660,87 @@ def test_remote_stage_zero_loss(exe: str, model: Path, work: Path, prompt: List[
             worker.wait(timeout=5)
 
 
+def test_remote_stage_idle_timeout(exe: str, model: Path, work: Path):
+    """Worker waiting between --serve requests must survive idle gaps > STRATA_REMOTE_TIMEOUT_MS."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+
+    env = os.environ.copy()
+    env["STRATA_REMOTE_TIMEOUT_MS"] = "220"
+    worker = subprocess.Popen(
+        [
+            exe, "--model", str(model), "--ctx", "128", "--threads", "2", "--batch", "4", "--kv", "fp32",
+            "--stage-worker", str(port), "--stage-bind", "127.0.0.1", "--stage-begin", "3", "--stage-plain-tcp",
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    try:
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            if worker.poll() is not None:
+                raise AssertionError(f"idle-test worker exited early: {worker.stderr.read()}")
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    pass
+                break
+            except OSError:
+                time.sleep(0.05)
+
+        p1 = [1, 5, 19, 42, 7, 3, 100, 12, 64, 9]
+        p2 = [1, 5, 19, 42, 7, 3, 100, 12, 64, 21]
+        cold2 = run_cli(exe, model, p2, gen=6, batch=4)
+        srv = subprocess.Popen(
+            [
+                exe, "--model", str(model), "--serve", "--ctx", "128", "--threads", "2", "--batch", "4", "--kv", "fp32",
+                "--layer-split", "3", "--remote-stage", f"127.0.0.1:{port}", "--stage-plain-tcp",
+            ],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+        )
+        try:
+            assert srv.stdout.readline().startswith("INFO ")
+            assert srv.stdout.readline().startswith("READY ")
+
+            def sreq(ids):
+                srv.stdin.write(f"GEN 6 temperature=0 {','.join(map(str, ids))}\n")
+                srv.stdin.flush()
+                resumed, toks = 0, []
+                while True:
+                    ln = srv.stdout.readline().strip()
+                    if ln.startswith("RESUME "):
+                        resumed = int(ln.split()[1])
+                    elif ln.startswith("T "):
+                        toks.append(int(ln.split()[1]))
+                    elif ln.startswith("DONE "):
+                        break
+                    elif ln.startswith("ERR "):
+                        raise AssertionError(f"serve failed after idle: {ln}")
+                return resumed, toks
+
+            r1, _ = sreq(p1)
+            assert r1 == 0
+            time.sleep(0.65)  # ~3x STRATA_REMOTE_TIMEOUT_MS=220ms
+            r2, t2 = sreq(p2)
+            assert r2 == 8 and t2 == cold2, f"post-idle mismatch: r2={r2} t2={t2} cold2={cold2}"
+            print("[Remote-Stage Idle] survived 650ms idle with STRATA_REMOTE_TIMEOUT_MS=220ms; RESUME 8 matched 6/6.")
+
+            srv.stdin.write("QUIT\n")
+            srv.stdin.flush()
+            assert srv.wait(timeout=10) == 0
+        finally:
+            if srv.poll() is None:
+                srv.kill()
+                srv.wait(timeout=5)
+    finally:
+        worker.terminate()
+        try:
+            worker.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            worker.kill()
+            worker.wait(timeout=5)
+
+
 def test_loader_validation(exe: str, work: Path):
     """Invalid metadata / non-F32 state tensors / RoPE must be rejected at load time."""
     # 1. expert_used_count > expert_count
@@ -793,7 +874,9 @@ def main():
     test_serve_protocol(args.exe, f32_model, [1, 5, 19, 42, 7], [1, 5, 19, 42, 7, 9, 10], [1, 99, 88, 77, 66])
     # 4. Loopback remote-stage bit-exact 0-loss parity & remote RESTORE_CKPT
     test_remote_stage_zero_loss(args.exe, f32_model, work, prompt)
-    # 5. Loader validation edge cases
+    # 5. Remote-stage worker idle timeout regression (> STRATA_REMOTE_TIMEOUT_MS between turns)
+    test_remote_stage_idle_timeout(args.exe, f32_model, work)
+    # 6. Loader validation edge cases
     test_loader_validation(args.exe, work)
     print("[PASS] All Nemotron Cascade 3 parity, serve protocol, remote-stage, and loader validation checks passed.")
 

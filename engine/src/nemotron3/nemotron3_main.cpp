@@ -58,7 +58,8 @@ void print_usage() {
         "  --threads N       CPU threads (default auto)\n"
         "  --batch N         Prefill micro-batch size (default 16)\n"
         "  --kv fp16|fp32    Attention KV cache dtype (default fp16)\n"
-        "  --cuda            Use CUDA backend (requires NEMOTRON3_CUDA=ON build)\n"
+        "  --cuda            Use CUDA backend (bit-exact FP32-dequant default; requires NEMOTRON3_CUDA=ON)\n"
+        "  --cuda-fast       Opt-in accelerated CUDA backend (__dp4a Q8_0S, device Top-K, tiled prefill)\n"
         "  --device N        CUDA device index (default 0)\n"
         "  --temp F          Sampling temperature (default 0 = greedy)\n"
         "  --top-p F         Top-p nucleus sampling (default 1.0)\n"
@@ -169,6 +170,9 @@ int main(int argc, char** argv) {
             eopt.prefill_batch = std::atoi(next_arg("--batch"));
         } else if (a == "--cuda") {
             eopt.use_cuda = true;
+        } else if (a == "--cuda-fast") {
+            eopt.use_cuda = true;
+            eopt.cuda_fast = true;
         } else if (a == "--device") {
             eopt.cuda_device = std::atoi(next_arg("--device"));
         } else if (a == "--temp") {
@@ -217,6 +221,12 @@ int main(int argc, char** argv) {
     if (model_file.empty()) {
         print_usage();
         return 2;
+    }
+
+    if (eopt.use_cuda && !eopt.cuda_fast) {
+        if (const char* cf = std::getenv("STRATA_NEMOTRON3_CUDA_FAST"); cf && cf[0] && cf[0] != '0') {
+            eopt.cuda_fast = true;
+        }
     }
 
     if (stage_worker_port > 0 && !eopt.remote_stage.empty()) {

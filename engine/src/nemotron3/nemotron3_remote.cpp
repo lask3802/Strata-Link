@@ -25,6 +25,7 @@ static int last_sock_err() { return WSAGetLastError(); }
 #else
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <poll.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -613,7 +614,20 @@ int run_remote_stage_worker(const std::string& bind_addr, int port,
         if (cbs.on_reset) cbs.on_reset();
 
         uint64_t steps = 0, toks = 0;
-        while (conn.recv_header(h, cerr)) {
+        // The main waits for user input between requests. This protocol has
+        // one request in flight at a time, so each new frame starts on the wire.
+        // Keep socket timeouts for TLS, HELLO, partial frames and replies.
+        for (;;) {
+#if defined(_WIN32)
+            WSAPOLLFD next{cfd, POLLRDNORM, 0};
+            int ready = WSAPoll(&next, 1, -1);
+#else
+            pollfd next{cfd, POLLIN, 0};
+            int ready;
+            do { ready = ::poll(&next, 1, -1); } while (ready < 0 && errno == EINTR);
+#endif
+            if (ready < 0) { cerr = "worker poll failed"; break; }
+            if (!conn.recv_header(h, cerr)) break;
             const Op op = (Op) h.op;
             if (op == Op::Step) {
                 StepReqMeta meta{};

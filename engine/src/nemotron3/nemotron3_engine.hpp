@@ -34,6 +34,7 @@ struct EngineOptions {
     int threads = 0;               ///< 0 = auto (physical cores)
     KvDtype kv_dtype = KvDtype::FP16;
     bool use_cuda = false;
+    bool cuda_fast = false;        ///< opt-in fast CUDA kernels (__dp4a Q8_0S, device Top-K, tiled prefill)
     int cuda_device = 0;
     int prefill_batch = 16;        ///< micro-batch size for prefill matmul weight reuse
     int64_t layer_begin = 0;       ///< first layer owned by this process (default 0)
@@ -96,7 +97,7 @@ public:
     int64_t pos() const { return pos_; }
     int threads() const { return pool_ ? pool_->size() : 1; }
     bool cuda_active() const { return cuda_active_; }
-    const char* backend_name() const { return cuda_active_ ? "cuda" : "cpu"; }
+    const char* backend_name() const { return cuda_active_ ? (opt_.cuda_fast ? "cuda-fast" : "cuda") : "cpu"; }
 
     /// Reset all recurrent Mamba states and KV cache length to 0.
     void reset();

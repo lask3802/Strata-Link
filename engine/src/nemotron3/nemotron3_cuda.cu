@@ -758,6 +758,250 @@ __global__ void k_argmax_stage2(const float* __restrict__ in_val, const int32_t*
     }
 }
 
+// ---- Legacy bit-exact FP32-dequant kernels (default --cuda path, identical to ca73202c8) ----
+__device__ __forceinline__ float warp_sum_legacy(float v) {
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+    return v;
+}
+
+__global__ void k_rmsnorm_legacy(const float* x, const float* w, float* out, int n, float eps) {
+    extern __shared__ float sh[];
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        float v = x[i];
+        ss += v * v;
+    }
+    ss = warp_sum_legacy(ss);
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        int nwarps = (blockDim.x + 31) >> 5;
+        float v = threadIdx.x < nwarps ? sh[threadIdx.x] : 0.0f;
+        v = warp_sum_legacy(v);
+        if (threadIdx.x == 0) sh[0] = rsqrtf(v / (float) n + eps);
+    }
+    __syncthreads();
+    float inv = sh[0];
+    for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = x[i] * inv * w[i];
+}
+
+__global__ void k_matvec_f32_legacy(const float* W, const float* x, float* y, int M, int K) {
+    int r = blockIdx.x;
+    if (r >= M) return;
+    const float* wr = W + (size_t) r * (size_t) K;
+    float s = 0.0f;
+    for (int i = threadIdx.x; i < K; i += blockDim.x) s += wr[i] * x[i];
+    s = warp_sum_legacy(s);
+    __shared__ float sh[32];
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = s;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        int nw = (blockDim.x + 31) >> 5;
+        float v = threadIdx.x < nw ? sh[threadIdx.x] : 0.0f;
+        v = warp_sum_legacy(v);
+        if (threadIdx.x == 0) y[r] = v;
+    }
+}
+
+__global__ void k_matvec_q4_0_legacy(const uint8_t* W, size_t row_bytes, const float* x, float* y, int M, int K) {
+    int r = blockIdx.x;
+    if (r >= M) return;
+    const uint8_t* wr = W + (size_t) r * row_bytes;
+    int nb = K >> 5;
+    float s = 0.0f;
+    for (int b = threadIdx.x; b < nb; b += blockDim.x) {
+        const uint8_t* blk = wr + (size_t) b * 18;
+        uint16_t d_bits = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
+        float d = __half2float(__ushort_as_half(d_bits));
+        const float* xb = x + b * 32;
+        float bs = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            uint8_t byte = blk[2 + j];
+            int q0 = (int) (byte & 0x0f) - 8;
+            int q1 = (int) (byte >> 4) - 8;
+            bs += (float) q0 * xb[j] + (float) q1 * xb[j + 16];
+        }
+        s += d * bs;
+    }
+    s = warp_sum_legacy(s);
+    __shared__ float sh[32];
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = s;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        int nw = (blockDim.x + 31) >> 5;
+        float v = threadIdx.x < nw ? sh[threadIdx.x] : 0.0f;
+        v = warp_sum_legacy(v);
+        if (threadIdx.x == 0) y[r] = v;
+    }
+}
+
+__global__ void k_matvec_q8_0_legacy(const uint8_t* W, size_t row_bytes, const float* x, float* y, int M, int K) {
+    int r = blockIdx.x;
+    if (r >= M) return;
+    const uint8_t* wr = W + (size_t) r * row_bytes;
+    int nb = K >> 5;
+    float s = 0.0f;
+    for (int b = threadIdx.x; b < nb; b += blockDim.x) {
+        const uint8_t* blk = wr + (size_t) b * 34;
+        uint16_t d_bits = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
+        float d = __half2float(__ushort_as_half(d_bits));
+        const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+        const float* xb = x + b * 32;
+        float bs = 0.0f;
+        for (int j = 0; j < 32; ++j) bs += (float) qs[j] * xb[j];
+        s += d * bs;
+    }
+    s = warp_sum_legacy(s);
+    __shared__ float sh[32];
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = s;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        int nw = (blockDim.x + 31) >> 5;
+        float v = threadIdx.x < nw ? sh[threadIdx.x] : 0.0f;
+        v = warp_sum_legacy(v);
+        if (threadIdx.x == 0) y[r] = v;
+    }
+}
+
+__global__ void k_mamba_conv_silu_legacy(const float* xBC_in, float* conv_state, const float* conv_w,
+                                         const float* conv_b, float* out, int conv_dim, int conv_k) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= conv_dim) return;
+    int hist = conv_k - 1;
+    float* st = conv_state + (size_t) c * hist;
+    const float* w = conv_w + (size_t) c * conv_k;
+    float acc = conv_b ? conv_b[c] : 0.0f;
+    for (int k = 0; k < hist; ++k) acc += st[k] * w[k];
+    float cur = xBC_in[c];
+    acc += cur * w[conv_k - 1];
+    for (int k = 0; k + 1 < hist; ++k) st[k] = st[k + 1];
+    if (hist > 0) st[hist - 1] = cur;
+    out[c] = d_silu(acc);
+}
+
+__global__ void k_mamba_ssm_step_legacy(const float* x_act, const float* B_act, const float* C_act,
+                                        const float* dt_in, const float* dt_bias, const float* A_vec,
+                                        const float* D_vec, float* ssm_state, float* y_out,
+                                        int n_heads, int head_dim, int d_state, int n_groups) {
+    int h = blockIdx.x;
+    int d = threadIdx.x;
+    if (h >= n_heads || d >= head_dim) return;
+    int heads_per_group = n_heads / n_groups;
+    int g = h / heads_per_group;
+    float dt = d_softplus(dt_in[h] + dt_bias[h]);
+    float dA = expf(dt * A_vec[h]);
+    float Dh = D_vec[h];
+    float xval = x_act[h * head_dim + d];
+    float dt_x = dt * xval;
+    const float* Bg = B_act + g * d_state;
+    const float* Cg = C_act + g * d_state;
+    float* Srow = ssm_state + ((size_t) h * head_dim + d) * d_state;
+    float yacc = 0.0f;
+    for (int n = 0; n < d_state; ++n) {
+        float s = Srow[n] * dA + dt_x * Bg[n];
+        Srow[n] = s;
+        yacc += s * Cg[n];
+    }
+    y_out[h * head_dim + d] = yacc + Dh * xval;
+}
+
+__global__ void k_mamba_gated_rmsnorm_legacy(float* y, const float* z, const float* w,
+                                             int n_groups, int group_size, float eps) {
+    int g = blockIdx.x;
+    if (g >= n_groups) return;
+    float* yg = y + g * group_size;
+    const float* zg = z + g * group_size;
+    const float* wg = w + g * group_size;
+    __shared__ float sh[32];
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < group_size; i += blockDim.x) {
+        float v = yg[i] * d_silu(zg[i]);
+        yg[i] = v;
+        ss += v * v;
+    }
+    ss = warp_sum_legacy(ss);
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        int nw = (blockDim.x + 31) >> 5;
+        float v = threadIdx.x < nw ? sh[threadIdx.x] : 0.0f;
+        v = warp_sum_legacy(v);
+        if (threadIdx.x == 0) sh[0] = rsqrtf(v / (float) group_size + eps);
+    }
+    __syncthreads();
+    float inv = sh[0];
+    for (int i = threadIdx.x; i < group_size; i += blockDim.x) yg[i] = yg[i] * inv * wg[i];
+}
+
+__global__ void k_relu2_legacy(float* x, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = d_relu2(x[i]);
+}
+
+__global__ void k_add_scaled_legacy(float* dst, const float* src, float scale, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] += scale * src[i];
+}
+
+__global__ void k_nope_attn_step_legacy(const float* q, const float* k_cache, const float* v_cache,
+                                        float* ctx_out, int pos, int Hq, int Hkv, int hd) {
+    int h = blockIdx.x;
+    if (h >= Hq) return;
+    int kv_stride = Hkv * hd;
+    int hkv = h / (Hq / Hkv);
+    const float* qh = q + h * hd;
+    float* oh = ctx_out + h * hd;
+    float scale = rsqrtf((float) hd);
+    for (int d = threadIdx.x; d < hd; d += blockDim.x) oh[d] = 0.0f;
+    float m = -1e30f;
+    float l = 0.0f;
+    __shared__ float s_dot[32];
+    for (int t = 0; t <= pos; ++t) {
+        const float* kh = k_cache + (size_t) t * kv_stride + hkv * hd;
+        const float* vh = v_cache + (size_t) t * kv_stride + hkv * hd;
+        float dot = 0.0f;
+        for (int d = threadIdx.x; d < hd; d += blockDim.x) dot += qh[d] * kh[d];
+        dot = warp_sum_legacy(dot);
+        if ((threadIdx.x & 31) == 0) s_dot[threadIdx.x >> 5] = dot;
+        __syncthreads();
+        if (threadIdx.x < 32) {
+            int nw = (blockDim.x + 31) >> 5;
+            float v = threadIdx.x < nw ? s_dot[threadIdx.x] : 0.0f;
+            v = warp_sum_legacy(v);
+            if (threadIdx.x == 0) s_dot[0] = v * scale;
+        }
+        __syncthreads();
+        float sc = s_dot[0];
+        __syncthreads();
+        float m_new = fmaxf(m, sc);
+        float alpha = (t == 0) ? 0.0f : expf(m - m_new);
+        float p = expf(sc - m_new);
+        l = l * alpha + p;
+        for (int d = threadIdx.x; d < hd; d += blockDim.x) oh[d] = oh[d] * alpha + p * vh[d];
+        m = m_new;
+    }
+    float inv_l = l > 0.0f ? (1.0f / l) : 0.0f;
+    for (int d = threadIdx.x; d < hd; d += blockDim.x) oh[d] *= inv_l;
+}
+
+bool launch_matvec_legacy(const DevTensor& w, const float* d_x, float* d_y, int64_t slice, std::string& err) {
+    const uint8_t* base = static_cast<const uint8_t*>(w.ptr) + (size_t) slice * w.slice_bytes;
+    const int M = (int) w.ne1;
+    const int K = (int) w.ne0;
+    if (w.type == strata::quant::Type::F32) {
+        k_matvec_f32_legacy<<<M, 256>>>(reinterpret_cast<const float*>(base), d_x, d_y, M, K);
+    } else if (w.type == strata::quant::Type::Q4_0) {
+        k_matvec_q4_0_legacy<<<M, 128>>>(base, w.row_bytes, d_x, d_y, M, K);
+    } else if (w.type == strata::quant::Type::Q8_0) {
+        k_matvec_q8_0_legacy<<<M, 128>>>(base, w.row_bytes, d_x, d_y, M, K);
+    } else {
+        err = "nemotron3 cuda: unsupported weight quant type for GPU matvec";
+        return false;
+    }
+    N3_CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
 bool upload_tensor(const TensorView& tv, DevTensor& dt, std::vector<void*>& allocs, std::string& err) {
     if (!tv.valid()) return true;
     size_t bytes = (size_t) tv.ne2 * tv.slice_bytes;
@@ -820,6 +1064,7 @@ struct CudaContext {
     int64_t layer_begin = 0;
     int64_t layer_end = 0;
     bool load_head = true;
+    bool fast = false;
     int64_t local_mamba = 0;
     int64_t local_attn = 0;
     std::vector<int32_t> local_mamba_slot;
@@ -835,8 +1080,9 @@ struct CudaContext {
     float* d_v_cache = nullptr;
     size_t conv_bytes = 0, ssm_bytes = 0;
 
-    // Batched device scratch (capacity = kMaxCudaBatch tokens)
+    // Batched device scratch (capacity = kMaxCudaBatch tokens) + legacy single-token scratch
     float *d_x = nullptr, *d_xn = nullptr, *d_mproj = nullptr, *d_mconv = nullptr, *d_my = nullptr;
+    float *d_tmp = nullptr, *d_moe_down = nullptr, *d_k = nullptr, *d_v = nullptr;
     float *d_router = nullptr, *d_moe_up = nullptr, *d_sh_up = nullptr;
     int32_t* d_topk_ids = nullptr;
     float* d_topk_w = nullptr;
@@ -853,7 +1099,7 @@ struct CudaContext {
 };
 
 CudaContext* cuda_create(const Nemotron3Model* model, int64_t max_ctx, int device,
-                         int64_t layer_begin, int64_t layer_end, bool load_head, std::string& err) {
+                         int64_t layer_begin, int64_t layer_end, bool load_head, bool fast, std::string& err) {
     if (cudaSetDevice(device) != cudaSuccess) {
         err = "nemotron3 cuda: cudaSetDevice failed";
         return nullptr;
@@ -864,7 +1110,7 @@ CudaContext* cuda_create(const Nemotron3Model* model, int64_t max_ctx, int devic
         err = "nemotron3 cuda: invalid layer range";
         return nullptr;
     }
-    if (cfg.use_rope || cfg.n_mlp > 0 || cfg.n_expert_group > 1 || cfg.n_expert > 256 ||
+    if (cfg.use_rope || cfg.n_mlp > 0 || cfg.n_expert_group > 1 || (fast && cfg.n_expert > 256) ||
         (load_head && model->output_norm().type != strata::quant::Type::F32)) {
         err = "nemotron3 cuda: unsupported layer kind, RoPE, group routing, n_expert>256, or non-F32 output_norm";
         return nullptr;
@@ -881,6 +1127,7 @@ CudaContext* cuda_create(const Nemotron3Model* model, int64_t max_ctx, int devic
     ctx->layer_begin = layer_begin;
     ctx->layer_end = layer_end;
     ctx->load_head = load_head;
+    ctx->fast = fast;
     ctx->local_mamba_slot.assign((size_t) cfg.n_layers, -1);
     ctx->local_attn_slot.assign((size_t) cfg.n_layers, -1);
 
@@ -974,8 +1221,12 @@ CudaContext* cuda_create(const Nemotron3Model* model, int64_t max_ctx, int devic
         !alloc_f32(ctx->d_mproj, (size_t) kMaxCudaBatch * (size_t) cfg.ssm_in_dim) ||
         !alloc_f32(ctx->d_mconv, (size_t) kMaxCudaBatch * (size_t) cfg.ssm_conv_dim) ||
         !alloc_f32(ctx->d_my, (size_t) kMaxCudaBatch * (size_t) cfg.ssm_inner_size) ||
+        !alloc_f32(ctx->d_tmp, (size_t) cfg.n_embd) ||
+        !alloc_f32(ctx->d_moe_down, (size_t) cfg.n_embd) ||
+        !alloc_f32(ctx->d_k, (size_t) std::max<int64_t>(cfg.n_head_kv * cfg.head_dim, 1)) ||
+        !alloc_f32(ctx->d_v, (size_t) std::max<int64_t>(cfg.n_head_kv * cfg.head_dim, 1)) ||
         !alloc_f32(ctx->d_router, (size_t) kMaxCudaBatch * (size_t) std::max<int64_t>(cfg.n_expert, 1)) ||
-        !alloc_f32(ctx->d_moe_up, (size_t) kMaxCudaBatch * (size_t) (K_used * max_eff)) ||
+        !alloc_f32(ctx->d_moe_up, std::max<size_t>((size_t) kMaxCudaBatch * (size_t) (K_used * max_eff), (size_t) max_sff)) ||
         !alloc_f32(ctx->d_sh_up, (size_t) kMaxCudaBatch * (size_t) max_sff) ||
         !alloc_bytes(p_ids, (size_t) kMaxCudaBatch * (size_t) K_used * sizeof(int32_t)) ||
         !alloc_f32(ctx->d_topk_w, (size_t) kMaxCudaBatch * (size_t) K_used) ||
@@ -1185,12 +1436,108 @@ static bool cuda_run_layers_batch(CudaContext* ctx, int64_t pos0, int B, std::st
     return true;
 }
 
+static bool cuda_run_layers_legacy(CudaContext* ctx, int64_t pos, std::string& err) {
+    const auto& cfg = ctx->model->config();
+    const int D = (int) cfg.n_embd;
+    std::vector<float> h_router((size_t) std::max<int64_t>(cfg.n_expert, 1));
+
+    for (int64_t l = ctx->layer_begin; l < ctx->layer_end; ++l) {
+        const auto& dl = ctx->layers[(size_t) l];
+        const auto& hl = ctx->model->layers()[(size_t) l];
+        k_rmsnorm_legacy<<<1, 256, 32 * sizeof(float)>>>(ctx->d_x, static_cast<const float*>(dl.attn_norm.ptr), ctx->d_xn, D, cfg.rms_eps);
+
+        if (dl.kind == LayerKind::Mamba) {
+            if (!launch_matvec_legacy(dl.ssm_in, ctx->d_xn, ctx->d_mproj, 0, err)) return false;
+            const int slot = ctx->local_mamba_slot[(size_t) l];
+            const size_t cst_off = (size_t) slot * (size_t) (cfg.ssm_conv_dim * (cfg.ssm_conv_kernel - 1));
+            const size_t sst_off = (size_t) slot * (size_t) (cfg.ssm_num_heads * cfg.ssm_head_dim * cfg.ssm_state_size);
+            const int conv_dim = (int) cfg.ssm_conv_dim;
+            k_mamba_conv_silu_legacy<<<(conv_dim + 255) / 256, 256>>>(
+                ctx->d_mproj + cfg.ssm_inner_size, ctx->d_conv_state + cst_off,
+                static_cast<const float*>(dl.ssm_conv1d_w.ptr),
+                static_cast<const float*>(dl.ssm_conv1d_b.ptr),
+                ctx->d_mconv, conv_dim, (int) cfg.ssm_conv_kernel);
+            k_mamba_ssm_step_legacy<<<(int) cfg.ssm_num_heads, (int) cfg.ssm_head_dim>>>(
+                ctx->d_mconv,
+                ctx->d_mconv + cfg.ssm_inner_size,
+                ctx->d_mconv + cfg.ssm_inner_size + cfg.ssm_group_count * cfg.ssm_state_size,
+                ctx->d_mproj + cfg.ssm_inner_size + cfg.ssm_conv_dim,
+                static_cast<const float*>(dl.ssm_dt_bias.ptr),
+                static_cast<const float*>(dl.ssm_a.ptr),
+                static_cast<const float*>(dl.ssm_d.ptr),
+                ctx->d_ssm_state + sst_off, ctx->d_my,
+                (int) cfg.ssm_num_heads, (int) cfg.ssm_head_dim, (int) cfg.ssm_state_size, (int) cfg.ssm_group_count);
+            k_mamba_gated_rmsnorm_legacy<<<(int) cfg.ssm_group_count, 256>>>(
+                ctx->d_my, ctx->d_mproj, static_cast<const float*>(dl.ssm_norm.ptr),
+                (int) cfg.ssm_group_count, (int) (cfg.ssm_inner_size / cfg.ssm_group_count), cfg.rms_eps);
+            if (!launch_matvec_legacy(dl.ssm_out, ctx->d_my, ctx->d_tmp, 0, err)) return false;
+            k_add_scaled_legacy<<<(D + 255) / 256, 256>>>(ctx->d_x, ctx->d_tmp, 1.0f, D);
+        } else if (dl.kind == LayerKind::Moe) {
+            if (!launch_matvec_legacy(dl.ffn_gate_inp, ctx->d_xn, ctx->d_router, 0, err)) return false;
+            N3_CUDA_CHECK(cudaMemcpy(h_router.data(), ctx->d_router, (size_t) cfg.n_expert * sizeof(float), cudaMemcpyDeviceToHost));
+            const float* bias = hl.exp_probs_b.valid() ? reinterpret_cast<const float*>(hl.exp_probs_b.data) : nullptr;
+            std::vector<float> scores((size_t) cfg.n_expert), choice((size_t) cfg.n_expert);
+            std::vector<int32_t> ord((size_t) cfg.n_expert);
+            for (int64_t e = 0; e < cfg.n_expert; ++e) {
+                scores[(size_t) e] = 1.0f / (1.0f + std::exp(-h_router[(size_t) e]));
+                choice[(size_t) e] = scores[(size_t) e] + (bias ? bias[e] : 0.0f);
+                ord[(size_t) e] = (int32_t) e;
+            }
+            const int64_t K = cfg.n_expert_used;
+            std::partial_sort(ord.begin(), ord.begin() + K, ord.end(), [&](int32_t a, int32_t b) {
+                return choice[(size_t) a] > choice[(size_t) b] || (choice[(size_t) a] == choice[(size_t) b] && a < b);
+            });
+            float sum_w = 0.0f;
+            for (int64_t k = 0; k < K; ++k) sum_w += scores[(size_t) ord[(size_t) k]];
+            const float denom = cfg.expert_weights_norm ? (sum_w + 1e-20f) : 1.0f;
+            for (int64_t k = 0; k < K; ++k) {
+                const int32_t e = ord[(size_t) k];
+                const float w = (scores[(size_t) e] / denom) * cfg.expert_weights_scale;
+                if (!launch_matvec_legacy(dl.ffn_up_exps, ctx->d_xn, ctx->d_moe_up, e, err)) return false;
+                const int eff = (int) dl.ffn_up_exps.ne1;
+                k_relu2_legacy<<<(eff + 255) / 256, 256>>>(ctx->d_moe_up, eff);
+                if (!launch_matvec_legacy(dl.ffn_down_exps, ctx->d_moe_up, ctx->d_moe_down, e, err)) return false;
+                k_add_scaled_legacy<<<(D + 255) / 256, 256>>>(ctx->d_x, ctx->d_moe_down, w, D);
+            }
+            if (dl.ffn_up_shexp.ptr && dl.ffn_down_shexp.ptr) {
+                if (!launch_matvec_legacy(dl.ffn_up_shexp, ctx->d_xn, ctx->d_moe_up, 0, err)) return false;
+                const int sff = (int) dl.ffn_up_shexp.ne1;
+                k_relu2_legacy<<<(sff + 255) / 256, 256>>>(ctx->d_moe_up, sff);
+                if (!launch_matvec_legacy(dl.ffn_down_shexp, ctx->d_moe_up, ctx->d_moe_down, 0, err)) return false;
+                k_add_scaled_legacy<<<(D + 255) / 256, 256>>>(ctx->d_x, ctx->d_moe_down, 1.0f, D);
+            }
+        } else if (dl.kind == LayerKind::Attention) {
+            if (!launch_matvec_legacy(dl.attn_q, ctx->d_xn, ctx->d_q, 0, err) ||
+                !launch_matvec_legacy(dl.attn_k, ctx->d_xn, ctx->d_k, 0, err) ||
+                !launch_matvec_legacy(dl.attn_v, ctx->d_xn, ctx->d_v, 0, err)) return false;
+            const int slot = ctx->local_attn_slot[(size_t) l];
+            const size_t kv_stride = (size_t) (cfg.n_head_kv * cfg.head_dim);
+            const size_t loff = (size_t) slot * (size_t) ctx->max_ctx * kv_stride;
+            const size_t poff = loff + (size_t) pos * kv_stride;
+            N3_CUDA_CHECK(cudaMemcpy(ctx->d_k_cache + poff, ctx->d_k, kv_stride * sizeof(float), cudaMemcpyDeviceToDevice));
+            N3_CUDA_CHECK(cudaMemcpy(ctx->d_v_cache + poff, ctx->d_v, kv_stride * sizeof(float), cudaMemcpyDeviceToDevice));
+            k_nope_attn_step_legacy<<<(int) cfg.n_head, 128>>>(
+                ctx->d_q, ctx->d_k_cache + loff, ctx->d_v_cache + loff,
+                ctx->d_ctx, (int) pos, (int) cfg.n_head, (int) cfg.n_head_kv, (int) cfg.head_dim);
+            N3_CUDA_CHECK(cudaGetLastError());
+            if (!launch_matvec_legacy(dl.attn_output, ctx->d_ctx, ctx->d_tmp, 0, err)) return false;
+            k_add_scaled_legacy<<<(D + 255) / 256, 256>>>(ctx->d_x, ctx->d_tmp, 1.0f, D);
+        }
+    }
+    return true;
+}
+
 static bool cuda_run_head_from_ptr(CudaContext* ctx, const float* d_h_last, float* host_logits, std::string& err) {
     const auto& cfg = ctx->model->config();
     const int D = (int) cfg.n_embd;
-    k_rmsnorm_batch<<<1, 256, 32 * sizeof(float)>>>(d_h_last, static_cast<const float*>(ctx->output_norm.ptr), ctx->d_xn, D, cfg.rms_eps);
-    quantize_if_needed_batch(ctx->output, ctx->d_xn, ctx->d_q8_act, D, 1);
-    if (!launch_gemm_batch(ctx->output, ctx->d_xn, ctx->d_q8_act, ctx->d_logits, 1, false, false, err)) return false;
+    if (!ctx->fast) {
+        k_rmsnorm_legacy<<<1, 256, 32 * sizeof(float)>>>(d_h_last, static_cast<const float*>(ctx->output_norm.ptr), ctx->d_xn, D, cfg.rms_eps);
+        if (!launch_matvec_legacy(ctx->output, ctx->d_xn, ctx->d_logits, 0, err)) return false;
+    } else {
+        k_rmsnorm_batch<<<1, 256, 32 * sizeof(float)>>>(d_h_last, static_cast<const float*>(ctx->output_norm.ptr), ctx->d_xn, D, cfg.rms_eps);
+        quantize_if_needed_batch(ctx->output, ctx->d_xn, ctx->d_q8_act, D, 1);
+        if (!launch_gemm_batch(ctx->output, ctx->d_xn, ctx->d_q8_act, ctx->d_logits, 1, false, false, err)) return false;
+    }
     if (ctx->h_pin_logits) {
         N3_CUDA_CHECK(cudaMemcpy(ctx->h_pin_logits, ctx->d_logits, (size_t) cfg.n_vocab * sizeof(float), cudaMemcpyDeviceToHost));
         std::memcpy(host_logits, ctx->h_pin_logits, (size_t) cfg.n_vocab * sizeof(float));
@@ -1218,9 +1565,14 @@ bool cuda_compute_head(CudaContext* ctx, const float* host_h, float* host_logits
 static bool cuda_run_head_argmax_from_ptr(CudaContext* ctx, const float* d_h_last, int32_t& out_token, std::string& err) {
     const auto& cfg = ctx->model->config();
     const int D = (int) cfg.n_embd;
-    k_rmsnorm_batch<<<1, 256, 32 * sizeof(float)>>>(d_h_last, static_cast<const float*>(ctx->output_norm.ptr), ctx->d_xn, D, cfg.rms_eps);
-    quantize_if_needed_batch(ctx->output, ctx->d_xn, ctx->d_q8_act, D, 1);
-    if (!launch_gemm_batch(ctx->output, ctx->d_xn, ctx->d_q8_act, ctx->d_logits, 1, false, false, err)) return false;
+    if (!ctx->fast) {
+        k_rmsnorm_legacy<<<1, 256, 32 * sizeof(float)>>>(d_h_last, static_cast<const float*>(ctx->output_norm.ptr), ctx->d_xn, D, cfg.rms_eps);
+        if (!launch_matvec_legacy(ctx->output, ctx->d_xn, ctx->d_logits, 0, err)) return false;
+    } else {
+        k_rmsnorm_batch<<<1, 256, 32 * sizeof(float)>>>(d_h_last, static_cast<const float*>(ctx->output_norm.ptr), ctx->d_xn, D, cfg.rms_eps);
+        quantize_if_needed_batch(ctx->output, ctx->d_xn, ctx->d_q8_act, D, 1);
+        if (!launch_gemm_batch(ctx->output, ctx->d_xn, ctx->d_q8_act, ctx->d_logits, 1, false, false, err)) return false;
+    }
     k_argmax_stage1<<<256, 256>>>(ctx->d_logits, (int) cfg.n_vocab, ctx->d_am_val, ctx->d_am_idx);
     k_argmax_stage2<<<1, 1>>>(ctx->d_am_val, ctx->d_am_idx, 256, ctx->d_am_tok);
     if (ctx->h_pin_tok) {
@@ -1250,6 +1602,29 @@ bool cuda_compute_head_argmax(CudaContext* ctx, const float* host_h, int32_t& ou
 bool cuda_forward_hidden(CudaContext* ctx, float* host_h, int64_t pos0, int64_t count,
                          bool compute_logits, float* host_logits, std::string& err) {
     const int D = (int) ctx->model->config().n_embd;
+    if (!ctx->fast) {
+        const size_t row_bytes = (size_t) D * sizeof(float);
+        for (int64_t t = 0; t < count; ++t) {
+            float* row = host_h + (size_t) t * (size_t) D;
+            if (ctx->h_pin_x) {
+                std::memcpy(ctx->h_pin_x, row, row_bytes);
+                N3_CUDA_CHECK(cudaMemcpy(ctx->d_x, ctx->h_pin_x, row_bytes, cudaMemcpyHostToDevice));
+            } else {
+                N3_CUDA_CHECK(cudaMemcpy(ctx->d_x, row, row_bytes, cudaMemcpyHostToDevice));
+            }
+            if (!cuda_run_layers_legacy(ctx, pos0 + t, err)) return false;
+            if (ctx->h_pin_x) {
+                N3_CUDA_CHECK(cudaMemcpy(ctx->h_pin_x, ctx->d_x, row_bytes, cudaMemcpyDeviceToHost));
+                std::memcpy(row, ctx->h_pin_x, row_bytes);
+            } else {
+                N3_CUDA_CHECK(cudaMemcpy(row, ctx->d_x, row_bytes, cudaMemcpyDeviceToHost));
+            }
+            if (compute_logits && host_logits && ctx->load_head && t + 1 == count) {
+                if (!cuda_run_head_from_ptr(ctx, ctx->d_x, host_logits, err)) return false;
+            }
+        }
+        return true;
+    }
     int64_t off = 0;
     while (off < count) {
         const int B = (int) std::min<int64_t>(kMaxCudaBatch, count - off);
@@ -1304,7 +1679,11 @@ bool cuda_forward_token(CudaContext* ctx, int32_t token_id, int64_t pos, bool co
         return false;
     }
     N3_CUDA_CHECK(cudaMemcpy(ctx->d_x, h_emb, (size_t) D * sizeof(float), cudaMemcpyHostToDevice));
-    if (!cuda_run_layers_batch(ctx, pos, 1, err)) return false;
+    if (!ctx->fast) {
+        if (!cuda_run_layers_legacy(ctx, pos, err)) return false;
+    } else {
+        if (!cuda_run_layers_batch(ctx, pos, 1, err)) return false;
+    }
 
     if (compute_logits && host_logits && ctx->load_head) {
         return cuda_run_head_from_ptr(ctx, ctx->d_x, host_logits, err);

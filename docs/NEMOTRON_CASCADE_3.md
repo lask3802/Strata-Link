@@ -25,7 +25,7 @@ cmake --build build-nemotron3 -j4
 ctest --test-dir build-nemotron3 --output-on-failure
 ```
 
-Optional CUDA backend (compiles `nemotron3_cuda.cu` with warp-per-row `__dp4a` `Q4_0/Q8_0 × Q8_0S` GEMV/GEMM, device-side Top-K MoE router, coalesced transposed Mamba-2 SSM, register-resident NoPE attention, and GPU greedy argmax; pass multiple SMs for heterogeneous clusters):
+Optional CUDA backend (default `--cuda` preserves exact FP32-dequant single-GPU parity with prior releases; opt-in `--cuda-fast` / `STRATA_NEMOTRON3_CUDA_FAST=1` enables warp-per-row `__dp4a` `Q4_0/Q8_0 × Q8_0S` GEMV/GEMM, device-side Top-K MoE router, coalesced transposed Mamba-2 SSM, register-resident NoPE attention, and GPU greedy argmax; pass multiple SMs for heterogeneous clusters):
 
 ```bash
 cmake -S engine/src/nemotron3 -B build-nemotron3-cuda \
@@ -43,16 +43,16 @@ cmake --build build-nemotron3-cuda -j4
 ./build-nemotron3/strata-nemotron3 --model nvidia-Nemotron-Labs-Cascade-3-30B-A3B.Q4_0.gguf \
   --ids 1,10,3263,... --gen 64 --temp 0 --threads 12 --batch 32 --kv fp16
 
-# Two-machine lossless FP32 layer-split (mTLS 1.3 via STRATA_STAGE_TLS; HELLO checks full content hash, KV dtype, and max_ctx)
-# Worker (owns layers 30..51, ~7.04 GiB Q4_0 weights, no output head):
+# Two-machine lossless FP32 layer-split (mTLS 1.3 via STRATA_STAGE_TLS; HELLO checks full content hash, KV dtype, CUDA mode, and max_ctx)
+# Worker (owns layers 30..51, ~7.04 GiB Q4_0 weights, no output head; use --cuda-fast for accelerated kernels):
 STRATA_STAGE_TLS=/path/to/stage-tls \
   ./build-nemotron3-cuda/strata-nemotron3 --model nvidia-Nemotron-Labs-Cascade-3-30B-A3B.Q4_0.gguf \
-  --cuda --kv fp32 --ctx 2048 --batch 32 --stage-worker 17843 --stage-bind 10.10.10.2 --stage-begin 30
+  --cuda-fast --kv fp32 --ctx 2048 --batch 32 --stage-worker 17843 --stage-bind 10.10.10.2 --stage-begin 30
 
 # Main (owns layers 0..29 + output head, ~9.51 GiB Q4_0 weights):
 STRATA_STAGE_TLS=/path/to/stage-tls \
   ./build-nemotron3-cuda/strata-nemotron3 --model nvidia-Nemotron-Labs-Cascade-3-30B-A3B.Q4_0.gguf \
-  --cuda --kv fp32 --ctx 2048 --batch 32 --layer-split 30 --remote-stage 10.10.10.2:17843 \
+  --cuda-fast --kv fp32 --ctx 2048 --batch 32 --layer-split 30 --remote-stage 10.10.10.2:17843 \
   --bench --pp 64 --tg 64
 
 # Start OpenAI / Anthropic HTTP server directly from a Nemotron Cascade 3 GGUF
@@ -64,15 +64,18 @@ python3 terminal/serve/server.py --engine strata --config strata-nemotron3.json 
 ### 1. Exact Reference Parity & Remote-Stage Contract Tests (Synthetic Miniature `ME*ME` Fixture)
 - **CPU F32 (`batch=1` and `batch=4`) vs `modeling_nemotron_h.py` NumPy reference**: `max_abs_diff = 2.384e-06`, `cosine = 0.99999994`, 12/12 greedy tokens identical.
 - **CPU Q4_0 / Q8_0 mixed quant**: `cosine = 0.999874`, top-1 match = `True`, `batch=1` vs `batch=4` identical.
-- **CUDA vs CPU on RTX 2080 Ti (`sm_75`, CUDA 13.0.88)**:
-  - `mini_f32`: `cuda_b1 vs cpu_b1` `max_abs = 2.861e-06`, `cos = 1.00000000`, 16/16 tokens identical; `cuda_b4` and `cuda_b8` vs `cuda_b1`: **`max_abs = 0.000e+00`**; single-GPU `--serve --cuda` checkpoint `restore()` (`RESUME 8`) matched cold run 12/12 tokens.
-  - `mini_q4_0`: `cuda_b1 vs cpu_b1` **`max_abs = 4.768e-07`**, `cos = 1.00000000`, 16/16 tokens identical. *(Note: switching CUDA Q4_0 GEMV from F32-dequantized weights to integer `__dp4a Q8_0S` activation quantization is an algorithmic change that matches CPU/`llama.cpp` `Q4_0 × Q8_0` semantics—reducing CUDA-vs-CPU `mini_q4_0` error from `0.0925` down to `4.77e-7`—while raising 30B Dual-GPU decode speed 5.96×.)*
+- **CUDA default (`--cuda`) vs prior release (`ca73202c8`) on RTX 2080 Ti (`sm_75`, CUDA 13.0.88)**:
+  - `mini_f32` and `mini_q4_0`: **`max_abs = 0.000e+00`**, 16/16 tokens identical (zero single-GPU default regression).
+- **Opt-in CUDA Fast (`--cuda-fast` / `STRATA_NEMOTRON3_CUDA_FAST=1`) vs CPU on RTX 2080 Ti (`sm_75`, CUDA 13.0.88)**:
+  - `mini_f32`: `cuda_fast_b1 vs cpu_b1` `max_abs = 2.861e-06`, `cos = 1.00000000`, 16/16 tokens identical; `b4` and `b8` vs `b1`: **`max_abs = 0.000e+00`**; single-GPU `--serve --cuda-fast` checkpoint `restore()` (`RESUME 8`) matched cold run 12/12 tokens.
+  - `mini_q4_0`: `cuda_fast_b1 vs cpu_b1` **`max_abs = 4.768e-07`**, `cos = 1.00000000`, 16/16 tokens identical (integer `__dp4a Q8_0S` activation quantization matches CPU/`llama.cpp` `Q4_0 × Q8_0` semantics while raising 30B Dual-GPU decode speed 5.96×; strictly opt-in via `--cuda-fast`).
 - **True two-machine heterogeneous CUDA (`CT580` RTX 2080 Ti `sm_75` ↔ `pve-5900x` RTX 3080 `sm_86`, 10 GbE mTLS 1.3) vs single-GPU CUDA (`CT580` `sm_75`)**:
-  - `mini_f32` (`b=1` & `b=4`): **`max_abs = 0.000e+00`**, 16/16 exact tokens.
-  - `mini_q4_0` (`b=1` & `b=4`): **`max_abs = 0.000e+00`**, 13/13 exact tokens.
-- **Remote-stage handshake & memory tests (`nemotron3_pyref.py`)**:
+  - Default `--cuda` (`mini_f32` & `mini_q4_0`): **`max_abs = 0.000e+00`**, 100% exact tokens.
+  - Opt-in `--cuda-fast` (`mini_f32` & `mini_q4_0`, `b=1` & `b=4`): **`max_abs = 0.000e+00`**, 100% exact tokens.
+- **Remote-stage handshake, idle-safety & memory tests (`nemotron3_pyref.py`)**:
   - Loopback `K=3` (`b=1` & `b=4`): `max_abs_diff = 0.000e+00`, 12/12 tokens identical; remote `SAVE_CKPT`/`RESTORE_CKPT` (`RESUME 8`) matched cold single-node 8/8 tokens with **`0 KiB` worker RSS growth** across 60 repeated `RESUME 8` iterations (worker evicts prior checkpoints on each `SAVE_CKPT`).
-  - `HELLO` rejects same-shape different-weight files (content `model_hash()`), mismatched `--kv` dtype (`fp16` vs `fp32`), and `main.max_ctx > worker.max_ctx`.
+  - Worker waits between complete requests with `poll()` / `WSAPoll()` (`timeout = -1`), surviving idle gaps longer than `STRATA_REMOTE_TIMEOUT_MS` (verified with `STRATA_REMOTE_TIMEOUT_MS=220` + 650 ms idle gap → `RESUME 8` + 6/6 exact tokens) while retaining bounded socket timeouts for TLS handshake, `HELLO`, partial frames, and replies.
+  - `HELLO` rejects same-shape different-weight files (content `model_hash()`), mismatched `--kv` dtype (`fp16` vs `fp32`), mismatched CUDA mode (`--cuda` vs `--cuda-fast`), and `main.max_ctx > worker.max_ctx`.
 
 ### 2. Real 30B Two-Machine 0-Loss Parity (`nvidia-Nemotron-Labs-Cascade-3-30B-A3B.Q4_0.gguf`, 16.74 GiB)
 Measured on **CT580 (`10.10.10.3`)** (Ryzen 9 5900XT + RTX 2080 Ti 11 GB `sm_75`, CUDA 13.0.88, Ubuntu 24.04 glibc 2.39) ↔ **`pve-5900x` (`10.10.10.2`)** (Ryzen 9 5900X + RTX 3080 10 GB `sm_86`) over 10 GbE mTLS 1.3 (`TLSv1.3 TLS_AES_128_GCM_SHA256`), greedy (`--temp 0`, `--kv fp32`), across 3 prompts (`math`, `code`, `tcp`):

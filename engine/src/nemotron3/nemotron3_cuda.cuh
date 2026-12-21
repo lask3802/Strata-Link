@@ -11,9 +11,13 @@ namespace strata::nemotron3 {
 struct CudaContext;
 
 CudaContext* cuda_create(const Nemotron3Model* model, int64_t max_ctx, int device,
-                         int64_t layer_begin, int64_t layer_end, bool load_head, std::string& err);
+                         int64_t layer_begin, int64_t layer_end, bool load_head, bool fast, std::string& err);
+inline CudaContext* cuda_create(const Nemotron3Model* model, int64_t max_ctx, int device,
+                                int64_t layer_begin, int64_t layer_end, bool load_head, std::string& err) {
+    return cuda_create(model, max_ctx, device, layer_begin, layer_end, load_head, false, err);
+}
 inline CudaContext* cuda_create(const Nemotron3Model* model, int64_t max_ctx, int device, std::string& err) {
-    return cuda_create(model, max_ctx, device, 0, -1, true, err);
+    return cuda_create(model, max_ctx, device, 0, -1, true, false, err);
 }
 void cuda_destroy(CudaContext* ctx);
 void cuda_reset(CudaContext* ctx);
