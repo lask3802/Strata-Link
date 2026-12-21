@@ -202,16 +202,17 @@ class Pictures(unittest.TestCase):
 
     def test_custom_gguf_pack_model_name_keeps_vision_on_strata_engine(self):
         # Custom GGUF/pack variants (e.g. abliterated UD-IQ4_XS) have build_of_model_name() == None,
-        # yet run on the strata GGUF/pack engine which supports --vision.
+        # yet keep --vision on the strata GGUF/pack engine when a valid vision reader section is present (#7905/#7921).
         custom = {
             **GGUF,
             "exe": "/opt/strata/bin/strata",
             "model_name": "qwen4-35b-a3b-abl",
+            "vision": {"exe": "/opt/strata/bin/strata-vision", "mmproj": "/m/mmproj-BF16.gguf"},
             "args": ["--pack", "/m/packs/ud-iq4_xs-abl", "--native", "/m/Qwen4-abl.gguf", "--vision"],
         }
-        with with_info(None):
+        with with_info(None), mock.patch.object(K, "mmproj_gone", return_value=False):
             self.assertIn("--vision", server.engine_args(dict(custom), "/opt/strata/bin/strata", announce=False))
-        with with_info({"arch": "qwen4", "images": "0"}):
+        with with_info({"arch": "qwen4", "images": "0"}), mock.patch.object(K, "mmproj_gone", return_value=False):
             self.assertNotIn("--vision", server.engine_args(dict(custom), "/opt/strata/bin/strata", announce=False))
 
     def test_info_lines_are_parsed(self):
