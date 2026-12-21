@@ -62059,6 +62059,54 @@
       "retired_in": ""
     },
     {
+      "name": "STRATA_PREFILL_EXACT_GEMM",
+      "backends": [
+        "cuda-hip"
+      ],
+      "reads": [
+        {
+          "file": "engine/src/prefill/gemm.cu",
+          "line": 1094,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        },
+        {
+          "file": "engine/src/program/generate.cpp",
+          "line": 4420,
+          "backend": "cuda-hip",
+          "fn": "getenv"
+        }
+      ],
+      "parse": "flag",
+      "default_state": "on",
+      "code_default": null,
+      "engine_sets": [
+        {
+          "file": "engine/src/program/generate.cpp",
+          "line": 4422
+        },
+        {
+          "file": "engine/src/program/generate.cpp",
+          "line": 4424
+        }
+      ],
+      "engine_defaults": [],
+      "launch_files": [],
+      "launch_sets": [],
+      "launch_reads": [],
+      "doc_mentions": [],
+      "first_commit": "4231841820",
+      "first_date": "2026-12-21",
+      "since": null,
+      "last_commit": "4231841820",
+      "last_date": "2026-12-21",
+      "status": "opt-in",
+      "owner": "engine/prefill",
+      "note": "Exact sequential-K FP32 prefill GEMM (det_gemm_f32_kernel) in place of cuBLAS for Gemm::bf16 / f16, so sm_75 and sm_86 give the same prefill bits. Off by default; --deterministic sets it to 1 when it is unset.",
+      "retire_after": "",
+      "retired_in": ""
+    },
+    {
       "name": "STRATA_PREFILL_FIRST",
       "backends": [
         "sycl"
