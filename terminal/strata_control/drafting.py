@@ -2501,6 +2501,9 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
             cfg["args"] = strip_mtp_flags(base) if q4_mode == "off" else base
             cfg["mtp"] = q4_mode == "mtp"
             return Decision(q4_mode, q4_mode)
+        if "--remote-stage" in args:
+            cfg["args"] = strip_draft_flags(args)
+            return Decision("dflash2", "mtp" if cfg.get("qwen4_mtp") or mtp_ready(args) else "off", NOT_HERE)
         form = engine_form(engine)
         if backend != "cuda" or form == FORM_NONE:
             cfg["args"] = strip_draft_flags(args)
