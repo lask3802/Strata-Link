@@ -68,6 +68,30 @@ class Nemotron3KindTests(unittest.TestCase):
         self.assertEqual(args[args.index("--threads") + 1], "12")
         self.assertIn("--batch", args)
 
+    def test_short_flag_m_triggers_shape_tokenizer_extraction(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            fake_gguf = td / "custom.gguf"
+            fake_gguf.write_bytes(b"GGUF")
+            tok_dir = td / "tok"
+            called = {}
+            orig = ST.extract_dir
+            def fake_extract(gguf_path, out_dir):
+                called["gguf"] = Path(gguf_path)
+                Path(out_dir).mkdir(parents=True, exist_ok=True)
+                (Path(out_dir) / "vocab.json").write_text("{}", encoding="utf-8")
+                return {}
+            ST.extract_dir = fake_extract
+            try:
+                ok = server._ensure_shape_tokenizer(
+                    {"arch": "nemotron3", "cwd": str(td), "args": ["-m", str(fake_gguf)]},
+                    tok_dir,
+                )
+            finally:
+                ST.extract_dir = orig
+            self.assertTrue(ok)
+            self.assertEqual(called.get("gguf"), fake_gguf)
+
     def test_sampling_keys_and_refuse(self):
         keys = server.StrataEngine.sampling_keys(
             {"temperature": 0.6, "top_p": 0.95, "top_k": 40, "min_p": 0.05, "seed": 7, "repetition_penalty": 1.2},

@@ -554,6 +554,47 @@ def test_loader_validation(exe: str, work: Path):
     r3 = subprocess.run([exe, "--info", str(bad_rope)], capture_output=True, text=True)
     assert r3.returncode != 0 and "RoPE" in r3.stderr, f"bad_rope not rejected: rc={r3.returncode} err={r3.stderr}"
 
+    # 4. Per-layer feed_forward_length without global expert_feed_forward_length or shared expert must work safely
+    pl_model = work / "mini_per_layer_ff.gguf"
+    m4 = MiniNemotron3(seed=2033, quantize=False)
+    # Remove shared expert tensors & set global expert_ff=0, shared=0, per-layer ff=64
+    pl_tensors = [t for t in m4.gguf_tensors if "_shexp." not in t[0]]
+    ff_arr = [m4.expert_ff if ch == "E" else 0 for ch in m4.pattern]
+    kv_arr = [m4.n_head_kv if ch == "*" else 0 for ch in m4.pattern]
+    pl_kvs = [
+        ("general.architecture", T_STRING, "nemotron_h_moe"),
+        ("general.name", T_STRING, "Mini-PerLayer-FF"),
+        (p + "block_count", T_UINT32, m4.n_layers),
+        (p + "embedding_length", T_UINT32, m4.D),
+        (p + "context_length", T_UINT32, m4.max_ctx),
+        (p + "vocab_size", T_UINT32, m4.V),
+        (p + "attention.layer_norm_rms_epsilon", T_FLOAT32, m4.rms_eps),
+        (p + "attention.head_count", T_UINT32, m4.n_head),
+        (p + "attention.head_count_kv", T_ARRAY, (T_UINT32, kv_arr)),
+        (p + "attention.key_length", T_UINT32, m4.head_dim),
+        (p + "attention.value_length", T_UINT32, m4.head_dim),
+        (p + "rope.scaling.finetuned", T_BOOL, False),
+        (p + "ssm.conv_kernel", T_UINT32, m4.conv_k),
+        (p + "ssm.state_size", T_UINT32, m4.ssm_state),
+        (p + "ssm.group_count", T_UINT32, m4.ssm_groups),
+        (p + "ssm.inner_size", T_UINT32, m4.ssm_inner),
+        (p + "ssm.time_step_rank", T_UINT32, m4.ssm_heads),
+        (p + "feed_forward_length", T_ARRAY, (T_UINT32, ff_arr)),
+        (p + "expert_count", T_UINT32, m4.n_expert),
+        (p + "expert_used_count", T_UINT32, m4.n_expert_used),
+        (p + "expert_shared_count", T_UINT32, 0),
+        (p + "expert_group_count", T_UINT32, 1),
+        (p + "expert_group_used_count", T_UINT32, 1),
+        (p + "expert_feed_forward_length", T_UINT32, 0),
+        (p + "expert_shared_feed_forward_length", T_UINT32, 0),
+        (p + "expert_weights_norm", T_BOOL, True),
+        (p + "expert_weights_scale", T_FLOAT32, m4.routed_scale),
+    ]
+    write_gguf(pl_model, pl_kvs, pl_tensors)
+    g1 = run_cli(exe, pl_model, [1, 5, 19, 42, 7], gen=6, batch=1)
+    g4 = run_cli(exe, pl_model, [1, 5, 19, 42, 7], gen=6, batch=4)
+    assert len(g1) == 6 and g1 == g4, f"per-layer FF mismatch: b1={g1} b4={g4}"
+
 
 def main():
     ap = argparse.ArgumentParser()

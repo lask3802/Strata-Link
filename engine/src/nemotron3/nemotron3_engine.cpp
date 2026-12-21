@@ -263,7 +263,11 @@ bool Nemotron3Engine::init(const Nemotron3Model* model, const EngineOptions& opt
 
     // Single-token scratch
     const int64_t D = cfg.n_embd;
-    const int64_t max_ff = std::max({cfg.expert_ff, cfg.shared_ff, int64_t(1)});
+    int64_t max_ff = std::max({cfg.expert_ff, cfg.shared_ff, int64_t(1)});
+    for (const auto& layer : model_->layers()) {
+        if (layer.kind == LayerKind::Moe) max_ff = std::max(max_ff, layer.ffn_up_exps.ne1);
+        else if (layer.kind == LayerKind::DenseMlp) max_ff = std::max(max_ff, layer.ffn_up.ne1);
+    }
     const int64_t q_dim = cfg.n_head * cfg.head_dim;
     const int64_t kv_dim = cfg.n_head_kv * cfg.head_dim;
 

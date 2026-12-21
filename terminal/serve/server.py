@@ -10998,6 +10998,9 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     model_raw = next((str(args[i + 1]) for i, tok in enumerate(args) if tok in ("--native", "--model") and i + 1 < len(args)), None)
     is_nemo = nemochonk_kind.is_nemochonk(cfg)           # NemoChonk-Nano-95B-A7B (tools/nemochonk_tokenizer.py): the pack's tokenizer/ folder next to the model
     is_n3 = nemotron3_kind.is_nemotron3(cfg)             # Nemotron Cascade 3 (nemotron_h_moe): extract directly from GGUF locally
+    if is_n3 and not model_raw:
+        mp = nemotron3_kind.model_path(cfg)
+        model_raw = str(mp) if mp is not None else None
     if not is_hy4 and not is_ink and not is_ling and not is_nemo and not is_n3:
         if model_raw and hy4_kind.is_hy4_model_path(model_raw):
             is_hy4 = True

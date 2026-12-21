@@ -334,7 +334,6 @@ CudaContext* cuda_create(const Nemotron3Model* model, int64_t max_ctx, int devic
     }
     const auto& cfg = model->config();
     if (cfg.use_rope || cfg.n_mlp > 0 || cfg.n_expert_group > 1 ||
-        (cfg.n_moe > 0 && cfg.expert_ff <= 0) ||
         model->output_norm().type != strata::quant::Type::F32) {
         err = "nemotron3 cuda: unsupported layer kind, RoPE, group routing, or non-F32 output_norm";
         return nullptr;
@@ -403,7 +402,11 @@ CudaContext* cuda_create(const Nemotron3Model* model, int64_t max_ctx, int devic
     const size_t kv_elems = (size_t) (cfg.n_attn * max_ctx * cfg.n_head_kv * cfg.head_dim);
     ctx->conv_bytes = conv_elems * sizeof(float);
     ctx->ssm_bytes = ssm_elems * sizeof(float);
-    const size_t max_ff = (size_t) std::max({cfg.expert_ff, cfg.shared_ff, int64_t(1)});
+    int64_t max_ff_i64 = std::max({cfg.expert_ff, cfg.shared_ff, int64_t(1)});
+    for (const auto& layer : model->layers()) {
+        if (layer.kind == LayerKind::Moe) max_ff_i64 = std::max(max_ff_i64, layer.ffn_up_exps.ne1);
+    }
+    const size_t max_ff = (size_t) max_ff_i64;
     if (!alloc_f32(ctx->d_conv_state, std::max<size_t>(conv_elems, 1)) ||
         !alloc_f32(ctx->d_ssm_state, std::max<size_t>(ssm_elems, 1)) ||
         !alloc_f32(ctx->d_k_cache, std::max<size_t>(kv_elems, 1)) ||
