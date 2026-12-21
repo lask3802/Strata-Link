@@ -144,6 +144,18 @@ NEMOCHONK_PATTERN = (
 )
 NEMOCHONK_PRES = ("nemochonk",)       # only the name Strata's own tokenizer directory writes: a GGUF's `tekken-*` pre names are NOT claimed (their digit rule has not been checked against this one)
 
+# Tekken pre-tokenizer (llama.cpp LLAMA_VOCAB_PRE_TYPE_TEKKEN; NVIDIA Nemotron-Labs-Cascade-3-30B-A3B tokenizer.json).
+# Single-digit \p{N} splitting (unlike NemoChonk Tekken v15's 3-digit grouping), byte-level BPE, no normalizer.
+TEKKEN_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
+
 
 def _sequence_findall(patterns, text: str) -> list[str]:
     """llama.cpp's unicode_regex_split: the pieces of `text` after each pattern in turn splits every piece into its
@@ -182,6 +194,8 @@ def pre_tokenizer_kind(pre) -> str | None:
         return "ling32"
     if p in NEMOCHONK_PRES:
         return "nemochonk"
+    if p == "tekken":
+        return "tekken"
     if p.startswith("deepseek") or p in DEEPSEEK3_PRES:
         return "deepseek3"
     if p in O200K_PRES:
@@ -252,6 +266,9 @@ class Tokenizer:
         elif pre_tokenizer_kind(pre) == "nemochonk":
             self._re = regex.compile(NEMOCHONK_PATTERN)
             self._split = self._re.findall
+        elif pre_tokenizer_kind(pre) == "tekken":
+            self._re = regex.compile(TEKKEN_PATTERN)
+            self._split = self._re.findall
         elif pre_tokenizer_kind(pre) == "inkling2":
             self._re = regex.compile(O200K_PATTERN)
             self._split = self._re.findall
@@ -309,9 +326,11 @@ class Tokenizer:
             raise ValueError("expected a byte-level BPE tokenizer (model 'gpt2'), got %r" % model)
         special = {k: int(md[k]) for k in md
                    if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
-        return cls(list(md["tokenizer.ggml.tokens"]), list(md["tokenizer.ggml.merges"]),
-                   list(md.get("tokenizer.ggml.token_type") or []) or None,
-                   md.get("tokenizer.ggml.pre", "qwen35"), special)
+        tk = cls(list(md["tokenizer.ggml.tokens"]), list(md["tokenizer.ggml.merges"]),
+                 list(md.get("tokenizer.ggml.token_type") or []) or None,
+                 md.get("tokenizer.ggml.pre", "qwen35"), special)
+        tk.add_bos_token = bool(md.get("tokenizer.ggml.add_bos_token", False))
+        return tk
 
     @classmethod
     def from_hf(cls, tokenizer_json, pre: str = "gpt-4o", special_ids: dict[str, int] | None = None) -> "Tokenizer":
@@ -647,24 +666,30 @@ class PromptEncoder:
 
 
 # ------------------------------------------------------------------ the pack's tokenizer/ directory
-def extract(gguf_path, out_dir) -> dict:
-    """Write the tokenizer into `<out_dir>/tokenizer/` so the engine never opens the weight shards for it."""
-    out = pathlib.Path(out_dir) / "tokenizer"
+def extract_dir(gguf_path, tok_dir) -> dict:
+    """Write the tokenizer directly into `tok_dir/` (vocab.json, merges.txt, token_type.json, tokenizer.json, chat_template.jinja)."""
+    out = pathlib.Path(tok_dir)
     out.mkdir(parents=True, exist_ok=True)
     tk = Tokenizer.from_gguf(gguf_path)
-    is_o200k = pre_tokenizer_kind(tk.pre) == "o200k"
+    kind = pre_tokenizer_kind(tk.pre)
+    if kind == "o200k":
+        pat, src = O200K_PATTERN, "o200k / Inkling-2-Mini pre_tokenizer"
+    elif kind == "tekken":
+        pat, src = TEKKEN_PATTERN, "Tekken / Nemotron Cascade 3 pre_tokenizer (LLAMA_VOCAB_PRE_TYPE_TEKKEN)"
+    else:
+        pat, src = QWEN35_PATTERN, ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)"
     cfg = {
         "model": "gpt2",
         "pre": tk.pre,
         "vocab_size": len(tk.tokens),
         "n_merges": len(tk.ranks),
         "special_ids": tk.special_ids,
-        "add_bos_token": False,
+        "add_bos_token": bool(getattr(tk, "add_bos_token", False)),
         "ignore_merges": bool(getattr(tk, "ignore_merges", False)),
         # The pattern is SHIPPED, not recomputed by the reader: it is transcribed from llama.cpp for the
         # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
-        "pre_pattern": O200K_PATTERN if is_o200k else QWEN35_PATTERN,
-        "pre_pattern_source": "o200k / Inkling-2-Mini pre_tokenizer" if is_o200k else ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
+        "pre_pattern": pat,
+        "pre_pattern_source": src,
     }
     (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
     (out / "merges.txt").write_text("\n".join("%s %s" % k for k, _ in
@@ -678,6 +703,11 @@ def extract(gguf_path, out_dir) -> dict:
     if tpl:
         (out / "chat_template.jinja").write_text(tpl, encoding="utf-8", newline="\n")
     return cfg
+
+
+def extract(gguf_path, out_dir) -> dict:
+    """Write the tokenizer into `<out_dir>/tokenizer/` so the engine never opens the weight shards for it."""
+    return extract_dir(gguf_path, pathlib.Path(out_dir) / "tokenizer")
 
 
 def extract_hf(model_dir, out_dir, pre: str = "gpt-4o", special_ids: dict[str, int] | None = None) -> dict:

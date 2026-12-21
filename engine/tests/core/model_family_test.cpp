@@ -206,6 +206,13 @@ int main(int argc, char** argv) {
                   strata::model_family_from_arch(strata::model_family_arch(ModelFamily::Ling32Air)) == ModelFamily::Ling32Air &&
                   !strata::model_family_runs(ModelFamily::Ling32Air),
               "Ling32Air: title, arch round trip, not a family of Flash-Next's engine path (it has its own runner, strata-ling32)");
+        check(strata::model_family_from_arch("nemotron_h_moe") == ModelFamily::NemotronHMoe &&
+                  strata::model_family_from_arch("nemotron_h") == ModelFamily::NemotronHMoe &&
+                  std::string(strata::model_family_title(ModelFamily::NemotronHMoe)) == "Nemotron Cascade 3" &&
+                  strata::model_family_from_arch(strata::model_family_arch(ModelFamily::NemotronHMoe)) == ModelFamily::NemotronHMoe &&
+                  !strata::model_family_runs(ModelFamily::NemotronHMoe) &&
+                  strata::model_family_not_supported(ModelFamily::NemotronHMoe).find("strata-nemotron3") != std::string::npos,
+              "NemotronHMoe: arch round trip and standalone strata-nemotron3 refusal");
         check(strata::model_family_from_arch("hy_v4_flash") == ModelFamily::Hy4Flash &&
                   strata::model_family_from_arch("inkling2") == ModelFamily::Inkling2Loop &&
                   strata::model_family_from_arch("qwen4exp") == ModelFamily::Qwen4Exp &&
