@@ -147,6 +147,8 @@ std::string layout_error(const fs::path& dir, const char* arch, const Dims& d, u
     const fs::path model = dir / (std::string(arch) + "-tiny.gguf");
     fixture::write(model, metadata(arch, d, vocab), ts);
     const strata::GgufModel m({model.string()});
+    // v0.2.37 GgufFile normalizes fused qwen4exp files at open time: splits merged projections and drops in-file MTP blocks.
+    if (fused && d.nextn > 0 && std::string(arch) == "qwen4exp") g.n_layers = (int64_t) (d.block_count - d.nextn);
     size_t n = 0;
     if (!strata::core::check_gguf_layout(m, g, err, &n)) return err;
     return {};

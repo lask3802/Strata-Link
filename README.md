@@ -191,7 +191,7 @@ Setup, the earlier measurements and the limits: [docs/REMOTE_STAGE.md](docs/REMO
 Install the app, choose a model, and start chatting. There is one installer for each system. On first start the app
 downloads the engine for your graphics card. [Help with the installer](docs/INSTALL.md#the-app).
 
-<sub>Files: `Strata-0.2.36-windows-x64-setup.exe` · `Strata-0.2.36-linux-x86_64.AppImage` · `Strata-0.2.36-macos-arm64.dmg`</sub>
+<sub>Files: `Strata-0.2.37-windows-x64-setup.exe` · `Strata-0.2.37-linux-x86_64.AppImage` · `Strata-0.2.37-macos-arm64.dmg`</sub>
 
 <p align="center">
   <img src="docs/media/app-chat.png" width="900" alt="Strata desktop app with a chat and live code preview side by side">
