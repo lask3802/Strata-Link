@@ -165,7 +165,7 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
         "vocab": cfg["vocab_size"], "source": src_label,
     }
     tap_style = dc.get("tap_style") or ("block-input" if is_qwen4 else None)
-    if tap_style and tap_style != "output":
+    if tap_style and (tap_style != "output" or cfg["hidden_size"] == 2048):
         meta["tap"] = tap_style
     # offsets: relative to the end of the (padded) index; 256-byte aligned
     off = 0
