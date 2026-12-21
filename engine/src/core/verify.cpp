@@ -1623,7 +1623,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // the GPU plan: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
     // | pad | dst2(staging_blobs_ u64)
     {
-        staging_blobs_ = (strata::core::kqp_spill_enabled() && strata::core::kqp_spill_exact()) ? 64 : kStagingBlobs;
+        const char* det_env = std::getenv("STRATA_DETERMINISTIC");
+        const bool det_staging = det_env != nullptr && det_env[0] != '\0' && det_env[0] != '0';
+        staging_blobs_ = ((strata::core::kqp_spill_enabled() && strata::core::kqp_spill_exact()) || det_staging) ? 64 : kStagingBlobs;
         const int64_t cap = (int64_t) (T * K);
         const int64_t i32 = 4 + (cap + 1) + cap + cap;
         const int64_t ptr_off = (i32 + 1) & ~1ll;
