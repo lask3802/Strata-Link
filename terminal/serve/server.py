@@ -5807,7 +5807,7 @@ class Service:
     def ensure_loaded(self):
         """Start the engine if it is not running (unloaded, or it died - issue #27), after the before_load hook and
         the free-VRAM check.  The caller holds self.fifo."""
-        if self.switching:                              # model_control: the switch command is stopping this server
+        if getattr(self, "switching", None):            # model_control: the switch command is stopping this server
             raise GpuBusy(f"this port is switching to {self.switching['to']}; try again in a few minutes",
                           retry_after=30)                # (loaded or not: it would be cut off midway)
         can_fo_fn = getattr(self, "can_failover_single", None)

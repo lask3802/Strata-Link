@@ -4349,6 +4349,22 @@ int main(int argc, char** argv) {
 #endif
                 share_note += " and the window sizes follow a fixed cost table, not the round times (STRATA_SPEC_FIXED=1)";
             }
+            // 0-loss deterministic mode (single-GPU and remote-stage): also keep deferred CPU residual addition,
+            // adaptive VRAM cache swaps, and async adaptive overlap OFF unless explicitly overridden.
+            const char* det_keep[3][2] = {
+                {"STRATA_VERIFY_DEFER_CPU", "0"},
+                {"STRATA_ADAPT_FETCH", "0"},
+                {"STRATA_ADAPT_OVERLAP", "0"},
+            };
+            for (const auto& kv : det_keep) {
+                if (std::getenv(kv[0]) != nullptr) continue;
+#if defined(_WIN32)
+                _putenv_s(kv[0], kv[1]);
+#else
+                setenv(kv[0], kv[1], 0);
+#endif
+                share_note += std::string(", ") + kv[0] + "=" + kv[1];
+            }
             std::fprintf(stderr, "strata: deterministic mode ON (--deterministic / STRATA_DETERMINISTIC=1): every missed expert is computed on the GPU "
                                  "(--pcie-frac 1 unless you give one) and %s, so the same prompt and settings give the same answer on every run. "
                                  "Measured on an NVIDIA card with an IQ3_S pack: decode about 3%% slower with the model mostly cached, none with a small expert cache; "
@@ -20850,6 +20866,9 @@ int main(int argc, char** argv) {
                     if (!strata::net::stage_rows_parse(v, f)) {
                         std::fprintf(stderr, "strata serve: STRATA_REMOTE_ROWS=%s: expected fp32 or bf16\n", v);
                         return 1;
+                    }
+                    if (g_deterministic && f != strata::net::StageRows::F32) {
+                        std::fprintf(stderr, "strata serve: warning: --deterministic with STRATA_REMOTE_ROWS=%s truncates inter-stage rows; unset STRATA_REMOTE_ROWS or use fp32 for 0-loss remote-stage parity\n", v);
                     }
                     me.row_formats |= 1u << (uint32_t) f;
                 }
