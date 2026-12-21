@@ -66,7 +66,7 @@ struct WireHeader {
 struct StepReqMeta {
     int64_t pos0;
     uint32_t count;
-    uint32_t reserved;
+    uint32_t flags;
 };
 
 struct CkptMeta {
@@ -90,9 +90,30 @@ void tune_socket(sock_t fd) {
     int one = 1;
     (void) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
     (void) setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&one), sizeof(one));
+#if defined(SO_NOSIGPIPE)
+    (void) setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
     int buf = 8 << 20;
     (void) setsockopt(fd, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&buf), sizeof(buf));
     (void) setsockopt(fd, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&buf), sizeof(buf));
+    int timeout_ms = 300000;
+    if (const char* tv = std::getenv("STRATA_REMOTE_TIMEOUT_MS")) {
+        int parsed = std::atoi(tv);
+        if (parsed >= 0) timeout_ms = parsed;
+    }
+    if (timeout_ms > 0) {
+#if defined(_WIN32)
+        DWORD ms = (DWORD) timeout_ms;
+        (void) setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
+        (void) setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
+#else
+        timeval tv{};
+        tv.tv_sec = timeout_ms / 1000;
+        tv.tv_usec = (timeout_ms % 1000) * 1000;
+        (void) setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        (void) setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+    }
 #if defined(__linux__) && defined(SO_BUSY_POLL)
     if (const char* bp = std::getenv("STRATA_REMOTE_BUSY_POLL")) {
         int us = std::atoi(bp);
@@ -109,7 +130,11 @@ bool raw_send_all(sock_t fd, const void* p, size_t n, std::string& err) {
         int k = (int) std::min<size_t>(n, 1u << 24);
         int w = ::send(fd, c, k, 0);
 #else
+#if defined(MSG_NOSIGNAL)
         ssize_t w = ::send(fd, c, n, MSG_NOSIGNAL);
+#else
+        ssize_t w = ::send(fd, c, n, 0);
+#endif
 #endif
         if (w < 0) {
 #if !defined(_WIN32)
@@ -317,6 +342,16 @@ bool parse_host_port(const std::string& hp, std::string& host, std::string& port
     return true;
 }
 
+bool sockets_ready(std::string& err) {
+#if defined(_WIN32)
+    static const bool ok = [] { WSADATA data{}; return WSAStartup(MAKEWORD(2, 2), &data) == 0; }();
+    if (!ok) { err = "nemotron3 remote: WSAStartup failed"; return false; }
+#else
+    (void) err;
+#endif
+    return true;
+}
+
 bool tls_configured() {
     const char* e = std::getenv("STRATA_STAGE_TLS");
     return e != nullptr && e[0] != '\0';
@@ -351,6 +386,7 @@ bool RemoteStageClient::connect(const std::string& host_port, const RemoteStageH
         err = "nemotron3 remote: expected HOST:PORT, got '" + host_port + "'";
         return false;
     }
+    if (!sockets_ready(err)) return false;
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -410,20 +446,21 @@ bool RemoteStageClient::connect(const std::string& host_port, const RemoteStageH
         close();
         return false;
     }
-    if (peer_.n_layers != local_.n_layers || peer_.n_embd != local_.n_embd ||
+    if (peer_.max_ctx < local_.max_ctx || !peer_.model_hash ||
+        peer_.n_layers != local_.n_layers || peer_.n_embd != local_.n_embd ||
         peer_.n_vocab != local_.n_vocab || peer_.layer_begin != local_.layer_end ||
         peer_.layer_end != local_.n_layers || peer_.model_hash != local_.model_hash) {
-        err = "nemotron3 remote: worker geometry/split mismatch";
+        err = "nemotron3 remote: worker context/geometry/model mismatch";
         close();
         return false;
     }
     return true;
 }
 
-bool RemoteStageClient::step(int64_t pos0, int64_t count, float* h_inout, std::string& err) {
+bool RemoteStageClient::step(int64_t pos0, int64_t count, float* h_inout, std::string& err, bool single_step) {
     if (!connected()) { err = "nemotron3 remote: not connected"; return false; }
     const double t0 = now_ms();
-    StepReqMeta meta{pos0, (uint32_t) count, 0u};
+    StepReqMeta meta{pos0, (uint32_t) count, single_step ? 1u : 0u};
     const size_t bytes = (size_t) count * (size_t) local_.n_embd * sizeof(float);
     if (!impl_->conn.send_frame(Op::Step, &meta, sizeof(meta), h_inout, bytes, err)) return false;
     WireHeader h{};
@@ -482,6 +519,7 @@ int run_remote_stage_worker(const std::string& bind_addr, int port,
         err = "nemotron3 stage worker: TLS required (set STRATA_STAGE_TLS, or pass --stage-plain-tcp for isolated LAN/loopback)";
         return 1;
     }
+    if (!sockets_ready(err)) return 1;
     sock_t srv = ::socket(AF_INET, SOCK_STREAM, 0);
     if (srv == kBadSock) {
         err = "nemotron3 stage worker: socket() failed";
@@ -555,10 +593,11 @@ int run_remote_stage_worker(const std::string& bind_addr, int port,
             conn.close();
             continue;
         }
-        if (peer.n_layers != local_hello.n_layers || peer.n_embd != local_hello.n_embd ||
+        if (peer.max_ctx > local_hello.max_ctx || !peer.model_hash ||
+            peer.n_layers != local_hello.n_layers || peer.n_embd != local_hello.n_embd ||
             peer.n_vocab != local_hello.n_vocab || peer.layer_end != local_hello.layer_begin ||
             peer.model_hash != local_hello.model_hash) {
-            const std::string bad = "layer/model mismatch";
+            const std::string bad = "context/layer/model mismatch";
             (void) conn.send_frame(Op::Err, bad.data(), bad.size(), nullptr, 0, cerr);
             std::fprintf(stderr, "nemotron3 stage worker: rejected %s: %s\n", ipbuf, bad.c_str());
             conn.close();
@@ -580,13 +619,19 @@ int run_remote_stage_worker(const std::string& bind_addr, int port,
                 StepReqMeta meta{};
                 if (h.payload_bytes < sizeof(meta)) { cerr = "short Step"; break; }
                 if (!conn.read_all(&meta, sizeof(meta), cerr)) break;
+                if (!meta.count || meta.pos0 < 0 || meta.pos0 > local_hello.max_ctx - (int64_t) meta.count) {
+                    cerr = "Step outside context";
+                    (void) conn.send_frame(Op::Err, cerr.data(), cerr.size(), nullptr, 0, cerr);
+                    break;
+                }
                 const size_t floats = (size_t) meta.count * (size_t) local_hello.n_embd;
                 const size_t bytes = floats * sizeof(float);
                 if (h.payload_bytes != sizeof(meta) + bytes) { cerr = "bad Step bytes"; break; }
                 hbuf.resize(floats);
                 if (!conn.read_all(hbuf.data(), bytes, cerr)) break;
                 std::string serr;
-                if (!cbs.on_step(meta.pos0, (int64_t) meta.count, hbuf.data(), serr)) {
+                const bool single_step = (meta.flags & 1u) != 0;
+                if (!cbs.on_step(meta.pos0, (int64_t) meta.count, hbuf.data(), single_step, serr)) {
                     (void) conn.send_frame(Op::Err, serr.data(), serr.size(), nullptr, 0, cerr);
                     break;
                 }

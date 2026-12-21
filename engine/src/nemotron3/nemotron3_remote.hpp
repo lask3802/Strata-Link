@@ -42,7 +42,8 @@ public:
     bool connected() const;
 
     /// Send exact FP32 h[count * n_embd] to worker and receive worker's output back into h in place.
-    bool step(int64_t pos0, int64_t count, float* h_inout, std::string& err);
+    /// single_step=true mirrors forward_token() single-token execution order; false mirrors forward_batch().
+    bool step(int64_t pos0, int64_t count, float* h_inout, std::string& err, bool single_step = false);
     bool reset(std::string& err);
     bool save_ckpt(uint64_t ckpt_id, std::string& err);
     bool restore_ckpt(uint64_t ckpt_id, std::string& err);
@@ -60,7 +61,7 @@ private:
 };
 
 struct RemoteWorkerCallbacks {
-    std::function<bool(int64_t pos0, int64_t count, float* h_inout, std::string& err)> on_step;
+    std::function<bool(int64_t pos0, int64_t count, float* h_inout, bool single_step, std::string& err)> on_step;
     std::function<void()> on_reset;
     std::function<bool(uint64_t ckpt_id)> on_save_ckpt;
     std::function<bool(uint64_t ckpt_id)> on_restore_ckpt;

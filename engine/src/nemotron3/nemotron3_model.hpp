@@ -139,6 +139,7 @@ public:
     const TensorView& output_norm() const { return output_norm_; }
     const TensorView& output() const { return output_; }
     const std::vector<LayerWeights>& layers() const { return layers_; }
+    const strata::GgufModel& shards() const { return *gguf_; }
     const std::string& path() const { return path_; }
     uint64_t total_weight_bytes() const { return total_bytes_; }
 

@@ -120,7 +120,7 @@ public:
     bool forward_batch(const int32_t* ids, int64_t count, bool compute_logits, std::string& err);
 
     /// Worker entry point: run owned layers [layer_begin_, layer_end_) on exact FP32 h_inout[count * n_embd] in-place.
-    bool forward_hidden_range(float* h_inout, int64_t pos0, int64_t count, std::string& err);
+    bool forward_hidden_range(float* h_inout, int64_t pos0, int64_t count, std::string& err, bool single_step = false);
 
     int64_t layer_begin() const { return layer_begin_; }
     int64_t layer_end() const { return layer_end_; }

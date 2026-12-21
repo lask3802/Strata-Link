@@ -241,6 +241,21 @@ uint64_t Nemotron3Engine::model_hash() const {
     mix((uint64_t) c.ssm_num_heads);
     mix((uint64_t) c.ssm_state_size);
     mix((uint64_t) model_->total_weight_bytes());
+    mix((uint64_t) (cuda_active_ ? KvDtype::FP32 : opt_.kv_dtype));
+    // Content fingerprint of all GGUF shards so same-shape weight revisions cannot silently mix (only called for split runs).
+    const auto& shards = model_->shards();
+    std::vector<uint64_t> words(524288);  // 4 MiB chunk for fast sequential hashing on 17+ GiB models
+    for (size_t i = 0; i < shards.size(); ++i) {
+        const auto& file = shards.shard(i);
+        mix(file.file_size());
+        for (uint64_t off = 0; off < file.file_size();) {
+            const size_t n = std::min<uint64_t>(file.file_size() - off, words.size() * sizeof(uint64_t));
+            words[(n - 1) / 8] = 0;
+            if (!file.pread_at(off, words.data(), n)) return 0;
+            for (size_t j = 0; j < (n + 7) / 8; ++j) mix(words[j]);
+            off += n;
+        }
+    }
     return h;
 }
 
@@ -937,28 +952,28 @@ void Nemotron3Engine::run_moe_step(int64_t layer, const float* x_norm, float* re
     std::vector<float> top_w((size_t) K);
     select_topk_experts(moe_router_.data(), bias, cfg, top_idx.data(), top_w.data());
 
-    // Canonical accumulation order matching run_moe_batch: shared expert first, then routed experts sorted by ID.
+    std::fill(moe_acc_.begin(), moe_acc_.end(), 0.0f);
+
+    // 2. Routed experts (ReLU^2: down(relu2(up(x)))) — original accumulation order preserved for default single-node parity.
+    for (int64_t k = 0; k < K; ++k) {
+        const int32_t e = top_idx[(size_t) k];
+        const float w = top_w[(size_t) k];
+        matvec(lw.ffn_up_exps, x_norm, moe_up_.data(), e);
+        for (int64_t i = 0; i < eff; ++i) moe_up_[(size_t) i] = relu2(moe_up_[(size_t) i]);
+        matvec(lw.ffn_down_exps, moe_up_.data(), moe_down_.data(), e);
+        for (int64_t i = 0; i < D; ++i) moe_acc_[(size_t) i] += w * moe_down_[(size_t) i];
+    }
+
+    // 3. Shared expert (ReLU^2: down_shexp(relu2(up_shexp(x))))
     if (lw.ffn_up_shexp.valid() && lw.ffn_down_shexp.valid()) {
         const int64_t sff = lw.ffn_up_shexp.ne1;
         matvec(lw.ffn_up_shexp, x_norm, moe_sh_up_.data());
         for (int64_t i = 0; i < sff; ++i) moe_sh_up_[(size_t) i] = relu2(moe_sh_up_[(size_t) i]);
         matvec(lw.ffn_down_shexp, moe_sh_up_.data(), moe_down_.data());
-        for (int64_t i = 0; i < D; ++i) residual[i] += moe_down_[(size_t) i];
+        for (int64_t i = 0; i < D; ++i) moe_acc_[(size_t) i] += moe_down_[(size_t) i];
     }
 
-    std::vector<std::pair<int32_t, float>> sorted_ex((size_t) K);
-    for (int64_t k = 0; k < K; ++k) sorted_ex[(size_t) k] = {top_idx[(size_t) k], top_w[(size_t) k]};
-    std::sort(sorted_ex.begin(), sorted_ex.end(),
-              [](const auto& a, const auto& b) { return a.first < b.first; });
-
-    for (int64_t k = 0; k < K; ++k) {
-        const int32_t e = sorted_ex[(size_t) k].first;
-        const float w = sorted_ex[(size_t) k].second;
-        matvec(lw.ffn_up_exps, x_norm, moe_up_.data(), e);
-        for (int64_t i = 0; i < eff; ++i) moe_up_[(size_t) i] = relu2(moe_up_[(size_t) i]);
-        matvec(lw.ffn_down_exps, moe_up_.data(), moe_down_.data(), e);
-        for (int64_t i = 0; i < D; ++i) residual[i] += w * moe_down_[(size_t) i];
-    }
+    for (int64_t i = 0; i < D; ++i) residual[i] += moe_acc_[(size_t) i];
 }
 
 void Nemotron3Engine::run_moe_batch(int64_t layer, const float* X_norm, int64_t B, float* R) {
@@ -1186,7 +1201,7 @@ void Nemotron3Engine::run_attn_batch(int64_t layer, const float* X_norm, int64_t
 // ---------------------------------------------------------------------------
 // Forward pass
 // ---------------------------------------------------------------------------
-bool Nemotron3Engine::forward_hidden_range(float* h_inout, int64_t pos0, int64_t count, std::string& err) {
+bool Nemotron3Engine::forward_hidden_range(float* h_inout, int64_t pos0, int64_t count, std::string& err, bool single_step) {
     if (!model_) { err = "nemotron3: engine not initialized"; return false; }
     if (count <= 0) return true;
     if (pos0 < 0 || pos0 + count > max_ctx_) {
@@ -1203,8 +1218,30 @@ bool Nemotron3Engine::forward_hidden_range(float* h_inout, int64_t pos0, int64_t
 #endif
     const Nemotron3Config& cfg = model_->config();
     const int64_t D = cfg.n_embd;
-    const int64_t max_B = std::max(1, opt_.prefill_batch);
     std::vector<float> norm_tmp;
+    if (single_step && count == 1) {
+        // Mirror forward_token() exact single-token accumulation order for bit-identical single- vs dual-CPU decode.
+        for (int64_t l = layer_begin_; l < layer_end_; ++l) {
+            const LayerWeights& lw = model_->layers()[(size_t) l];
+            const float* nw = nullptr;
+            if (lw.attn_norm.type == strata::quant::Type::F32) {
+                nw = reinterpret_cast<const float*>(lw.attn_norm.data);
+            } else {
+                tensor_to_f32_flat(lw.attn_norm, norm_tmp);
+                nw = norm_tmp.data();
+            }
+            rmsnorm_f32(h_inout, nw, x_norm_.data(), D, cfg.rms_eps);
+            switch (lw.kind) {
+                case LayerKind::Mamba:     run_mamba_step(l, x_norm_.data(), h_inout); break;
+                case LayerKind::Moe:       run_moe_step(l, x_norm_.data(), h_inout); break;
+                case LayerKind::Attention: run_attn_step(l, x_norm_.data(), pos0, h_inout); break;
+                case LayerKind::DenseMlp:  run_dense_mlp_step(l, x_norm_.data(), h_inout); break;
+            }
+        }
+        pos_ = pos0 + 1;
+        return true;
+    }
+    const int64_t max_B = std::max(1, opt_.prefill_batch);
     int64_t offset = 0;
     while (offset < count) {
         const int64_t B = std::min(max_B, count - offset);
@@ -1303,7 +1340,7 @@ bool Nemotron3Engine::forward_token(int32_t token_id, bool compute_logits, std::
     }
 
     if (remote_) {
-        if (!static_cast<RemoteStageClient*>(remote_)->step(pos_, 1, x_cur_.data(), err)) return false;
+        if (!static_cast<RemoteStageClient*>(remote_)->step(pos_, 1, x_cur_.data(), err, /*single_step=*/true)) return false;
     }
 
     if (compute_logits) {

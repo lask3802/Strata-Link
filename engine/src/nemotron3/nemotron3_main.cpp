@@ -273,8 +273,8 @@ int main(int argc, char** argv) {
         hello.model_hash = engine.model_hash();
         std::unordered_map<uint64_t, SessionSnapshot> ckpts;
         RemoteWorkerCallbacks cbs;
-        cbs.on_step = [&](int64_t pos0, int64_t count, float* h_inout, std::string& serr) {
-            return engine.forward_hidden_range(h_inout, pos0, count, serr);
+        cbs.on_step = [&](int64_t pos0, int64_t count, float* h_inout, bool single_step, std::string& serr) {
+            return engine.forward_hidden_range(h_inout, pos0, count, serr, single_step);
         };
         cbs.on_reset = [&]() {
             engine.reset();
@@ -283,6 +283,7 @@ int main(int argc, char** argv) {
         cbs.on_save_ckpt = [&](uint64_t id) {
             auto s = engine.snapshot();
             if (s.pos < 0) return false;
+            ckpts.clear();  // Serve loop keeps only the latest prefill checkpoint; evict prior snapshots.
             ckpts[id] = std::move(s);
             return true;
         };

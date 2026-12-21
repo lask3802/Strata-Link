@@ -601,16 +601,56 @@ def test_remote_stage_zero_loss(exe: str, model: Path, work: Path, prompt: List[
 
             r1, _ = sreq(p1)
             r2, t2 = sreq(p2)
+            assert r1 == 0 and r2 == 8, f"expected remote RESTORE_CKPT RESUME 8, got r1={r1} r2={r2}"
+            assert t2 == cold2, f"remote RESTORE_CKPT parity mismatch: {t2} vs {cold2}"
+
+            # Repeated SAVE_CKPT/RESTORE_CKPT must evict prior worker checkpoints (bounded RSS).
+            def worker_rss_kib() -> int:
+                p = Path(f"/proc/{worker.pid}/status")
+                if not p.is_file():
+                    return 0
+                for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if line.startswith("VmRSS:"):
+                        return int(line.split()[1])
+                return 0
+
+            rss_before = worker_rss_kib()
+            for it in range(60):
+                p_iter = [1, 5, 19, 42, 7, 3, 100, 12, 64, 21 + (it % 2)]
+                ri, _ = sreq(p_iter)
+                assert ri == 8, f"iter {it}: expected RESUME 8, got {ri}"
+            rss_after = worker_rss_kib()
+            if rss_before > 0 and rss_after > 0:
+                delta = rss_after - rss_before
+                assert delta < 512, f"worker checkpoint RSS leak: before={rss_before} KiB after={rss_after} KiB delta={delta} KiB"
+                print(f"[Remote-Stage RESTORE_CKPT] RESUME 8 matched cold 8/8; 60x RESUME RSS delta={delta} KiB.")
+            else:
+                print("[Remote-Stage RESTORE_CKPT] RESUME 8 matched cold single-node 8/8 tokens.")
+
             srv.stdin.write("QUIT\n")
             srv.stdin.flush()
             assert srv.wait(timeout=10) == 0
-            assert r1 == 0 and r2 == 8, f"expected remote RESTORE_CKPT RESUME 8, got r1={r1} r2={r2}"
-            assert t2 == cold2, f"remote RESTORE_CKPT parity mismatch: {t2} vs {cold2}"
-            print("[Remote-Stage RESTORE_CKPT] RESUME 8 matched cold single-node 8/8 tokens.")
         finally:
             if srv.poll() is None:
                 srv.kill()
                 srv.wait(timeout=5)
+
+        # HELLO mismatch rejections: (a) same-shape different weights, (b) KV fp16 vs fp32, (c) main ctx > worker ctx.
+        other_model = work / "mini_f32_other_seed.gguf"
+        MiniNemotron3(seed=2028, quantize=False).save_gguf(other_model)
+        bad_cases = [
+            ("weight_mismatch", [exe, "--model", str(other_model), "--ctx", "128", "--kv", "fp32", "--ids", "1,5", "--gen", "1",
+                                 "--layer-split", "3", "--remote-stage", f"127.0.0.1:{port}", "--stage-plain-tcp"]),
+            ("kv_mismatch",     [exe, "--model", str(model), "--ctx", "128", "--kv", "fp16", "--ids", "1,5", "--gen", "1",
+                                 "--layer-split", "3", "--remote-stage", f"127.0.0.1:{port}", "--stage-plain-tcp"]),
+            ("ctx_mismatch",    [exe, "--model", str(model), "--ctx", "256", "--kv", "fp32", "--ids", "1,5", "--gen", "1",
+                                 "--layer-split", "3", "--remote-stage", f"127.0.0.1:{port}", "--stage-plain-tcp"]),
+        ]
+        for label, cmd in bad_cases:
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            assert r.returncode != 0, f"HELLO should reject {label}, but succeeded"
+            assert "mismatch" in r.stderr.lower(), f"HELLO {label} missing mismatch error: {r.stderr}"
+        print("[Remote-Stage HELLO] rejected weight_mismatch, kv_mismatch, and ctx_mismatch.")
     finally:
         worker.terminate()
         try:
