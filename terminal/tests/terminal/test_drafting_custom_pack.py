@@ -145,7 +145,34 @@ class TheConfigsOwnPack(Base):
                 self.assertIn("--draft-tap", decision.flags)
         cfg = self.cfg(drafting="dflash2", dflash2={"pack": str(path), "tap": "output"})
         self.apply(cfg)
-        self.assertNotIn("--draft-tap", cfg["args"], "an explicit output tap is the pinned default: no flag")
+        self.assertEqual(self.flag(cfg["args"], "--draft-tap"), "output", "an explicit output tap holds: the engine would pick block-input for a Qwen4 pack (#8806)")
+
+    def test_an_explicit_output_tap_is_passed_through(self):
+        path = self.pack()
+        for extra in ({"dflash2": {"pack": str(path), "family": "qwen4", "tap": "output"}},
+                      {"draft_model": str(path), "draft_tap": "output"}):
+            with self.subTest(extra=sorted(extra)):
+                cfg = self.cfg(drafting="dflash2", **extra)
+                decision = self.apply(cfg)
+                self.assertEqual(decision.drafter, "dflash2")
+                self.assertEqual(self.flag(cfg["args"], "--draft-tap"), "output")
+        cfg = self.cfg(drafting="dflash2", draft_model=str(path), user_args=["--draft-tap", "output"])
+        user_args.apply(cfg)
+        self.apply(cfg)
+        self.assertEqual(self.flag(cfg["args"], "--draft-tap"), "output", "the person's own --draft-tap output holds")
+        cfg = self.cfg(drafting="dflash2", draft_model=str(path))
+        self.apply(cfg)
+        self.assertNotIn("--draft-tap", cfg["args"], "no tap named: no flag, the engine chooses")
+
+    def test_an_engine_without_the_tap_option_gets_no_output_flag(self):
+        old = self.root / "strata-old"
+        old.write_bytes(b"\x7fELF old engine --draft-model --draft-fallback")
+        new = self.root / "strata-new"
+        new.write_bytes(b"\x7fELF new engine --draft-model --draft-fallback --draft-tap")
+        self.assertEqual(drafting.engine_flags("/p", tap="output", engine=old)[-2:], ("--draft-conf", f"{drafting.DRAFT_CONF:g}"))
+        self.assertEqual(drafting.engine_flags("/p", tap="output", engine=new)[-2:], ("--draft-tap", "output"))
+        self.assertEqual(drafting.engine_flags("/p", tap="block-input", engine=old)[-2:], ("--draft-tap", "block-input"), "block-input is asked for: the engine says if it cannot")
+        self.assertEqual(drafting.engine_flags("/p", tap="output")[-2:], ("--draft-tap", "output"), "unknown engine: the flag goes")
 
     def test_a_user_args_tap_is_kept(self):
         path = self.pack()
@@ -211,6 +238,31 @@ class TheConfigsOwnPack(Base):
         # MEDIUM-5: non-dict `.ok` marker does not raise AttributeError
         (path.with_name(path.name + ".ok")).write_text("[1, 2, 3]", encoding="utf-8")
         self.assertTrue(drafting.custom_pack_ok(path))
+
+    def test_qwen4_remote_stage_blocks_custom_dflash2_even_via_q4_lite_fast_path(self):
+        path = self.pack("q4_remote.pack")
+        for mode, uargs in (
+            ("dflash2", ["--draft-model", str(path)]),
+            ("auto", ["--draft", "dflash2", "--draft-model", str(path)]),
+        ):
+            cfg = self.cfg(drafting=mode, user_args=uargs)
+            cfg["arch"] = "qwen4exp_q4_lite"
+            cfg["args"] = [*cfg["args"], "--layer-split", "20", "--split-device", "0", "--remote-stage", "127.0.0.1:7841"]
+            user_args.apply(cfg)
+            decision = self.apply(cfg)
+            self.assertNotIn("--draft", cfg["args"], (mode, cfg["args"]))
+            self.assertNotIn("--draft-model", cfg["args"], (mode, cfg["args"]))
+            self.assertIn("--remote-stage", cfg["args"])
+            self.assertNotEqual(decision.drafter, "dflash2")
+
+    def test_dflash2_pack_preserves_explicit_output_tap_for_qwen4_geometry(self):
+        # Verify the pack header metadata rule preserves explicit tap_style="output" when hidden_size == 2048
+        import inspect
+        import tools.dflash2_pack as dp
+        src = inspect.getsource(dp.pack)
+        self.assertIn('tap_style != "output" or cfg["hidden_size"] == 2048', src)
+        pack_out = self.pack("q4_output.pack", BYTES.replace(b"cfg taps 19,23,27,31,35\n", b"cfg taps 19,23,27,31,35\ncfg tap output\n", 1))
+        self.assertEqual(drafting.pack_target(self.data, pack_out).get("tap"), "output")
 
 
 class ThePinnedFlowIsUnchanged(Base):

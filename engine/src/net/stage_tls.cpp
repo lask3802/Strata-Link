@@ -673,13 +673,14 @@ bool stage_keygen(const std::string& dir, const std::string& name, std::string& 
         BIGNUM* bn = ok ? BN_bin2bn(sn, sizeof sn, nullptr) : nullptr;
         ok = ok && bn != nullptr && BN_to_ASN1_INTEGER(bn, X509_get_serialNumber(x)) != nullptr;
         BN_free(bn);
-        X509_NAME* nm = X509_get_subject_name(x);
-        ok = ok && X509_set_version(x, 2) == 1 && X509_gmtime_adj(X509_getm_notBefore(x), -86400) != nullptr &&
+        X509_NAME* nm = X509_NAME_new();
+        ok = ok && nm != nullptr && X509_set_version(x, 2) == 1 && X509_gmtime_adj(X509_getm_notBefore(x), -86400) != nullptr &&
              X509_time_adj_ex(X509_getm_notAfter(x), 36525, 0, nullptr) != nullptr && X509_set_pubkey(x, key) == 1 &&
              X509_NAME_add_entry_by_txt(nm, "O", MBSTRING_ASC, (const unsigned char*) "Strata remote stage", -1, -1,
                                         0) == 1 &&
              X509_NAME_add_entry_by_txt(nm, "CN", MBSTRING_UTF8, (const unsigned char*) name.c_str(), -1, -1, 0) == 1 &&
-             X509_set_issuer_name(x, nm) == 1;
+             X509_set_subject_name(x, nm) == 1 && X509_set_issuer_name(x, nm) == 1;
+        X509_NAME_free(nm);
         if (ok) {
             add_ext(x, NID_basic_constraints, "critical,CA:FALSE");
             add_ext(x, NID_key_usage, "critical,digitalSignature");

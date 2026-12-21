@@ -459,6 +459,7 @@ bool recv_some(sock_t fd, TlsSession& tls, std::vector<char>& rx, std::string& e
             err = std::string("remote stage: receive failed: ") + (sock_timedout(e) ? std::string("timed out") : sock_errstr(e));
             return false;
         }
+        rearm_quickack(fd);
         tls.feed(rx.data(), (size_t) r);
         return true;
     }
