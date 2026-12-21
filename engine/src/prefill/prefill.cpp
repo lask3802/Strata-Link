@@ -9883,7 +9883,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                              (long long) stage_lb_, (long long) stage_le_ - 1, (long long) T, (long long) p0,
                              std::chrono::duration<double, std::milli>((pf_remote_opt ? t_d2h_done : t_layers) - tsetup).count(),
                              std::chrono::duration<double, std::milli>(pf_remote_opt ? (t_sent - t_d2h_done) : (t_sent_pre - t_layers)).count());
-#ifdef STRATA_WITH_LOOP
 #if defined(STRATA_HAVE_DFLASH2)
             // Deliver this stage's prompt taps before handing off the chunk.
             // The drafter's landing waits for every stage that supplies taps.
