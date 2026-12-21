@@ -665,8 +665,13 @@ bool conversation_park_sources(std::vector<SessionKvSource>& sources, StageSessi
             const ConversationBuffer* b = part == 0 ? &lp->k : part == 1 ? &lp->v : part == 2 ? &lp->k_scale
                                         : part == 3 ? &lp->v_scale : part == 4 ? &lp->pooled : nullptr;
             if (b == nullptr || offset > b->size() || n > b->size() - offset) return false;
-            if (n > 0) std::memcpy(out_buf, b->data() + offset, n);
-            return true;
+            if (n == 0) return true;
+            uint8_t* dst_p = static_cast<uint8_t*>(out_buf);
+            return b->visit(offset, n, [&](const uint8_t* src_p, size_t c, size_t) {
+                std::memcpy(dst_p, src_p, c);
+                dst_p += c;
+                return true;
+            });
         };
     }
     head.geometry = geometry_key(g);
