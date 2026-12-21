@@ -1,4 +1,7 @@
 // engine/tests/nemotron3/nemotron3_unit_test.cpp - C++ unit tests for strata-nemotron3 core components.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include "nemotron3_engine.hpp"
 #include "nemotron3_model.hpp"
 #include "nemotron3_serve.hpp"

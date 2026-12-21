@@ -341,6 +341,7 @@ SessionSnapshot Nemotron3Engine::snapshot() const {
 }
 
 bool Nemotron3Engine::restore(const SessionSnapshot& snap) {
+    if (cuda_active_) return false;  // GPU Mamba-2 device state is not carried in host SessionSnapshot
     if (snap.pos < 0 || snap.pos > max_ctx_) return false;
     if (snap.conv_state.size() != conv_state_.size() || snap.ssm_state.size() != ssm_state_.size()) return false;
     pos_ = snap.pos;
@@ -1263,7 +1264,7 @@ int32_t Nemotron3Engine::sample_next(const SampleParams& sp, uint64_t& rng_state
         return best;
     }
 
-    const int64_t K = (sp.top_k > 0 && sp.top_k < V) ? sp.top_k : std::min<int64_t>(V, 256);
+    const int64_t K = (sp.top_k > 0 && sp.top_k < V) ? sp.top_k : V;
     std::vector<int32_t> idx((size_t) V);
     std::iota(idx.begin(), idx.end(), 0);
     std::partial_sort(idx.begin(), idx.begin() + K, idx.end(), [&](int32_t a, int32_t b) {

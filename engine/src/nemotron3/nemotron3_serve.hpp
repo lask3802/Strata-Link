@@ -55,7 +55,8 @@ inline double now_s() {
 
 class LineInput {
     struct State {
-        std::atomic<bool> stop{false};
+        std::atomic<uint64_t> stopped{0};
+        uint64_t queued = 0;
         std::mutex mu;
         std::condition_variable cv;
         std::deque<std::string> lines;
@@ -64,7 +65,8 @@ class LineInput {
     std::shared_ptr<State> st_ = std::make_shared<State>();
 
 public:
-    std::atomic<bool>& stop = st_->stop;
+    uint64_t current = 0;
+    bool stopped() const { return st_->stopped.load(std::memory_order_acquire) >= current; }
 
     void start() {
         std::thread([st = st_]() {
@@ -72,12 +74,14 @@ public:
             while (std::getline(std::cin, line)) {
                 while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
                 if (line == "STOP") {
-                    st->stop.store(true);
+                    std::lock_guard<std::mutex> lk(st->mu);
+                    st->stopped.store(st->queued, std::memory_order_release);
                     continue;
                 }
                 const bool quit = (line == "QUIT");
                 {
                     std::lock_guard<std::mutex> lk(st->mu);
+                    ++st->queued;
                     st->lines.push_back(std::move(line));
                 }
                 st->cv.notify_one();
@@ -95,6 +99,7 @@ public:
         std::unique_lock<std::mutex> lk(st_->mu);
         st_->cv.wait(lk, [&]() { return !st_->lines.empty() || st_->eof; });
         if (st_->lines.empty()) return false;
+        ++current;
         out = std::move(st_->lines.front());
         st_->lines.pop_front();
         return true;
@@ -215,7 +220,6 @@ inline int run_serve_loop(Nemotron3Engine& engine, const ServeOptions& opts) {
             proto("ERR %s", perr.c_str());
             continue;
         }
-        in.stop.store(false);
 
         const int64_t T0 = (int64_t) req.ids.size();
         if (T0 == 0) {
@@ -273,7 +277,7 @@ inline int run_serve_loop(Nemotron3Engine& engine, const ServeOptions& opts) {
             const double ms = (now_s() - t0) * 1000.0;
             proto("PP %lld %lld %.0f %.1f", (long long) done, (long long) T0, ms,
                   (double) (done - start) / std::max(1e-9, ms / 1000.0));
-            if (!last && in.stop.load()) {
+            if (in.stopped()) {
                 cancelled = true;
                 break;
             }
@@ -304,7 +308,7 @@ inline int run_serve_loop(Nemotron3Engine& engine, const ServeOptions& opts) {
                 finish = "stop";
                 break;
             }
-            if (in.stop.load()) {
+            if (in.stopped()) {
                 finish = "cancel";
                 break;
             }

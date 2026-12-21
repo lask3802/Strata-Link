@@ -3,6 +3,8 @@
 // Resident GPU weights for F32 / F16 / Q4_0 / Q8_0 tensors + exact FP32 Mamba-2, ReLU^2 MoE, and NoPE GQA kernels.
 // Opt-in via -DNEMOTRON3_CUDA=ON and --cuda at runtime; default CPU path is unaffected.
 #include "nemotron3_cuda.cuh"
+#include "strata/quant/dequant.hpp"
+#include "strata/quant/fp16.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -221,19 +223,11 @@ __global__ void k_add_scaled(float* dst, const float* src, float scale, int n) {
     if (i < n) dst[i] += scale * src[i];
 }
 
-__global__ void k_nope_attn_step(const float* q, const float* k_cur, const float* v_cur,
-                                 float* k_cache, float* v_cache, float* ctx_out,
-                                 int pos, int Hq, int Hkv, int hd) {
+__global__ void k_nope_attn_step(const float* q, const float* k_cache, const float* v_cache,
+                                 float* ctx_out, int pos, int Hq, int Hkv, int hd) {
     int h = blockIdx.x;
     if (h >= Hq) return;
     int kv_stride = Hkv * hd;
-    if (h == 0) {
-        for (int i = threadIdx.x; i < kv_stride; i += blockDim.x) {
-            k_cache[(size_t) pos * kv_stride + i] = k_cur[i];
-            v_cache[(size_t) pos * kv_stride + i] = v_cur[i];
-        }
-    }
-    __syncthreads();
     int hkv = h / (Hq / Hkv);
     const float* qh = q + h * hd;
     float* oh = ctx_out + h * hd;
@@ -258,6 +252,7 @@ __global__ void k_nope_attn_step(const float* q, const float* k_cur, const float
         }
         __syncthreads();
         float sc = s_dot[0];
+        __syncthreads();
         float m_new = fmaxf(m, sc);
         float alpha = (t == 0) ? 0.0f : expf(m - m_new);
         float p = expf(sc - m_new);
@@ -337,10 +332,22 @@ CudaContext* cuda_create(const Nemotron3Model* model, int64_t max_ctx, int devic
         err = "nemotron3 cuda: cudaSetDevice failed";
         return nullptr;
     }
+    const auto& cfg = model->config();
+    if (cfg.use_rope || cfg.n_mlp > 0 || cfg.n_expert_group > 1 ||
+        (cfg.n_moe > 0 && cfg.expert_ff <= 0) ||
+        model->output_norm().type != strata::quant::Type::F32) {
+        err = "nemotron3 cuda: unsupported layer kind, RoPE, group routing, or non-F32 output_norm";
+        return nullptr;
+    }
+    for (const auto& layer : model->layers()) {
+        if (layer.attn_norm.type != strata::quant::Type::F32) {
+            err = "nemotron3 cuda: expected F32 attn_norm";
+            return nullptr;
+        }
+    }
     auto* ctx = new CudaContext();
     ctx->model = model;
     ctx->max_ctx = max_ctx;
-    const auto& cfg = model->config();
 
     auto alloc_f32 = [&](float*& ptr, size_t n) -> bool {
         void* p = nullptr;
@@ -445,8 +452,18 @@ bool cuda_forward_token(CudaContext* ctx, int32_t token_id, int64_t pos, bool co
     const int64_t row = std::clamp<int64_t>(token_id, 0, emb.ne1 - 1);
     if (emb.type == strata::quant::Type::F32) {
         std::memcpy(h_emb.data(), emb.row(row), (size_t) D * sizeof(float));
-    } else {
-        strata::quant::dequant_row(emb.type, emb.row(row), h_emb.data(), D);
+    } else if (emb.type == strata::quant::Type::F16) {
+        const auto* h = reinterpret_cast<const uint16_t*>(emb.row(row));
+        for (int i = 0; i < D; ++i) h_emb[(size_t) i] = strata::quant::fp16_to_fp32(h[i]);
+    } else if (emb.type == strata::quant::Type::BF16) {
+        const auto* b = reinterpret_cast<const uint16_t*>(emb.row(row));
+        for (int i = 0; i < D; ++i) {
+            uint32_t u = (uint32_t) b[i] << 16;
+            std::memcpy(&h_emb[(size_t) i], &u, sizeof(float));
+        }
+    } else if (!strata::quant::dequant_row(emb.type, emb.row(row), h_emb.data(), D)) {
+        err = "nemotron3 cuda: unsupported embedding tensor type";
+        return false;
     }
     N3_CUDA_CHECK(cudaMemcpy(ctx->d_x, h_emb.data(), (size_t) D * sizeof(float), cudaMemcpyHostToDevice));
 
@@ -520,10 +537,15 @@ bool cuda_forward_token(CudaContext* ctx, int32_t token_id, int64_t pos, bool co
                 !launch_matvec(dl.attn_k, ctx->d_xn, ctx->d_k, 0, err) ||
                 !launch_matvec(dl.attn_v, ctx->d_xn, ctx->d_v, 0, err)) return false;
             const int slot = cfg.attn_slot[(size_t) l];
-            const size_t loff = (size_t) slot * (size_t) (ctx->max_ctx * cfg.n_head_kv * cfg.head_dim);
+            const size_t kv_stride = (size_t) (cfg.n_head_kv * cfg.head_dim);
+            const size_t loff = (size_t) slot * (size_t) ctx->max_ctx * kv_stride;
+            const size_t poff = loff + (size_t) pos * kv_stride;
+            N3_CUDA_CHECK(cudaMemcpy(ctx->d_k_cache + poff, ctx->d_k, kv_stride * sizeof(float), cudaMemcpyDeviceToDevice));
+            N3_CUDA_CHECK(cudaMemcpy(ctx->d_v_cache + poff, ctx->d_v, kv_stride * sizeof(float), cudaMemcpyDeviceToDevice));
             k_nope_attn_step<<<(int) cfg.n_head, 128>>>(
-                ctx->d_q, ctx->d_k, ctx->d_v, ctx->d_k_cache + loff, ctx->d_v_cache + loff,
+                ctx->d_q, ctx->d_k_cache + loff, ctx->d_v_cache + loff,
                 ctx->d_ctx, (int) pos, (int) cfg.n_head, (int) cfg.n_head_kv, (int) cfg.head_dim);
+            N3_CUDA_CHECK(cudaGetLastError());
             if (!launch_matvec(dl.attn_output, ctx->d_ctx, ctx->d_tmp, 0, err)) return false;
             k_add_scaled<<<(D + 255) / 256, 256>>>(ctx->d_x, ctx->d_tmp, 1.0f, D);
         }

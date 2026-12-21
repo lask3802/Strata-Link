@@ -168,6 +168,10 @@ bool Nemotron3Model::load(const std::string& path, std::string& err) {
     cfg_.n_head = meta_i64(meta, p + "attention.head_count", 0);
     cfg_.head_dim = meta_i64(meta, p + "attention.key_length", 128);
     cfg_.use_rope = meta_bool(meta, p + "rope.scaling.finetuned", false);
+    if (cfg_.use_rope) {
+        err = "nemotron3: RoPE attention is not supported (expected NoPE nemotron_h_moe)";
+        return false;
+    }
     cfg_.rope_freq_base = meta_f32(meta, p + "rope.freq_base", 10000.0f);
     cfg_.rope_dim = meta_i64(meta, p + "rope.dimension_count", cfg_.head_dim);
     cfg_.layer_kv_heads = meta_i64_array(meta, p + "attention.head_count_kv", cfg_.n_layers, 0);
@@ -184,8 +188,11 @@ bool Nemotron3Model::load(const std::string& path, std::string& err) {
     cfg_.ssm_group_count = meta_i64(meta, p + "ssm.group_count", 8);
     cfg_.ssm_inner_size = meta_i64(meta, p + "ssm.inner_size", 4096);
     cfg_.ssm_num_heads = meta_i64(meta, p + "ssm.time_step_rank", 64);
-    if (cfg_.ssm_num_heads <= 0 || cfg_.ssm_inner_size % cfg_.ssm_num_heads != 0) {
-        err = "nemotron3: invalid ssm.inner_size / ssm.time_step_rank";
+    if (cfg_.ssm_group_count <= 0 || cfg_.ssm_conv_kernel < 2 || cfg_.ssm_state_size <= 0 ||
+        cfg_.ssm_inner_size <= 0 || cfg_.ssm_num_heads <= 0 ||
+        cfg_.ssm_inner_size % cfg_.ssm_num_heads != 0 ||
+        cfg_.ssm_num_heads % cfg_.ssm_group_count != 0) {
+        err = "nemotron3: invalid Mamba-2 dimensions (ssm.inner_size / time_step_rank / group_count / conv_kernel / state_size)";
         return false;
     }
     cfg_.ssm_head_dim = cfg_.ssm_inner_size / cfg_.ssm_num_heads;
@@ -244,9 +251,22 @@ bool Nemotron3Model::load(const std::string& path, std::string& err) {
         const bool has_moe = gguf_->find(lp + "ffn_gate_inp.weight") != nullptr;
         const bool has_mlp = !has_moe && (cfg_.layer_ff[(size_t) l] > 0 || gguf_->find(lp + "ffn_up.weight") != nullptr);
         if (has_attn) {
+            const int64_t kv = cfg_.layer_kv_heads[(size_t) l] > 0 ? cfg_.layer_kv_heads[(size_t) l] : cfg_.n_head_kv;
+            if (kv <= 0 || kv != cfg_.n_head_kv || cfg_.n_head <= 0 || cfg_.n_head % kv != 0 || cfg_.head_dim <= 0) {
+                err = "nemotron3: invalid or inconsistent attention head counts in " + lp;
+                return false;
+            }
             lw.kind = LayerKind::Attention;
             cfg_.attn_slot[(size_t) l] = (int32_t) cfg_.n_attn++;
         } else if (has_moe) {
+            if (cfg_.n_expert <= 0 || cfg_.n_expert_used <= 0 || cfg_.n_expert_used > cfg_.n_expert ||
+                cfg_.n_expert_group <= 0 || cfg_.n_expert_group_used <= 0 ||
+                cfg_.n_expert_group_used > cfg_.n_expert_group ||
+                cfg_.n_expert % cfg_.n_expert_group != 0 ||
+                cfg_.n_expert_used > (cfg_.n_expert / cfg_.n_expert_group) * cfg_.n_expert_group_used) {
+                err = "nemotron3: invalid MoE expert / group counts in " + lp;
+                return false;
+            }
             lw.kind = LayerKind::Moe;
             cfg_.n_moe++;
         } else if (has_mlp) {
@@ -273,6 +293,10 @@ bool Nemotron3Model::load(const std::string& path, std::string& err) {
                 return false;
         } else if (lw.kind == LayerKind::Moe) {
             const int64_t eff = cfg_.expert_ff > 0 ? cfg_.expert_ff : cfg_.layer_ff[(size_t) l];
+            if (eff <= 0) {
+                err = "nemotron3: invalid expert_feed_forward_length in " + lp;
+                return false;
+            }
             if (!make_view(*gguf_, lp + "ffn_gate_inp.weight", lw.ffn_gate_inp, cfg_.n_embd, cfg_.n_expert, 1, true, err, total_bytes_) ||
                 !make_view(*gguf_, lp + "exp_probs_b.bias", lw.exp_probs_b, cfg_.n_expert, 1, 1, false, err, total_bytes_) ||
                 !make_view(*gguf_, lp + "ffn_up_exps.weight", lw.ffn_up_exps, cfg_.n_embd, eff, cfg_.n_expert, true, err, total_bytes_) ||
@@ -295,6 +319,14 @@ bool Nemotron3Model::load(const std::string& path, std::string& err) {
                 !make_view(*gguf_, lp + "attn_v.weight", lw.attn_v, cfg_.n_embd, kv_h * cfg_.head_dim, 1, true, err, total_bytes_) ||
                 !make_view(*gguf_, lp + "attn_output.weight", lw.attn_output, cfg_.n_head * cfg_.head_dim, cfg_.n_embd, 1, true, err, total_bytes_))
                 return false;
+        }
+        // Engine reads Mamba-2 state/norm parameters and MoE router bias directly as F32.
+        for (const TensorView* tv : {&lw.ssm_conv1d_w, &lw.ssm_conv1d_b, &lw.ssm_dt_bias,
+                                     &lw.ssm_a, &lw.ssm_d, &lw.ssm_norm, &lw.exp_probs_b}) {
+            if (tv->valid() && tv->type != strata::quant::Type::F32) {
+                err = "nemotron3: expected F32 for Mamba/router state tensor in " + lp;
+                return false;
+            }
         }
     }
 

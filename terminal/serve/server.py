@@ -1198,7 +1198,8 @@ class StrataEngine:
         self.lines: queue.Queue = queue.Queue()
         # --batch: concurrent requests in the engine's batch slots (see generate_batched).  The engine says how many
         # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
-        asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots", "--parallel") if k in args), 0)
+        slot_flags = ("--slots", "--parallel") if self.nemotron3_engine else ("--batch", "--slots", "--parallel")
+        asked = next((int(args[args.index(k) + 1]) for k in slot_flags if k in args), 0)
         self.batch = int(self.info.get("batch_slots") or 0)
         if asked and self.batch != asked:
             print(f"[strata] parallel requests: {asked} asked, the engine runs {self.batch or 'one at a time'} "
@@ -4162,6 +4163,8 @@ def apply_ready_timeout(cfg: dict) -> None:
             ENGINE_READY_S = max(ENGINE_READY_S, nemochonk_kind.READY_WINDOW_S)     # a tiered NemoChonk start fills its expert store before READY (a 47 GiB pack off a slow disk takes minutes)
         if ling32_kind.is_ling32(cfg) and ENGINE_READY_S is not None and "STRATA_ENGINE_READY_S" not in os.environ:
             ENGINE_READY_S = max(ENGINE_READY_S, ling32_kind.READY_WINDOW_S)     # a tiered Ling start fills its expert store before READY (1-2 minutes in Mode A, longer in B and C)
+        if nemotron3_kind.is_nemotron3(cfg) and ENGINE_READY_S is not None and "STRATA_ENGINE_READY_S" not in os.environ:
+            ENGINE_READY_S = max(ENGINE_READY_S, nemotron3_kind.READY_WINDOW_S)
         return
     if isinstance(v, bool) or not isinstance(v, (int, float)) or not v > 0:
         raise ValueError(f'"engine_ready_s" must be a number of seconds above 0, not {v!r}')
@@ -5193,6 +5196,8 @@ class Service:
         self.nemotron3 = getattr(engine, "nemotron3_engine", False) is True    # Nemotron Cascade 3: <|im_end|> ends a turn
         if self.nemotron3:
             self.stop_ids = set(self.stop_ids) | nemotron3_kind.end_ids(tokenizer)
+        self.add_bos_token = False
+        self.bos_id: int | None = None
         if self.hy4:
             self.stop_ids |= hy4_kind.end_ids(tokenizer)
             self.literals = literal_tags(list(getattr(tokenizer, "control_tokens", ())) + hy4_kind.literal_tags(tokenizer))
@@ -6976,9 +6981,14 @@ class Service:
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)
         if self.prompts is not None:            # #567: only what follows the last special shared with a recent prompt
-            return self.prompts.encode(prompt, plain, store)
-        return self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
-            self.tok.encode(prompt, parse_special=True)
+            ids = self.prompts.encode(prompt, plain, store)
+        else:
+            ids = self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
+                self.tok.encode(prompt, parse_special=True)
+        if getattr(self, "add_bos_token", False) and getattr(self, "bos_id", None) is not None:
+            if not ids or ids[0] != self.bos_id:
+                ids = [self.bos_id] + list(ids)
+        return ids
 
     @contextlib.contextmanager
     def _turn(self, cancel=None):
@@ -7105,8 +7115,8 @@ class Service:
         self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
         self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))      # an earlier pass of this request left its files: gone first
         gguf_images = False
-        if images and (self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False)):    # Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / Qwen4 (strata-q4-lite): in-process engine reads pictures directly (INFO images=1)
-            kind_mod = inkling_kind if self.inkling else ling32_kind if getattr(self, "ling32", False) else nemochonk_kind if getattr(self, "nemochonk", False) else hy4_kind
+        if images and (self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "nemochonk", False) or getattr(self, "nemotron3", False)):    # Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / NemoChonk / Nemotron3
+            kind_mod = inkling_kind if self.inkling else ling32_kind if getattr(self, "ling32", False) else nemochonk_kind if getattr(self, "nemochonk", False) else nemotron3_kind if getattr(self, "nemotron3", False) else hy4_kind
             if (getattr(self.engine, "info", None) or {}).get("images") != 1:
                 raise ValueError(kind_mod.NO_IMAGES_REPLY)
             if self.offline and any(src.startswith(("http://", "https://")) for src in images):
@@ -10987,13 +10997,16 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     args = cfg.get("args") if isinstance(cfg.get("args"), list) else []
     model_raw = next((str(args[i + 1]) for i, tok in enumerate(args) if tok in ("--native", "--model") and i + 1 < len(args)), None)
     is_nemo = nemochonk_kind.is_nemochonk(cfg)           # NemoChonk-Nano-95B-A7B (tools/nemochonk_tokenizer.py): the pack's tokenizer/ folder next to the model
-    if not is_hy4 and not is_ink and not is_ling and not is_nemo:
+    is_n3 = nemotron3_kind.is_nemotron3(cfg)             # Nemotron Cascade 3 (nemotron_h_moe): extract directly from GGUF locally
+    if not is_hy4 and not is_ink and not is_ling and not is_nemo and not is_n3:
         if model_raw and hy4_kind.is_hy4_model_path(model_raw):
             is_hy4 = True
         elif model_raw and ling32_kind.is_ling32_model_path(model_raw):
             is_ling = True
         elif model_raw and nemochonk_kind.is_nemochonk_model_path(model_raw):
             is_nemo = True
+        elif model_raw and nemotron3_kind.is_nemotron3_model_path(model_raw):
+            is_n3 = True
         elif model_raw and "inkling" in model_raw.lower():
             is_ink = True
         else:
@@ -11006,6 +11019,17 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
     if tools_dir not in sys.path:
         sys.path.insert(0, tools_dir)
+    if is_n3:
+        if model_path is not None and model_path.is_file() and model_path.suffix.lower() == ".gguf":
+            try:
+                import strata_tokenizer as ST
+                ST.extract_dir(model_path, tpath)
+                if (tpath / "vocab.json").exists():
+                    print(f"[strata] generated missing tokenizer from {model_path.name} -> {tpath}", flush=True)
+                    return True
+            except Exception:                           # noqa: BLE001
+                pass
+        return False
     try:
         tok_mod = __import__("hy4_tokenizer" if is_hy4 else "ling32_tokenizer" if is_ling else "nemochonk_tokenizer" if is_nemo else "inkling_tokenizer")
     except Exception:                                   # noqa: BLE001
@@ -11496,10 +11520,20 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             svc._force_text = nemochonk_dialect.force_text
             nemochonk_dialect.set_default(nemochonk_kind.default_effort(cfg))   # the run config's `reasoning_effort` (low / high / max / none), high by default; a request's own wins
             print(f"[strata] NemoChonk-Nano-95B-A7B: reasoning effort is {nemochonk_kind.default_effort(cfg)} for requests that name none; sampling temperature 1.0, top_p 1.0, min_p 0.005 unless the request says", flush=True)
+        elif getattr(svc, "nemotron3", False):
+            nemotron3_dialect.set_default(nemotron3_kind.thinking_default(cfg))
+            print(f"[strata] Nemotron Cascade 3: thinking is {nemotron3_kind.thinking_default(cfg)} for requests that name none", flush=True)
+        if tcfg.get("add_bos_token"):
+            sp_ids = tcfg.get("special_ids") or getattr(tok, "special_ids", None) or {}
+            bos = sp_ids.get("tokenizer.ggml.bos_token_id", sp_ids.get("bos"))
+            if isinstance(bos, int) and not isinstance(bos, bool):
+                svc.add_bos_token = True
+                svc.bos_id = bos
         requested = cfg.get("parallel")
         if requested is None:
             args = cfg.get("args", [])
-            for flag in ("--batch", "--slots", "--parallel"):
+            slot_flags = ("--slots", "--parallel") if getattr(svc, "nemotron3", False) else ("--batch", "--slots", "--parallel")
+            for flag in slot_flags:
                 if flag in args and args.index(flag) + 1 < len(args):
                     try:
                         requested = int(args[args.index(flag) + 1])

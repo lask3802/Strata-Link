@@ -25,6 +25,7 @@ END_TEXTS = ("<|im_end|>",)
 
 DEFAULT_THINKING = "on"
 READY_WINDOW_S = 300.0
+NO_IMAGES_REPLY = "Nemotron Cascade 3 is text-only and does not accept images."
 
 REFUSED = {
     "logprobs": "logprobs: not supported by the Nemotron Cascade 3 engine",
@@ -119,6 +120,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     mine = user_args.capture(cfg)
     if mine:
         args = [str(a) for a in user_args.merge(args, mine) if str(a) != "--serve"]
+    args = ["--model" if arg == "--native" else arg for arg in args]
     if "--pool-workers" in args:
         pw_val = None
         out_args: list[str] = []

@@ -491,10 +491,68 @@ def test_serve_protocol(exe: str, model: Path, prompt1: List[int], prompt2: List
     err_ln = proc.stdout.readline().strip()
     assert err_ln.startswith("ERR unsupported key bogus_key"), f"bad ERR: {err_ln}"
 
+    # Immediate STOP queued right after GEN must cancel cleanly without leaking into the next request
+    proc.stdin.write("GEN 5 temperature=0 1,5,19,42,7\nSTOP\n")
+    proc.stdin.flush()
+    cancel_toks = []
+    cancel_done = None
+    while True:
+        ln = proc.stdout.readline().strip()
+        if ln.startswith("T "):
+            cancel_toks.append(int(ln.split()[1]))
+        elif ln.startswith("DONE "):
+            cancel_done = ln
+            break
+    assert cancel_done is not None and " cancel " in cancel_done, f"expected cancel DONE, got {cancel_done}"
+    assert len(cancel_toks) < 5, f"STOP did not cancel generation: got {cancel_toks}"
+
+    # Follow-up request after cancel must complete normally
+    t_after, _, done_after = send_gen(prompt1, 5)
+    assert len(t_after) == 5 and " length " in done_after, f"post-cancel request failed: {t_after} {done_after}"
+
     proc.stdin.write("QUIT\n")
     proc.stdin.flush()
     rc = proc.wait(timeout=10)
     assert rc == 0, f"serve exited with {rc}"
+
+
+def test_loader_validation(exe: str, work: Path):
+    """Invalid metadata / non-F32 state tensors / RoPE must be rejected at load time."""
+    # 1. expert_used_count > expert_count
+    bad_topk = work / "bad_topk.gguf"
+    m1 = MiniNemotron3(seed=2030, quantize=False)
+    m1.n_expert_used = m1.n_expert + 1
+    m1.save_gguf(bad_topk)
+    r1 = subprocess.run([exe, "--info", str(bad_topk)], capture_output=True, text=True)
+    assert r1.returncode != 0 and "invalid MoE" in r1.stderr, f"bad_topk not rejected: rc={r1.returncode} err={r1.stderr}"
+
+    # 2. non-F32 ssm_a (stored as F16, type=1)
+    bad_f16 = work / "bad_ssm_f16.gguf"
+    m2 = MiniNemotron3(seed=2031, quantize=False)
+    m2.gguf_tensors = [
+        (name, ne, 1 if name.endswith("ssm_a") else gt,
+         np.frombuffer(raw, dtype=np.float32).astype(np.float16).tobytes() if name.endswith("ssm_a") else raw)
+        for (name, ne, gt, raw) in m2.gguf_tensors
+    ]
+    m2.save_gguf(bad_f16)
+    r2 = subprocess.run([exe, "--info", str(bad_f16)], capture_output=True, text=True)
+    assert r2.returncode != 0 and "expected F32" in r2.stderr, f"bad_ssm_f16 not rejected: rc={r2.returncode} err={r2.stderr}"
+
+    # 3. RoPE enabled rejected
+    bad_rope = work / "bad_rope.gguf"
+    m3 = MiniNemotron3(seed=2032, quantize=False)
+    p = "nemotron_h_moe."
+    kvs = [
+        ("general.architecture", T_STRING, "nemotron_h_moe"),
+        (p + "block_count", T_UINT32, m3.n_layers),
+        (p + "embedding_length", T_UINT32, m3.D),
+        (p + "context_length", T_UINT32, m3.max_ctx),
+        (p + "vocab_size", T_UINT32, m3.V),
+        (p + "rope.scaling.finetuned", T_BOOL, True),
+    ]
+    write_gguf(bad_rope, kvs, m3.gguf_tensors)
+    r3 = subprocess.run([exe, "--info", str(bad_rope)], capture_output=True, text=True)
+    assert r3.returncode != 0 and "RoPE" in r3.stderr, f"bad_rope not rejected: rc={r3.returncode} err={r3.stderr}"
 
 
 def main():
@@ -546,9 +604,11 @@ def main():
     assert q4_top1_match, "Q4_0 top-1 logit mismatch vs dequantized reference"
     assert got_q4_gen1 == got_q4_gen4, f"Q4_0 batch=1 vs batch=4 mismatch: {got_q4_gen1} vs {got_q4_gen4}"
 
-    # 3. --serve protocol & RESUME parity
+    # 3. --serve protocol & RESUME parity & immediate STOP cancel
     test_serve_protocol(args.exe, f32_model, [1, 5, 19, 42, 7], [1, 5, 19, 42, 7, 9, 10], [1, 99, 88, 77, 66])
-    print("[PASS] All Nemotron Cascade 3 parity & serve protocol checks passed.")
+    # 4. Loader validation edge cases
+    test_loader_validation(args.exe, work)
+    print("[PASS] All Nemotron Cascade 3 parity, serve protocol, and loader validation checks passed.")
 
 
 if __name__ == "__main__":
