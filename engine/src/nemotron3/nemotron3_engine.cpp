@@ -9,6 +9,7 @@
 //   - NoPE GQA Attention: causal SDPA without RoPE, FP16 or FP32 KV cache
 //   - Quantized matvec/matmul via Strata's own strata_quant SIMD kernels (AVX2/FMA/F16C, AVX-512 VNNI, NEON)
 #include "nemotron3_engine.hpp"
+#include "nemotron3_remote.hpp"
 
 #ifdef STRATA_NEMOTRON3_CUDA
 #include "nemotron3_cuda.cuh"
@@ -215,12 +216,37 @@ void ThreadPool::parallel_for(const std::function<void(int, int)>& fn) {
 // Nemotron3Engine lifecycle
 // ---------------------------------------------------------------------------
 Nemotron3Engine::~Nemotron3Engine() {
+    if (remote_) {
+        delete static_cast<RemoteStageClient*>(remote_);
+        remote_ = nullptr;
+    }
 #ifdef STRATA_NEMOTRON3_CUDA
     if (cuda_ctx_) {
         cuda_destroy(static_cast<CudaContext*>(cuda_ctx_));
         cuda_ctx_ = nullptr;
     }
 #endif
+}
+
+uint64_t Nemotron3Engine::model_hash() const {
+    if (!model_) return 0;
+    const auto& c = model_->config();
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
+    mix((uint64_t) c.n_layers);
+    mix((uint64_t) c.n_embd);
+    mix((uint64_t) c.n_vocab);
+    mix((uint64_t) c.n_expert);
+    mix((uint64_t) c.n_expert_used);
+    mix((uint64_t) c.ssm_num_heads);
+    mix((uint64_t) c.ssm_state_size);
+    mix((uint64_t) model_->total_weight_bytes());
+    return h;
+}
+
+std::string Nemotron3Engine::remote_peer_desc() const {
+    if (!remote_) return "";
+    return static_cast<const RemoteStageClient*>(remote_)->peer_desc();
 }
 
 bool Nemotron3Engine::init(const Nemotron3Model* model, const EngineOptions& opt, std::string& err) {
@@ -307,16 +333,45 @@ bool Nemotron3Engine::init(const Nemotron3Model* model, const EngineOptions& opt
     battn_ctx_.resize((size_t) (B * std::max<int64_t>(q_dim, 1)));
     battn_out_.resize((size_t) (B * D));
 
+    layer_begin_ = opt_.layer_begin;
+    layer_end_ = (opt_.layer_end < 0) ? cfg.n_layers : opt_.layer_end;
+    load_head_ = opt_.load_head;
+    if (layer_begin_ < 0 || layer_end_ > cfg.n_layers || layer_begin_ >= layer_end_) {
+        err = "nemotron3: invalid layer range [" + std::to_string(layer_begin_) + ", " + std::to_string(layer_end_) + ")";
+        return false;
+    }
+    if (!opt_.remote_stage.empty() && (layer_begin_ != 0 || layer_end_ >= cfg.n_layers)) {
+        err = "nemotron3: --remote-stage requires 0 < --layer-split < " + std::to_string(cfg.n_layers);
+        return false;
+    }
+
     cuda_active_ = false;
     if (opt_.use_cuda) {
 #ifdef STRATA_NEMOTRON3_CUDA
-        cuda_ctx_ = cuda_create(model_, max_ctx_, opt_.cuda_device, err);
+        cuda_ctx_ = cuda_create(model_, max_ctx_, opt_.cuda_device, layer_begin_, layer_end_, load_head_, err);
         if (!cuda_ctx_) return false;
         cuda_active_ = true;
 #else
         err = "nemotron3: --cuda requested, but strata-nemotron3 was built without NEMOTRON3_CUDA=ON";
         return false;
 #endif
+    }
+
+    if (!opt_.remote_stage.empty()) {
+        auto* rc = new RemoteStageClient();
+        RemoteStageHello hello{};
+        hello.n_layers = (int32_t) cfg.n_layers;
+        hello.n_embd = (int32_t) cfg.n_embd;
+        hello.n_vocab = (int32_t) cfg.n_vocab;
+        hello.layer_begin = (int32_t) layer_begin_;
+        hello.layer_end = (int32_t) layer_end_;
+        hello.max_ctx = max_ctx_;
+        hello.model_hash = model_hash();
+        if (!rc->connect(opt_.remote_stage, hello, opt_.allow_plain_tcp, err)) {
+            delete rc;
+            return false;
+        }
+        remote_ = rc;
     }
 
     reset();
@@ -333,20 +388,53 @@ void Nemotron3Engine::reset() {
         cuda_reset(static_cast<CudaContext*>(cuda_ctx_));
     }
 #endif
+    if (remote_) {
+        std::string rerr;
+        (void) static_cast<RemoteStageClient*>(remote_)->reset(rerr);
+    }
 }
 
 SessionSnapshot Nemotron3Engine::snapshot() const {
     SessionSnapshot s;
     s.pos = pos_;
     s.tokens = history_;
-    s.conv_state = conv_state_;
-    s.ssm_state = ssm_state_;
+#ifdef STRATA_NEMOTRON3_CUDA
+    if (cuda_active_ && cuda_ctx_) {
+        if (!cuda_snapshot(static_cast<const CudaContext*>(cuda_ctx_), s.conv_state, s.ssm_state)) {
+            s.pos = -1;
+            return s;
+        }
+    } else
+#endif
+    {
+        s.conv_state = conv_state_;
+        s.ssm_state = ssm_state_;
+    }
+    if (remote_) {
+        const uint64_t cid = next_remote_ckpt_id_++;
+        std::string rerr;
+        if (static_cast<RemoteStageClient*>(remote_)->save_ckpt(cid, rerr)) {
+            s.remote_ckpt_id = cid;
+        }
+    }
     return s;
 }
 
 bool Nemotron3Engine::restore(const SessionSnapshot& snap) {
-    if (cuda_active_) return false;  // GPU Mamba-2 device state is not carried in host SessionSnapshot
     if (snap.pos < 0 || snap.pos > max_ctx_) return false;
+    if (remote_) {
+        if (snap.remote_ckpt_id == 0) return false;
+        std::string rerr;
+        if (!static_cast<RemoteStageClient*>(remote_)->restore_ckpt(snap.remote_ckpt_id, rerr)) return false;
+    }
+#ifdef STRATA_NEMOTRON3_CUDA
+    if (cuda_active_ && cuda_ctx_) {
+        if (!cuda_restore(static_cast<CudaContext*>(cuda_ctx_), snap.conv_state, snap.ssm_state)) return false;
+        pos_ = snap.pos;
+        history_ = snap.tokens;
+        return true;
+    }
+#endif
     if (snap.conv_state.size() != conv_state_.size() || snap.ssm_state.size() != ssm_state_.size()) return false;
     pos_ = snap.pos;
     history_ = snap.tokens;
@@ -849,28 +937,28 @@ void Nemotron3Engine::run_moe_step(int64_t layer, const float* x_norm, float* re
     std::vector<float> top_w((size_t) K);
     select_topk_experts(moe_router_.data(), bias, cfg, top_idx.data(), top_w.data());
 
-    std::fill(moe_acc_.begin(), moe_acc_.end(), 0.0f);
-
-    // 2. Routed experts (ReLU^2: down(relu2(up(x))))
-    for (int64_t k = 0; k < K; ++k) {
-        const int32_t e = top_idx[(size_t) k];
-        const float w = top_w[(size_t) k];
-        matvec(lw.ffn_up_exps, x_norm, moe_up_.data(), e);
-        for (int64_t i = 0; i < eff; ++i) moe_up_[(size_t) i] = relu2(moe_up_[(size_t) i]);
-        matvec(lw.ffn_down_exps, moe_up_.data(), moe_down_.data(), e);
-        for (int64_t i = 0; i < D; ++i) moe_acc_[(size_t) i] += w * moe_down_[(size_t) i];
-    }
-
-    // 3. Shared expert (ReLU^2: down_shexp(relu2(up_shexp(x))))
+    // Canonical accumulation order matching run_moe_batch: shared expert first, then routed experts sorted by ID.
     if (lw.ffn_up_shexp.valid() && lw.ffn_down_shexp.valid()) {
         const int64_t sff = lw.ffn_up_shexp.ne1;
         matvec(lw.ffn_up_shexp, x_norm, moe_sh_up_.data());
         for (int64_t i = 0; i < sff; ++i) moe_sh_up_[(size_t) i] = relu2(moe_sh_up_[(size_t) i]);
         matvec(lw.ffn_down_shexp, moe_sh_up_.data(), moe_down_.data());
-        for (int64_t i = 0; i < D; ++i) moe_acc_[(size_t) i] += moe_down_[(size_t) i];
+        for (int64_t i = 0; i < D; ++i) residual[i] += moe_down_[(size_t) i];
     }
 
-    for (int64_t i = 0; i < D; ++i) residual[i] += moe_acc_[(size_t) i];
+    std::vector<std::pair<int32_t, float>> sorted_ex((size_t) K);
+    for (int64_t k = 0; k < K; ++k) sorted_ex[(size_t) k] = {top_idx[(size_t) k], top_w[(size_t) k]};
+    std::sort(sorted_ex.begin(), sorted_ex.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    for (int64_t k = 0; k < K; ++k) {
+        const int32_t e = sorted_ex[(size_t) k].first;
+        const float w = sorted_ex[(size_t) k].second;
+        matvec(lw.ffn_up_exps, x_norm, moe_up_.data(), e);
+        for (int64_t i = 0; i < eff; ++i) moe_up_[(size_t) i] = relu2(moe_up_[(size_t) i]);
+        matvec(lw.ffn_down_exps, moe_up_.data(), moe_down_.data(), e);
+        for (int64_t i = 0; i < D; ++i) residual[i] += w * moe_down_[(size_t) i];
+    }
 }
 
 void Nemotron3Engine::run_moe_batch(int64_t layer, const float* X_norm, int64_t B, float* R) {
@@ -1098,6 +1186,58 @@ void Nemotron3Engine::run_attn_batch(int64_t layer, const float* X_norm, int64_t
 // ---------------------------------------------------------------------------
 // Forward pass
 // ---------------------------------------------------------------------------
+bool Nemotron3Engine::forward_hidden_range(float* h_inout, int64_t pos0, int64_t count, std::string& err) {
+    if (!model_) { err = "nemotron3: engine not initialized"; return false; }
+    if (count <= 0) return true;
+    if (pos0 < 0 || pos0 + count > max_ctx_) {
+        err = "nemotron3: stage batch exceeds context";
+        return false;
+    }
+#ifdef STRATA_NEMOTRON3_CUDA
+    if (cuda_active_ && cuda_ctx_) {
+        if (!cuda_forward_hidden(static_cast<CudaContext*>(cuda_ctx_), h_inout, pos0, count, false, nullptr, err))
+            return false;
+        pos_ = pos0 + count;
+        return true;
+    }
+#endif
+    const Nemotron3Config& cfg = model_->config();
+    const int64_t D = cfg.n_embd;
+    const int64_t max_B = std::max(1, opt_.prefill_batch);
+    std::vector<float> norm_tmp;
+    int64_t offset = 0;
+    while (offset < count) {
+        const int64_t B = std::min(max_B, count - offset);
+        float* cur = h_inout + offset * D;
+        {
+            for (int64_t l = layer_begin_; l < layer_end_; ++l) {
+                const LayerWeights& lw = model_->layers()[(size_t) l];
+                const float* nw = nullptr;
+                if (lw.attn_norm.type == strata::quant::Type::F32) {
+                    nw = reinterpret_cast<const float*>(lw.attn_norm.data);
+                } else {
+                    tensor_to_f32_flat(lw.attn_norm, norm_tmp);
+                    nw = norm_tmp.data();
+                }
+                for (int64_t b = 0; b < B; ++b) {
+                    rmsnorm_f32(cur + b * D, nw, bx_norm_.data() + b * D, D, cfg.rms_eps);
+                }
+                switch (lw.kind) {
+                    case LayerKind::Mamba:    run_mamba_batch(l, bx_norm_.data(), B, cur); break;
+                    case LayerKind::Moe:      run_moe_batch(l, bx_norm_.data(), B, cur); break;
+                    case LayerKind::Attention: run_attn_batch(l, bx_norm_.data(), pos0 + offset, B, cur); break;
+                    case LayerKind::DenseMlp:
+                        for (int64_t b = 0; b < B; ++b) run_dense_mlp_step(l, bx_norm_.data() + b * D, cur + b * D);
+                        break;
+                }
+            }
+        }
+        offset += B;
+    }
+    pos_ = pos0 + count;
+    return true;
+}
+
 bool Nemotron3Engine::forward_token(int32_t token_id, bool compute_logits, std::string& err) {
     if (!model_) {
         err = "nemotron3: engine not initialized";
@@ -1107,11 +1247,24 @@ bool Nemotron3Engine::forward_token(int32_t token_id, bool compute_logits, std::
         err = "nemotron3: context overflow (" + std::to_string(pos_) + " >= " + std::to_string(max_ctx_) + ")";
         return false;
     }
+    const Nemotron3Config& cfg = model_->config();
+    const int64_t D = cfg.n_embd;
+
 #ifdef STRATA_NEMOTRON3_CUDA
     if (cuda_active_ && cuda_ctx_) {
-        if (!cuda_forward_token(static_cast<CudaContext*>(cuda_ctx_), token_id, pos_, compute_logits,
-                                compute_logits ? logits_.data() : nullptr, err)) {
-            return false;
+        if (!remote_) {
+            if (!cuda_forward_token(static_cast<CudaContext*>(cuda_ctx_), token_id, pos_, compute_logits,
+                                    compute_logits ? logits_.data() : nullptr, err)) {
+                return false;
+            }
+        } else {
+            embed_lookup(token_id, x_cur_.data());
+            if (!cuda_forward_hidden(static_cast<CudaContext*>(cuda_ctx_), x_cur_.data(), pos_, 1, false, nullptr, err))
+                return false;
+            if (!static_cast<RemoteStageClient*>(remote_)->step(pos_, 1, x_cur_.data(), err))
+                return false;
+            if (compute_logits && !cuda_compute_head(static_cast<CudaContext*>(cuda_ctx_), x_cur_.data(), logits_.data(), err))
+                return false;
         }
         history_.push_back(token_id);
         ++pos_;
@@ -1119,13 +1272,10 @@ bool Nemotron3Engine::forward_token(int32_t token_id, bool compute_logits, std::
     }
 #endif
 
-    const Nemotron3Config& cfg = model_->config();
-    const int64_t D = cfg.n_embd;
-
     embed_lookup(token_id, x_cur_.data());
 
     std::vector<float> norm_tmp;
-    for (int64_t l = 0; l < cfg.n_layers; ++l) {
+    for (int64_t l = layer_begin_; l < layer_end_; ++l) {
         const LayerWeights& lw = model_->layers()[(size_t) l];
         const float* nw = nullptr;
         if (lw.attn_norm.type == strata::quant::Type::F32) {
@@ -1152,6 +1302,10 @@ bool Nemotron3Engine::forward_token(int32_t token_id, bool compute_logits, std::
         }
     }
 
+    if (remote_) {
+        if (!static_cast<RemoteStageClient*>(remote_)->step(pos_, 1, x_cur_.data(), err)) return false;
+    }
+
     if (compute_logits) {
         const float* onw = nullptr;
         if (model_->output_norm().type == strata::quant::Type::F32) {
@@ -1169,14 +1323,53 @@ bool Nemotron3Engine::forward_token(int32_t token_id, bool compute_logits, std::
     return true;
 }
 
+bool Nemotron3Engine::forward_token_greedy(int32_t token_id, int32_t& out_next, std::string& err) {
+    if (!model_) {
+        err = "nemotron3: engine not initialized";
+        return false;
+    }
+    if (pos_ >= max_ctx_) {
+        err = "nemotron3: context overflow (" + std::to_string(pos_) + " >= " + std::to_string(max_ctx_) + ")";
+        return false;
+    }
+#ifdef STRATA_NEMOTRON3_CUDA
+    if (cuda_active_ && cuda_ctx_) {
+        if (!remote_) {
+            if (!cuda_forward_token_argmax(static_cast<CudaContext*>(cuda_ctx_), token_id, pos_, out_next, err)) {
+                return false;
+            }
+        } else {
+            embed_lookup(token_id, x_cur_.data());
+            if (!cuda_forward_hidden(static_cast<CudaContext*>(cuda_ctx_), x_cur_.data(), pos_, 1, false, nullptr, err))
+                return false;
+            if (!static_cast<RemoteStageClient*>(remote_)->step(pos_, 1, x_cur_.data(), err))
+                return false;
+            if (!cuda_compute_head_argmax(static_cast<CudaContext*>(cuda_ctx_), x_cur_.data(), out_next, err))
+                return false;
+        }
+        history_.push_back(token_id);
+        ++pos_;
+        return true;
+    }
+#endif
+    if (!forward_token(token_id, true, err)) return false;
+    for (float v : logits_) {
+        if (!std::isfinite(v)) {
+            out_next = -1;
+            return true;
+        }
+    }
+    SampleParams greedy{};
+    greedy.temperature = 0.0f;
+    uint64_t rng = 0;
+    out_next = sample_next(greedy, rng);
+    return true;
+}
+
 bool Nemotron3Engine::forward_batch(const int32_t* ids, int64_t count, bool compute_logits, std::string& err) {
     if (count <= 0) return true;
-    if (count == 1 || cuda_active_) {
-        for (int64_t i = 0; i < count; ++i) {
-            const bool want_logits = compute_logits && (i + 1 == count);
-            if (!forward_token(ids[i], want_logits, err)) return false;
-        }
-        return true;
+    if (count == 1) {
+        return forward_token(ids[0], compute_logits, err);
     }
     if (pos_ + count > max_ctx_) {
         err = "nemotron3: batch exceeds context (" + std::to_string(pos_ + count) + " > " + std::to_string(max_ctx_) + ")";
@@ -1186,6 +1379,47 @@ bool Nemotron3Engine::forward_batch(const int32_t* ids, int64_t count, bool comp
     const Nemotron3Config& cfg = model_->config();
     const int64_t D = cfg.n_embd;
     const int64_t max_B = std::max(1, opt_.prefill_batch);
+
+#ifdef STRATA_NEMOTRON3_CUDA
+    if (cuda_active_ && cuda_ctx_) {
+        if (!remote_) {
+            int64_t offset = 0;
+            while (offset < count) {
+                const int64_t B = std::min<int64_t>(max_B, count - offset);
+                const int64_t pos0 = pos_;
+                for (int64_t b = 0; b < B; ++b) embed_lookup(ids[offset + b], bx_cur_.data() + b * D);
+                const bool want_logits = compute_logits && (offset + B == count);
+                if (!cuda_forward_hidden(static_cast<CudaContext*>(cuda_ctx_), bx_cur_.data(), pos0, B,
+                                         want_logits, want_logits ? logits_.data() : nullptr, err))
+                    return false;
+                for (int64_t b = 0; b < B; ++b) history_.push_back(ids[offset + b]);
+                pos_ += B;
+                offset += B;
+            }
+            return true;
+        }
+        // Remote CUDA prefill: send chunked batches of max_B tokens in ONE network round-trip!
+        int64_t offset = 0;
+        while (offset < count) {
+            const int64_t B = std::min(max_B, count - offset);
+            const int64_t pos0 = pos_;
+            for (int64_t b = 0; b < B; ++b) embed_lookup(ids[offset + b], bx_cur_.data() + b * D);
+            if (!cuda_forward_hidden(static_cast<CudaContext*>(cuda_ctx_), bx_cur_.data(), pos0, B, false, nullptr, err))
+                return false;
+            if (!static_cast<RemoteStageClient*>(remote_)->step(pos0, B, bx_cur_.data(), err))
+                return false;
+            for (int64_t b = 0; b < B; ++b) history_.push_back(ids[offset + b]);
+            pos_ += B;
+            offset += B;
+            if (compute_logits && offset == count) {
+                if (!cuda_compute_head(static_cast<CudaContext*>(cuda_ctx_), bx_cur_.data() + (B - 1) * D, logits_.data(), err))
+                    return false;
+            }
+        }
+        return true;
+    }
+#endif
+
     std::vector<float> norm_tmp;
 
     int64_t offset = 0;
@@ -1196,7 +1430,7 @@ bool Nemotron3Engine::forward_batch(const int32_t* ids, int64_t count, bool comp
             embed_lookup(ids[offset + b], bx_cur_.data() + b * D);
         }
 
-        for (int64_t l = 0; l < cfg.n_layers; ++l) {
+        for (int64_t l = layer_begin_; l < layer_end_; ++l) {
             const LayerWeights& lw = model_->layers()[(size_t) l];
             const float* nw = nullptr;
             if (lw.attn_norm.type == strata::quant::Type::F32) {
@@ -1225,6 +1459,10 @@ bool Nemotron3Engine::forward_batch(const int32_t* ids, int64_t count, bool comp
                     }
                     break;
             }
+        }
+
+        if (remote_) {
+            if (!static_cast<RemoteStageClient*>(remote_)->step(pos0, B, bx_cur_.data(), err)) return false;
         }
 
         for (int64_t b = 0; b < B; ++b) {

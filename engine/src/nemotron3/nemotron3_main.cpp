@@ -1,6 +1,7 @@
 // engine/src/nemotron3/nemotron3_main.cpp - CLI & serve runner for Nemotron Cascade 3 (nemotron_h_moe).
 #include "nemotron3_engine.hpp"
 #include "nemotron3_model.hpp"
+#include "nemotron3_remote.hpp"
 #include "nemotron3_serve.hpp"
 
 #include <chrono>
@@ -11,6 +12,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -65,6 +67,12 @@ void print_usage() {
         "  --seed N          PRNG seed (default 42)\n"
         "  --stop ID         Additional stop token ID (repeatable)\n"
         "  --dump-logits F   Write final FP32 logits after prefill to binary file F\n"
+        "  --layer-split K   Run layers 0..K-1 locally and K..N-1 on --remote-stage\n"
+        "  --remote-stage HP Connect main stage to remote worker HOST:PORT (lossless FP32)\n"
+        "  --stage-worker P  Run as remote-stage worker listening on TCP port P\n"
+        "  --stage-bind ADDR Worker bind address (default 0.0.0.0)\n"
+        "  --stage-begin K   First layer owned by --stage-worker (layers K..N-1)\n"
+        "  --stage-plain-tcp Allow plain TCP when STRATA_STAGE_TLS is unset (isolated LAN/loopback)\n"
         "  --version         Print version\n",
         NEMOTRON3_VERSION);
 }
@@ -110,8 +118,10 @@ int cmd_info(const std::string& file, bool kv) {
 
 int main(int argc, char** argv) {
     std::string info_file, model_file, ids_csv, tokens_file, dump_logits;
+    std::string stage_bind = "0.0.0.0";
     bool info_kv = false, serve = false, bench = false;
-    int gen = 0, pp_bench = 32, tg_bench = 32;
+    int gen = 0, pp_bench = 32, tg_bench = 32, stage_worker_port = 0;
+    int64_t layer_split = -1, stage_begin = -1;
     EngineOptions eopt;
     SampleParams sp;
     std::vector<int32_t> stop_ids;
@@ -183,6 +193,18 @@ int main(int argc, char** argv) {
             pp_bench = std::atoi(next_arg("--pp"));
         } else if (a == "--tg") {
             tg_bench = std::atoi(next_arg("--tg"));
+        } else if (a == "--layer-split") {
+            layer_split = std::atoll(next_arg("--layer-split"));
+        } else if (a == "--remote-stage") {
+            eopt.remote_stage = next_arg("--remote-stage");
+        } else if (a == "--stage-worker") {
+            stage_worker_port = std::atoi(next_arg("--stage-worker"));
+        } else if (a == "--stage-bind") {
+            stage_bind = next_arg("--stage-bind");
+        } else if (a == "--stage-begin") {
+            stage_begin = std::atoll(next_arg("--stage-begin"));
+        } else if (a == "--stage-plain-tcp") {
+            eopt.allow_plain_tcp = true;
         } else {
             std::fprintf(stderr, "strata-nemotron3: unknown option '%s'\n", a.c_str());
             return 2;
@@ -195,6 +217,28 @@ int main(int argc, char** argv) {
     if (model_file.empty()) {
         print_usage();
         return 2;
+    }
+
+    if (stage_worker_port > 0 && !eopt.remote_stage.empty()) {
+        std::fprintf(stderr, "strata-nemotron3: --stage-worker and --remote-stage exclude each other\n");
+        return 2;
+    }
+    if (stage_worker_port > 0) {
+        if (stage_begin <= 0) {
+            std::fprintf(stderr, "strata-nemotron3: --stage-worker requires --stage-begin K (K > 0)\n");
+            return 2;
+        }
+        eopt.layer_begin = stage_begin;
+        eopt.layer_end = -1;
+        eopt.load_head = false;
+    } else if (!eopt.remote_stage.empty()) {
+        if (layer_split <= 0) {
+            std::fprintf(stderr, "strata-nemotron3: --remote-stage requires --layer-split K (K > 0)\n");
+            return 2;
+        }
+        eopt.layer_begin = 0;
+        eopt.layer_end = layer_split;
+        eopt.load_head = true;
     }
 
     const double t_load0 = now_s();
@@ -210,10 +254,47 @@ int main(int argc, char** argv) {
         return 1;
     }
     const double load_s = now_s() - t_load0;
-    std::fprintf(stderr, "[nemotron3] loaded %s in %.2f s (%s, threads=%d, ctx=%lld, kv=%s, batch=%d)\n",
-                 model.config().model_name.c_str(), load_s, engine.backend_name(), engine.threads(),
-                 (long long) engine.max_context(), eopt.kv_dtype == KvDtype::FP16 ? "fp16" : "fp32",
-                 eopt.prefill_batch);
+    std::fprintf(stderr, "[nemotron3] loaded %s in %.2f s (%s, layers=%lld..%lld, threads=%d, ctx=%lld, kv=%s, batch=%d%s%s)\n",
+                 model.config().model_name.c_str(), load_s, engine.backend_name(),
+                 (long long) engine.layer_begin(), (long long) (engine.layer_end() - 1),
+                 engine.threads(), (long long) engine.max_context(),
+                 eopt.kv_dtype == KvDtype::FP16 ? "fp16" : "fp32", eopt.prefill_batch,
+                 engine.has_remote_stage() ? ", remote=" : "",
+                 engine.has_remote_stage() ? engine.remote_peer_desc().c_str() : "");
+
+    if (stage_worker_port > 0) {
+        RemoteStageHello hello{};
+        hello.n_layers = (int32_t) model.config().n_layers;
+        hello.n_embd = (int32_t) model.config().n_embd;
+        hello.n_vocab = (int32_t) model.config().n_vocab;
+        hello.layer_begin = (int32_t) engine.layer_begin();
+        hello.layer_end = (int32_t) engine.layer_end();
+        hello.max_ctx = engine.max_context();
+        hello.model_hash = engine.model_hash();
+        std::unordered_map<uint64_t, SessionSnapshot> ckpts;
+        RemoteWorkerCallbacks cbs;
+        cbs.on_step = [&](int64_t pos0, int64_t count, float* h_inout, std::string& serr) {
+            return engine.forward_hidden_range(h_inout, pos0, count, serr);
+        };
+        cbs.on_reset = [&]() {
+            engine.reset();
+            ckpts.clear();
+        };
+        cbs.on_save_ckpt = [&](uint64_t id) {
+            auto s = engine.snapshot();
+            if (s.pos < 0) return false;
+            ckpts[id] = std::move(s);
+            return true;
+        };
+        cbs.on_restore_ckpt = [&](uint64_t id) {
+            auto it = ckpts.find(id);
+            if (it == ckpts.end()) return false;
+            return engine.restore(it->second);
+        };
+        int rc = run_remote_stage_worker(stage_bind, stage_worker_port, hello, eopt.allow_plain_tcp, cbs, err);
+        if (rc != 0 && !err.empty()) std::fprintf(stderr, "strata-nemotron3: %s\n", err.c_str());
+        return rc;
+    }
 
     if (serve) {
 #if !defined(_WIN32)
@@ -244,11 +325,22 @@ int main(int argc, char** argv) {
         const double t1 = now_s();
         int32_t tok = engine.sample_next(sp, rng);
         for (int g = 1; g < tg_bench; ++g) {
-            if (!engine.forward_token(tok, true, err)) {
-                std::fprintf(stderr, "strata-nemotron3: bench decode failed: %s\n", err.c_str());
-                return 1;
+            if (sp.temperature <= 0.0f) {
+                if (!engine.forward_token_greedy(tok, tok, err)) {
+                    std::fprintf(stderr, "strata-nemotron3: bench decode failed: %s\n", err.c_str());
+                    return 1;
+                }
+                if (tok < 0) {
+                    std::fprintf(stderr, "strata-nemotron3: bench decode hit non-finite logits\n");
+                    return 1;
+                }
+            } else {
+                if (!engine.forward_token(tok, true, err)) {
+                    std::fprintf(stderr, "strata-nemotron3: bench decode failed: %s\n", err.c_str());
+                    return 1;
+                }
+                tok = engine.sample_next(sp, rng);
             }
-            tok = engine.sample_next(sp, rng);
         }
         const double t_tg = now_s() - t1;
         std::printf("bench: pp=%d %.2f tok/s (%.2f s) | tg=%d %.2f tok/s (%.2f s) | load=%.2f s\n",
@@ -302,14 +394,26 @@ int main(int argc, char** argv) {
     uint64_t rng = sp.seed;
     std::vector<int32_t> generated;
     const double t1 = now_s();
+    int32_t next = gen > 0 ? engine.sample_next(sp, rng) : 0;
     for (int g = 0; g < gen; ++g) {
-        const int32_t next = engine.sample_next(sp, rng);
+        if (next < 0) {
+            std::fprintf(stderr, "strata-nemotron3: decode hit non-finite logits\n");
+            return 1;
+        }
         generated.push_back(next);
         if (is_stop(next)) break;
         if (g + 1 < gen) {
-            if (!engine.forward_token(next, true, err)) {
-                std::fprintf(stderr, "strata-nemotron3: decode failed: %s\n", err.c_str());
-                return 1;
+            if (sp.temperature <= 0.0f) {
+                if (!engine.forward_token_greedy(next, next, err)) {
+                    std::fprintf(stderr, "strata-nemotron3: decode failed: %s\n", err.c_str());
+                    return 1;
+                }
+            } else {
+                if (!engine.forward_token(next, true, err)) {
+                    std::fprintf(stderr, "strata-nemotron3: decode failed: %s\n", err.c_str());
+                    return 1;
+                }
+                next = engine.sample_next(sp, rng);
             }
         }
     }

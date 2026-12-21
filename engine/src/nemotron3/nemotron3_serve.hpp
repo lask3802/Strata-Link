@@ -296,12 +296,22 @@ inline int run_serve_loop(Nemotron3Engine& engine, const ServeOptions& opts) {
         const char* finish = "length";
         const double t1 = now_s();
 
+        const bool use_gpu_greedy = (req.sp.temperature <= 0.0f);
+        int32_t next = 0;
+        bool have_next = false;
+
         while (made < limit) {
-            if (!logits_finite(engine.logits())) {
+            if (!have_next) {
+                if (!logits_finite(engine.logits())) {
+                    finish = "nonfinite";
+                    break;
+                }
+                next = engine.sample_next(req.sp, rng_state);
+            } else if (next < 0) {
                 finish = "nonfinite";
                 break;
             }
-            const int32_t next = engine.sample_next(req.sp, rng_state);
+            have_next = false;
             ++made;
             proto("T %d", (int) next);
             if (is_stop(next)) {
@@ -313,9 +323,17 @@ inline int run_serve_loop(Nemotron3Engine& engine, const ServeOptions& opts) {
                 break;
             }
             if (made >= limit) break;
-            if (!engine.forward_token(next, true, err)) {
-                proto("ERR forward: %s", err.c_str());
-                return 1;
+            if (use_gpu_greedy) {
+                if (!engine.forward_token_greedy(next, next, err)) {
+                    proto("ERR forward: %s", err.c_str());
+                    return 1;
+                }
+                have_next = true;
+            } else {
+                if (!engine.forward_token(next, true, err)) {
+                    proto("ERR forward: %s", err.c_str());
+                    return 1;
+                }
             }
         }
         const double decode_ms = (now_s() - t1) * 1000.0;

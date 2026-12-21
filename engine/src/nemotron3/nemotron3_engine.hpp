@@ -36,10 +36,16 @@ struct EngineOptions {
     bool use_cuda = false;
     int cuda_device = 0;
     int prefill_batch = 16;        ///< micro-batch size for prefill matmul weight reuse
+    int64_t layer_begin = 0;       ///< first layer owned by this process (default 0)
+    int64_t layer_end = -1;        ///< exclusive last layer (-1 = n_layers)
+    bool load_head = true;         ///< false on --stage-worker (skips output head VRAM)
+    std::string remote_stage;      ///< HOST:PORT of remote stage worker (empty = local)
+    bool allow_plain_tcp = false;  ///< opt-in plain TCP when STRATA_STAGE_TLS is unset
 };
 
 struct SessionSnapshot {
     int64_t pos = 0;
+    uint64_t remote_ckpt_id = 0;
     std::vector<int32_t> tokens;
     std::vector<float> conv_state;  ///< [n_mamba][ssm_conv_dim][conv_k - 1]
     std::vector<float> ssm_state;   ///< [n_mamba][ssm_num_heads * ssm_head_dim * ssm_state_size]
@@ -105,8 +111,22 @@ public:
     /// If compute_logits is true, populates logits() of length n_vocab.
     bool forward_token(int32_t token_id, bool compute_logits, std::string& err);
 
+    /// Lossless greedy fast-path: forward a single token and return its argmax token ID directly
+    /// (on CUDA, executes argmax on device and transfers only 4 bytes instead of n_vocab floats).
+    /// Sets out_next = -1 if any logit is non-finite.
+    bool forward_token_greedy(int32_t token_id, int32_t& out_next, std::string& err);
+
     /// Forward a sequence of tokens [ids, ids + count), computing logits only for the final token if compute_logits.
     bool forward_batch(const int32_t* ids, int64_t count, bool compute_logits, std::string& err);
+
+    /// Worker entry point: run owned layers [layer_begin_, layer_end_) on exact FP32 h_inout[count * n_embd] in-place.
+    bool forward_hidden_range(float* h_inout, int64_t pos0, int64_t count, std::string& err);
+
+    int64_t layer_begin() const { return layer_begin_; }
+    int64_t layer_end() const { return layer_end_; }
+    bool has_remote_stage() const { return remote_ != nullptr; }
+    std::string remote_peer_desc() const;
+    uint64_t model_hash() const;
 
     const std::vector<float>& logits() const { return logits_; }
     const std::vector<int32_t>& history() const { return history_; }
@@ -133,8 +153,13 @@ private:
     EngineOptions opt_{};
     int64_t max_ctx_ = 0;
     int64_t pos_ = 0;
+    int64_t layer_begin_ = 0;
+    int64_t layer_end_ = 0;
+    bool load_head_ = true;
     bool cuda_active_ = false;
     void* cuda_ctx_ = nullptr;
+    void* remote_ = nullptr;
+    mutable uint64_t next_remote_ckpt_id_ = 1;
     std::unique_ptr<ThreadPool> pool_;
     std::vector<int32_t> history_;
 

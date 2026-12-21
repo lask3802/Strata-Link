@@ -15,9 +15,11 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import socket
 import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -516,6 +518,108 @@ def test_serve_protocol(exe: str, model: Path, prompt1: List[int], prompt2: List
     assert rc == 0, f"serve exited with {rc}"
 
 
+def test_remote_stage_zero_loss(exe: str, model: Path, work: Path, prompt: List[int]):
+    """Loopback two-process remote stage (--layer-split 3): bit-exact FP32 parity (0.0 diff) & remote RESTORE_CKPT."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+
+    worker = subprocess.Popen(
+        [
+            exe, "--model", str(model), "--ctx", "128", "--threads", "2", "--batch", "4", "--kv", "fp32",
+            "--stage-worker", str(port), "--stage-bind", "127.0.0.1", "--stage-begin", "3", "--stage-plain-tcp",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        # Wait until worker binds the TCP port
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            if worker.poll() is not None:
+                raise AssertionError(f"stage worker exited early: {worker.stderr.read()}")
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    pass
+                break
+            except OSError:
+                time.sleep(0.05)
+
+        for batch in (1, 4):
+            single_dump = work / f"remote_single_b{batch}.bin"
+            remote_dump = work / f"remote_dual_b{batch}.bin"
+            single_gen = run_cli(exe, model, prompt, gen=12, batch=batch, dump_logits=single_dump)
+            res = subprocess.run(
+                [
+                    exe, "--model", str(model), "--ids", ",".join(map(str, prompt)),
+                    "--gen", "12", "--temp", "0", "--ctx", "128", "--threads", "2",
+                    "--batch", str(batch), "--kv", "fp32", "--dump-logits", str(remote_dump),
+                    "--layer-split", "3", "--remote-stage", f"127.0.0.1:{port}", "--stage-plain-tcp",
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            remote_gen = [int(x) for x in res.stdout.strip().split(",") if x.strip()]
+            ls = np.fromfile(single_dump, dtype=np.float32)
+            lr = np.fromfile(remote_dump, dtype=np.float32)
+            max_diff = float(np.max(np.abs(ls - lr)))
+            print(f"[Remote-Stage K=3 batch={batch}] max_abs_diff={max_diff:.3e} gen_match={remote_gen == single_gen}")
+            assert max_diff == 0.0, f"remote-stage drift (batch={batch}): max_abs_diff={max_diff}"
+            assert remote_gen == single_gen, f"remote-stage tokens mismatch: {remote_gen} vs {single_gen}"
+
+        # Remote SAVE_CKPT / RESTORE_CKPT via --serve: Turn 1 len 10 -> ckpt@8; Turn 2 diverge@9 len 10 -> RESUME 8
+        p1 = [1, 5, 19, 42, 7, 3, 100, 12, 64, 9]
+        p2 = [1, 5, 19, 42, 7, 3, 100, 12, 64, 21]
+        cold2 = run_cli(exe, model, p2, gen=8, batch=4)
+        srv = subprocess.Popen(
+            [
+                exe, "--model", str(model), "--serve", "--ctx", "128", "--threads", "2", "--batch", "4", "--kv", "fp32",
+                "--layer-split", "3", "--remote-stage", f"127.0.0.1:{port}", "--stage-plain-tcp",
+            ],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            assert srv.stdout.readline().startswith("INFO ")
+            assert srv.stdout.readline().startswith("READY ")
+
+            def sreq(ids):
+                srv.stdin.write(f"GEN 8 temperature=0 {','.join(map(str, ids))}\n")
+                srv.stdin.flush()
+                resumed, toks = 0, []
+                while True:
+                    ln = srv.stdout.readline().strip()
+                    if ln.startswith("RESUME "):
+                        resumed = int(ln.split()[1])
+                    elif ln.startswith("T "):
+                        toks.append(int(ln.split()[1]))
+                    elif ln.startswith("DONE "):
+                        break
+                    elif ln.startswith("ERR "):
+                        raise AssertionError(ln)
+                return resumed, toks
+
+            r1, _ = sreq(p1)
+            r2, t2 = sreq(p2)
+            srv.stdin.write("QUIT\n")
+            srv.stdin.flush()
+            assert srv.wait(timeout=10) == 0
+            assert r1 == 0 and r2 == 8, f"expected remote RESTORE_CKPT RESUME 8, got r1={r1} r2={r2}"
+            assert t2 == cold2, f"remote RESTORE_CKPT parity mismatch: {t2} vs {cold2}"
+            print("[Remote-Stage RESTORE_CKPT] RESUME 8 matched cold single-node 8/8 tokens.")
+        finally:
+            if srv.poll() is None:
+                srv.kill()
+                srv.wait(timeout=5)
+    finally:
+        worker.terminate()
+        try:
+            worker.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            worker.kill()
+            worker.wait(timeout=5)
+
+
 def test_loader_validation(exe: str, work: Path):
     """Invalid metadata / non-F32 state tensors / RoPE must be rejected at load time."""
     # 1. expert_used_count > expert_count
@@ -647,9 +751,11 @@ def main():
 
     # 3. --serve protocol & RESUME parity & immediate STOP cancel
     test_serve_protocol(args.exe, f32_model, [1, 5, 19, 42, 7], [1, 5, 19, 42, 7, 9, 10], [1, 99, 88, 77, 66])
-    # 4. Loader validation edge cases
+    # 4. Loopback remote-stage bit-exact 0-loss parity & remote RESTORE_CKPT
+    test_remote_stage_zero_loss(args.exe, f32_model, work, prompt)
+    # 5. Loader validation edge cases
     test_loader_validation(args.exe, work)
-    print("[PASS] All Nemotron Cascade 3 parity, serve protocol, and loader validation checks passed.")
+    print("[PASS] All Nemotron Cascade 3 parity, serve protocol, remote-stage, and loader validation checks passed.")
 
 
 if __name__ == "__main__":
