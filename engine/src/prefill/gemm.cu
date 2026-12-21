@@ -1083,6 +1083,104 @@ void bf16_to_f32(const uint16_t* in, float* out, int64_t n, cudaStream_t st) {
     bf16_to_f32_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(in, out, n);
 }
 #endif
+// ---- deterministic cross-arch FP32 GEMM (opt-in via --deterministic / STRATA_PREFILL_EXACT_GEMM=1) -----------------
+// cuBLAS selects architecture-specific Tensor Core / SIMT kernels and reduction orders (e.g. sm_75 has no BF16 Tensor
+// Cores and falls back to SIMT FP32 while sm_86 uses BF16 TC; FP16 TC tile shapes also differ across generations).
+// Under --deterministic (or explicit STRATA_PREFILL_EXACT_GEMM=1), this portable register-blocked FP32 GEMM computes
+// every output element with the exact same sequential k=0..K-1 IEEE-754 fmaf order across every CUDA architecture so
+// single-GPU and heterogeneous cross-machine remote-stage prefill produce bit-identical results.
+bool det_gemm_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PREFILL_EXACT_GEMM");
+        if (v != nullptr && v[0] != '\0') return v[0] != '0';
+        const char* d = std::getenv("STRATA_DETERMINISTIC");
+        return d != nullptr && d[0] != '\0' && d[0] != '0';
+    }();
+    return on;
+}
+template <bool IS_BF16>
+__device__ __forceinline__ float det_load_16(uint16_t u) {
+    if constexpr (IS_BF16) {
+        return __uint_as_float((uint32_t) u << 16);
+    } else {
+        return __half2float(__ushort_as_half(u));
+    }
+}
+template <bool X_BF16, bool W_BF16>
+__global__ void det_gemm_f32_kernel(const uint16_t* __restrict__ X, int64_t ldx,
+                                    const uint16_t* __restrict__ W,
+                                    float* __restrict__ Y, int64_t ldy,
+                                    int64_t T, int64_t N, int64_t K, float beta) {
+    constexpr int BM = 64, BN = 64, BK = 16;
+    __shared__ float sX[BK][BM + 1];
+    __shared__ float sW[BK][BN + 1];
+
+    const int tx = (int) threadIdx.x;
+    const int ty = (int) threadIdx.y;
+    const int tid = ty * 16 + tx;
+    const int k_sub = tid & 15;
+    const int m_base = tid >> 4;
+    const int64_t t0 = (int64_t) blockIdx.y * BM;
+    const int64_t n0 = (int64_t) blockIdx.x * BN;
+
+    float acc[4][4] = {{0.0f, 0.0f, 0.0f, 0.0f},
+                       {0.0f, 0.0f, 0.0f, 0.0f},
+                       {0.0f, 0.0f, 0.0f, 0.0f},
+                       {0.0f, 0.0f, 0.0f, 0.0f}};
+
+    for (int64_t k0 = 0; k0 < K; k0 += BK) {
+        const int64_t kg = k0 + k_sub;
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int m = m_base + s * 16;
+            const int64_t tg = t0 + m;
+            sX[k_sub][m] = (tg < T && kg < K) ? det_load_16<X_BF16>(X[tg * ldx + kg]) : 0.0f;
+            const int64_t ng = n0 + m;
+            sW[k_sub][m] = (ng < N && kg < K) ? det_load_16<W_BF16>(W[ng * K + kg]) : 0.0f;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int kk = 0; kk < BK; ++kk) {
+            float xv[4], wv[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) xv[i] = sX[kk][ty * 4 + i];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) wv[j] = sW[kk][tx * 4 + j];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    acc[i][j] = fmaf(xv[i], wv[j], acc[i][j]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int64_t tg = t0 + ty * 4 + i;
+        if (tg >= T) continue;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int64_t ng = n0 + tx * 4 + j;
+            if (ng >= N) continue;
+            float* dst = Y + tg * ldy + ng;
+            *dst = (beta == 0.0f) ? acc[i][j] : fmaf(beta, *dst, acc[i][j]);
+        }
+    }
+}
+template <bool X_BF16, bool W_BF16>
+void launch_det_gemm(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t ldy,
+                     int64_t T, int64_t N, int64_t K, float beta, cudaStream_t st) {
+    if (T <= 0 || N <= 0) return;
+    if (ldy <= 0) ldy = N;
+    if (ldx <= 0) ldx = K;
+    const dim3 grid((unsigned) ((N + 63) / 64), (unsigned) ((T + 63) / 64));
+    const dim3 block(16, 16);
+    det_gemm_f32_kernel<X_BF16, W_BF16><<<grid, block, 0, st>>>(X, ldx, W, Y, ldy, T, N, K, beta);
+}
+
 // The current device's compute capability as 10 * major + minor, per device (a layer split can mix cards); 0: not
 // known, read as "not an old card" so a failed query keeps the cuBLAS BF16 call.
 int current_cc() {
@@ -1302,6 +1400,7 @@ bool Gemm::bf16_converts_x() const {
 #if defined(__HIPCC__) || defined(STRATA_EXPERIMENTAL_SM60)
     return false;
 #else
+    if (det_gemm_on()) return false;
     return bf16_path() == 1;
 #endif
 }
@@ -1314,6 +1413,13 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
     if (ldx <= K) ldx = 0;
+#if !defined(__HIPCC__)
+    if (det_gemm_on()) {
+        if (x_f16) launch_det_gemm<false, true>(X, ldx ? ldx : K, W, Y, ldy, T, N, K, beta, (cudaStream_t) stream_);
+        else       launch_det_gemm<true,  true>(X, ldx ? ldx : K, W, Y, ldy, T, N, K, beta, (cudaStream_t) stream_);
+        return;
+    }
+#endif
 #ifdef STRATA_USE_HIP
     // #313 (opt-in STRATA_WMMA_GEMM=1; STRATA_WMMA_BF16=0 excludes bf16): RDNA3 / RDNA3.5 WMMA dense GEMM, before
     // hipBLASLt; it returns false for shapes it does not take (and off gfx11) and this falls through
@@ -1445,7 +1551,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         }
     }
 #ifdef STRATA_RTX30_CUDA
-    if ((ldx == 0 || ldx == K) && T >= 64 && N >= 64 && K >= 128) {
+    if (!det_gemm_on() && (ldx == 0 || ldx == K) && T >= 64 && N >= 64 && K >= 128) {
         int a86_dev = 0;
         if (cudaGetDevice(&a86_dev) == cudaSuccess && strata::prefill::ampere_i8::enabled_for_device(a86_dev)) {
             auto* as = static_cast<strata::prefill::ampere_i8::State*>(ampere_i8_state_);
@@ -1485,6 +1591,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 bool Gemm::bf16_mxfp8_prequant(const uint8_t* X_fp8, const uint8_t* X_sf, const uint16_t* W, float* Y,
                                int64_t T, int64_t N, int64_t K, int64_t ldy, float beta) {
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
+    if (det_gemm_on()) return false;
     if (T < 256 || N < 128 || K < 256 || (N & 15) != 0 || (K & 31) != 0 || !strata::prefill::mxfp8::enabled())
         return false;
     auto* ms = static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_);
@@ -1516,6 +1623,14 @@ void Gemm::destroy_f16_handle(void* h) {
 void Gemm::f16_with_handle(void* h, const uint16_t* X, const uint16_t* W, float* Y,
                            int64_t T, int64_t N, int64_t K) {
     if (T <= 0 || N <= 0 || !h) return;
+#if !defined(__HIPCC__)
+    if (det_gemm_on()) {
+        cudaStream_t st = nullptr;
+        (void) cublasGetStream((cublasHandle_t) h, &st);
+        launch_det_gemm<false, false>(X, K, W, Y, N, T, N, K, 0.0f, st);
+        return;
+    }
+#endif
     const float alpha = 1.0f, beta = 0.0f;
     ck(cublasGemmEx((cublasHandle_t) h, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W, CUDA_R_16F,
                     (int) K, X, CUDA_R_16F, (int) K, &beta, Y, CUDA_R_32F, (int) N, CUBLAS_COMPUTE_32F,
@@ -1527,6 +1642,12 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
                float beta) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
+#if !defined(__HIPCC__)
+    if (det_gemm_on()) {
+        launch_det_gemm<false, false>(X, K, W, Y, ldy, T, N, K, beta, (cudaStream_t) stream_);
+        return;
+    }
+#endif
 #if defined(__HIPCC__)
     if (!f16_io_ && r9700_gemm::try_launch<false>(X, K, W, Y, ldy, T, N, K, beta, stream_)) return;
 #endif
@@ -1791,13 +1912,13 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
 #endif
 #if !defined(__HIPCC__)
-    if (ggml_type == 40 && (ldx == 0 || ldx == K) &&
+    if (!det_gemm_on() && ggml_type == 40 && (ldx == 0 || ldx == K) &&
         strata::prefill::dense_fp4_tc::gemm_f16_nvfp4(X, W_blocks, Y, T, N, K, ldy, beta, stream_)) {
         return;
     }
 #endif
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
-    if ((ldx == 0 || ldx == K) && T >= 128 && N >= 128 && K >= 128 && (N & 15) == 0 && (K & 31) == 0 &&
+    if (!det_gemm_on() && (ldx == 0 || ldx == K) && T >= 128 && N >= 128 && K >= 128 && (N & 15) == 0 && (K & 31) == 0 &&
         N * K <= scratch_elems_ && strata::prefill::mxfp8::enabled()) {
         auto* ms = static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_);
         if (ms == nullptr) {
@@ -1832,7 +1953,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             (void) cudaEventRecord((cudaEvent_t) dctx.side_free, (cudaStream_t) stream_);
     }
 #ifdef STRATA_RTX30_CUDA
-    if ((ldx == 0 || ldx == K) && T >= 64 && N >= 64 && K >= 128) {
+    if (!det_gemm_on() && (ldx == 0 || ldx == K) && T >= 64 && N >= 64 && K >= 128) {
         int a86_dev = 0;
         if (cudaGetDevice(&a86_dev) == cudaSuccess && strata::core::rtx30_q4_fast(a86_dev)) {
             // Block-32 Q8_1 dense_i8_tc path with shared Q8_1 activation reuse within the same HC step

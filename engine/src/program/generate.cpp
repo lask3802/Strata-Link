@@ -4372,16 +4372,11 @@ int main(int argc, char** argv) {
 #endif
                 share_note += std::string(", ") + kv[0] + "=" + kv[1];
             }
-            // Heterogeneous remote-stage parity under --deterministic: disable per-SM arch override tables unless
-            // explicitly set (mirrors #6423 mixed-arch multi-GPU rule so e.g. sm_75 and sm_86 run identical kernels).
-            bool has_remote_flag = false;
-            for (int i = 1; i < argc; ++i) {
-                if (std::strcmp(argv[i], "--remote-stage") == 0 || std::strcmp(argv[i], "--stage-worker") == 0) {
-                    has_remote_flag = true;
-                    break;
-                }
-            }
-            if (has_remote_flag) {
+            // Cross-architecture 0-loss parity under --deterministic: disable per-SM arch override tables and clamp
+            // CUDA compute capability >= 7.5 to the portable sm_75 kernel baseline (unless explicitly overridden via
+            // STRATA_EMULATE_CC / STRATA_SM*_PERF), so heterogeneous GPU pairs (e.g. sm_75 + sm_86) and single-GPU
+            // references execute identical kernels in both prefill and decode.
+            {
                 const char* sm_tables[] = {
                     "STRATA_SM60_PERF", "STRATA_SM70_PERF", "STRATA_SM80_PERF", "STRATA_SM86_PERF",
                     "STRATA_SM89_PERF", "STRATA_SM90_PERF", "STRATA_SM120_PERF", "STRATA_SM121_PERF",
@@ -4394,7 +4389,42 @@ int main(int argc, char** argv) {
                     setenv(k, "0", 0);
 #endif
                 }
-                share_note += ", remote-stage arch tables OFF";
+                share_note += ", arch tables OFF";
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+                if (std::getenv("STRATA_EMULATE_CC") == nullptr) {
+                    int n_dev = 0;
+                    if (cudaGetDeviceCount(&n_dev) == cudaSuccess && n_dev > 0) {
+                        int min_cc = 9999, max_cc = 0;
+                        for (int d = 0; d < n_dev; ++d) {
+                            int ma = 0, mi = 0;
+                            if (cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                                cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess) {
+                                const int cc = 10 * ma + mi;
+                                if (cc < min_cc) min_cc = cc;
+                                if (cc > max_cc) max_cc = cc;
+                            }
+                        }
+                        if (min_cc >= 75 && max_cc > 75) {
+#if defined(_WIN32)
+                            _putenv_s("STRATA_EMULATE_CC", "75");
+#else
+                            setenv("STRATA_EMULATE_CC", "75", 0);
+#endif
+                            share_note += ", STRATA_EMULATE_CC=75 (cross-arch parity)";
+                        }
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+#endif
+                if (std::getenv("STRATA_PREFILL_EXACT_GEMM") == nullptr) {
+#if defined(_WIN32)
+                    _putenv_s("STRATA_PREFILL_EXACT_GEMM", "1");
+#else
+                    setenv("STRATA_PREFILL_EXACT_GEMM", "1", 0);
+#endif
+                    share_note += ", STRATA_PREFILL_EXACT_GEMM=1";
+                }
             }
             std::fprintf(stderr, "strata: deterministic mode ON (--deterministic / STRATA_DETERMINISTIC=1): every missed expert is computed on the GPU "
                                  "(--pcie-frac 1 unless you give one) and %s, so the same prompt and settings give the same answer on every run. "
