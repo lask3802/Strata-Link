@@ -20518,7 +20518,8 @@ int main(int argc, char** argv) {
         moe_in.pcie_explicit      = pcie_given;
         moe_in.explicit_pcie_frac = o.pcie_frac;
         moe_in.deterministic      = g_deterministic;
-        moe_in.pcie_capable       = srcp != nullptr && (g.n_layers <= 0 || srcp->pcie_layer(0));
+        moe_in.pcie_capable       = srcp != nullptr &&
+            strata::core::owned_layers_pcie_capable(own_lo, own_end, [&](int64_t l) { return srcp->pcie_layer(l); });
         moe_in.user_device_hits   = user_device_hits_env && (::strata::program::RuntimeConfig::value("STRATA_VERIFY_DEVICE_HITS") != nullptr &&
                                     std::atoi(::strata::program::RuntimeConfig::value("STRATA_VERIFY_DEVICE_HITS")) != 0);
         moe_in.auto_device_hits   = auto_device_hits_env;
@@ -32685,7 +32686,8 @@ int main(int argc, char** argv) {
             }();
             static double itl_rate = 0.0;   // tok/s of full pieces read with ITL cap enabled (EWMA, half weight)
             // Disable busy piece/borrow capping only when concurrent read is actually active (requires --no-prefill-borrow).
-            const bool itl_eligible = itl_target_ms > 0.0 && o.batch > 0 && !piped && stages.empty() &&
+            const bool itl_eligible = itl_target_ms > 0.0 && o.batch > 0 && !piped &&
+                                      !strata::program::has_pipelined_stages(!stages.empty(), remote_main) &&
                                       !o.prefill_head_alias && !(conc1 && o.no_prefill_borrow && ss.shared_kv == nullptr);
             auto itl_cap_chunk = [&](int64_t chunk) -> int64_t {
                 if (!itl_eligible || !batch_on()) return chunk;
@@ -33882,8 +33884,10 @@ int main(int argc, char** argv) {
                 const bool pr_on = piped && pr_piece > 0;
                 auto piece_now = [&]() -> int64_t {
                     return pr_on ? strata::program::piped_read_piece(pr_piece, C)
-                                 : strata::program::batch_read_piece(o.batch > 0, piped, !stages.empty(), batch_on(), C,
-                                                                     yield_chunks);
+                                 : strata::program::batch_read_piece(
+                                       o.batch > 0, piped,
+                                       strata::program::has_pipelined_stages(!stages.empty(), remote_main),
+                                       batch_on(), C, yield_chunks);
                 };
                 // the slots decode through the pipeline for budget_ms, drained before the next read
                 auto piped_decode = [&](double budget_ms, std::string& err) -> bool {
@@ -39742,7 +39746,9 @@ int main(int argc, char** argv) {
             cli_in.pcie_explicit      = pcie_given;
             cli_in.explicit_pcie_frac = o.pcie_frac;
             cli_in.deterministic      = g_deterministic;
-            cli_in.pcie_capable       = srcp != nullptr && (g.n_layers <= 0 || srcp->pcie_layer(0));
+            const int64_t cli_end = own_hi < 0 ? g.n_layers : own_hi;
+            cli_in.pcie_capable       = srcp != nullptr &&
+                strata::core::owned_layers_pcie_capable(own_lo, cli_end, [&](int64_t l) { return srcp->pcie_layer(l); });
             cli_in.user_device_hits   = user_device_hits_env && (::strata::program::RuntimeConfig::value("STRATA_VERIFY_DEVICE_HITS") != nullptr &&
                                         std::atoi(::strata::program::RuntimeConfig::value("STRATA_VERIFY_DEVICE_HITS")) != 0);
             cli_in.auto_device_hits   = auto_device_hits_env;

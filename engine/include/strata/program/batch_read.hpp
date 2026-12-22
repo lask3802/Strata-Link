@@ -10,6 +10,11 @@
 
 namespace strata::program {
 
+/// True when a prompt read spans multiple pipelined stages (local --layer-split stages or a --remote-stage worker).
+inline bool has_pipelined_stages(bool local_stages, bool remote_stage) {
+    return local_stages || remote_stage;
+}
+
 /// Tokens of the next piece of a --batch prompt read, or 0 for "the whole rest in one run".
 ///   beside_slots: some slot is decoding (its windows run between the pieces)
 ///   layer_split / piped: the read goes through a layer split's stages / the pipelined groups

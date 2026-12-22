@@ -41,6 +41,18 @@ CpuExpertsConfig parse_cpu_experts_env(const char* env) noexcept;
 /// (meaning keep ExpertPool's native default untouched), or max_auto_workers when capping applies.
 int default_auto_cpu_miss_workers(int detected_workers, int max_auto_workers = 16) noexcept;
 
+/// Returns true when any owned layer in [own_lo, own_end) is PCIe-DMA-capable (or when own_lo >= own_end).
+/// On remote-stage workers (--stage-begin > 0), layer 0 is not loaded/pinned locally; checking layer 0 alone
+/// falsely reports pcie_capable=false and forces pcie_frac=0.00 (100% CPU misses, calibration disabled).
+template <typename PcieLayerFn>
+inline bool owned_layers_pcie_capable(int64_t own_lo, int64_t own_end, PcieLayerFn&& pcie_layer) noexcept {
+    if (own_lo >= own_end) return true;
+    for (int64_t l = own_lo; l < own_end; ++l) {
+        if (pcie_layer(l)) return true;
+    }
+    return false;
+}
+
 /// Thresholds governing universal dynamic CPU-miss activation and online calibration.
 struct CpuMoePolicyThresholds {
     double cpu_on_pool_frac = 0.99;   ///< Dormant when pool_frac >= this; active whenever any spill occurs
