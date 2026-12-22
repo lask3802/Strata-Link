@@ -174,6 +174,10 @@ inline constexpr uint32_t kStageCapReturnR = 1u << 28;
 /// Bit 27 (kStageCapBatch): parallel batch inference (--batch N) across remote-stage (BatchRun / BatchCommit /
 /// SlotCopy / SlotZero / ParkSave with slot).  `StageHello::batch_slots` carries N; older peers ignore bit 27.
 inline constexpr uint32_t kStageCapBatch = 1u << 27;
+/// Bit 26 (kStageCapSessionSlot): worker supports StageMsg::SessionPut with h.c = slot + 1 (batch slot source) and
+/// enforces per-connection slot_ready tracking. Main MUST NOT send SessionPut(slot >= 0) unless peer advertises it,
+/// preventing mixed-version builds from silently persisting the worker's live session instead of the requested slot.
+inline constexpr uint32_t kStageCapSessionSlot = 1u << 26;
 /// The 128-bit token of a session file's worker half (SessionPut / SessionGet): all zeros is no token.
 using StageToken = std::array<uint64_t, 2>;
 /// the row_formats bits for a K/V element type as --kv names it (fp16, int8, q4_0, k8v4, fp8); 0 for another name
@@ -309,6 +313,8 @@ public:
     StageRows rows() const { return rows_; }
     /// true when both hellos agreed on kStageCapReturnR (RunOk carries hc * n_embd floats/row instead of handoff_floats)
     bool return_r() const { return return_r_; }
+    /// true when the worker advertised kStageCapSessionSlot (safe to send SessionPut with slot >= 0)
+    bool session_slot() const { return session_slot_; }
     /// After connect: the worker's certificate (its name and fingerprint), the TLS version and cipher.
     std::string tls_peer() const { return tls_ != nullptr ? tls_->peer() : std::string(); }
 
@@ -331,6 +337,7 @@ private:
     std::string peer_;
     StageRows rows_ = StageRows::F32;
     bool return_r_ = false;
+    bool session_slot_ = false;
     std::shared_ptr<TlsCredentials> cred_;
     std::unique_ptr<TlsSession> tls_;     ///< the connection's (both threads': it locks inside)
     std::vector<char> tls_tx_, tls_rx_;   ///< records going out (send_mu_), bytes coming in (recv_mu_)
@@ -439,6 +446,20 @@ struct StageBuffers {
     int64_t handoff_floats = 0; ///< floats per verify row
     int64_t pf_row_floats = 0;  ///< floats per prompt row (D)
 };
+
+/// Pad a main process's BatchCommit `keep[0..n_slots)` to the worker's `worker_slots` (zeroing unused trailing
+/// slots when `n_slots < worker_slots`). Shared by the worker handler and unit tests.
+inline bool stage_batch_commit_pad(const int* keep, int n_slots, int worker_slots, std::vector<int>& out,
+                                   std::string& err) {
+    if (keep == nullptr || n_slots < 1 || worker_slots < 1 || n_slots > worker_slots) {
+        err = "stage worker: batch commit slot count out of range (" + std::to_string(n_slots) + " vs " +
+              std::to_string(worker_slots) + ")";
+        return false;
+    }
+    out.assign((size_t) worker_slots, 0);
+    for (int i = 0; i < n_slots; ++i) out[(size_t) i] = keep[i];
+    return true;
+}
 
 /// A worker's position table (`cells` x (t, h, w)) from a Positions message: cells [0, cells_in) from `table`, the
 /// rest continuing from the last one sent, as the main process's own table continues past its prompt; `table` nullptr:

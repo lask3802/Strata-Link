@@ -213,7 +213,9 @@ process at a time; when the main process goes away it waits for the next one. Th
 
 Then start the server as usual. `--layer-split K --split-device 0` keeps the head on this card and sends layers K
 onward to the worker. Keep the split in `"args"` (the config's `"layer_split"` key is for cards in one PC);
-`--conversation-cache-mib` may stay: a remote main process turns conversation parking off and says so in one line.
+without `--prompt-cache`, a remote main process turns conversation parking off by default and says so in one line
+(when `--prompt-cache` and `--conversation-cache-mib` are passed, parked conversations are kept on both PCs unless the
+worker disables parking).
 The main process connects once, at start, and stops if the worker is not listening. The log then says:
 
 ```
@@ -249,15 +251,21 @@ Both features are opt-in and leave the default solo `--remote-stage` path unchan
   (or `"parallel": N` in the main config, with the worker's `--batch` at least as large; single-worker remote stage,
   not relay or `--pipeline-windows`). Each side allocates `N` batch slot sessions for its own layer range, copies
   admitted prompts between the live session and slot sessions in lockstep (`SlotCopy`), runs batched verify windows
-  over the active slots (`BatchRun` / `BatchCommit`), and parks idle slot states when overwritten.
+  over the active slots (`BatchRun` / `BatchCommit`), and parks idle slot states when overwritten (except when `--mtp`
+  is enabled alongside `--batch`: `--batch-mtp` stays off on remote-stage, so idle batch slots without full per-slot
+  draft K/V skip overwrite-parking while the live conversation still persists). Manual `SAVE` / `LOAD` session
+  commands remain refused while `--batch` is active; automatic SSD spill persistence works alongside `--batch`.
 - **Persistent KV cache across restarts (`--conversation-spill-persist`)**: start the worker with
   `--stage-session-dir DIR --stage-session-keep K` (and `--stage-park-mib` > 0) and the main process with
   `--prompt-cache`, `--conversation-cache-mib`, and `--conversation-spill-persist` (plus optional
-  `--conversation-spill-dir`, `--conversation-spill-mib`, `--conversation-spill-idle-s`). On eviction, idle, or
-  graceful stop, the main process persists the worker's half into `--stage-session-dir` under a 128-bit token
-  (`SessionPut` / `ParkSessionPut`) and stores the main half with that token in the spill folder. After a restart of
-  either or both machines, matching prompts restore both halves automatically (`SessionGet`) and fall back cleanly to
-  reading from token 0 if the worker's half was pruned.
+  `--conversation-spill-dir`, `--conversation-spill-mib`, `--conversation-spill-idle-s`). Passing only
+  `--conversation-spill-mib > 0` (without `--conversation-spill-persist`) enables a per-process SSD spill tier on RAM
+  pressure that is removed on exit; `--conversation-spill-persist` keeps spilled entries across restarts in a
+  fingerprint-bound folder. On eviction, idle, or graceful stop, the main process persists the worker's half into
+  `--stage-session-dir` under a 128-bit token (`SessionPut` / `ParkSessionPut`) and stores the main half with that
+  token in the spill folder. Direct batch-slot `SessionPut` requires the worker to advertise `kStageCapSessionSlot`.
+  After a restart of either or both machines, matching prompts restore both halves automatically (`SessionGet`) and
+  fall back cleanly to reading from token 0 if the worker's half was pruned.
 
 ## More than two PCs (relay workers)
 
@@ -654,10 +662,14 @@ ones).
   - **Conversation parking (`--conversation-cache-mib N`)**: parked conversations are kept on both sides when the
     worker allows parking (`--stage-park-mib` not `0`, non-relay, single-GPU worker;
     [remote-stage/PARKING.md](remote-stage/PARKING.md)).
-  - **Session files and persistent SSD KV cache (`--stage-session-dir` on the worker, plus `--conversation-spill-persist`
-    or `--conversation-spill-mib > 0` on the main process)**: the worker persists its half of session files and spilled
-    conversations under a 128-bit token bound to the model, split range, negotiated wire row format (`fp32` / `bf16`),
-    determinism, and `STRATA_ROUTE_TAIL_SKIP` rank ([remote-stage/SESSIONS.md](remote-stage/SESSIONS.md)).
+  - **Session files and SSD KV spill (`--stage-session-dir` on the worker)**:
+    - Passing `--conversation-spill-mib > 0` alone enables a per-process SSD spill tier on RAM pressure (cleaned on
+      exit).
+    - Passing `--conversation-spill-persist` keeps spilled conversations across restarts in a folder bound to the
+      model, split range, negotiated wire row format (`fp32` / `bf16`), determinism, and `STRATA_ROUTE_TAIL_SKIP` rank
+      ([remote-stage/SESSIONS.md](remote-stage/SESSIONS.md)).
+    - Direct batch-slot persistence uses `kStageCapSessionSlot` (mixed-version workers without it are skipped rather
+      than falling back to the live session). Manual `SAVE` / `LOAD` commands remain refused when `--batch` is active.
 - **Turned off without an error** (the log says so): default prompt cache / parking / SSD spill when not opted into,
   mid-prompt checkpoints, `--batch-mtp`, `--kv-grow`, pin by need (`STRATA_PIN_BY_NEED=1`: the prefix pinning stays),
   and `--adapt-async 1` on a worker (it runs the blocking adaptive tier between its windows) and in the expert arena's

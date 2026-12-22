@@ -1007,4 +1007,53 @@ private:
     std::thread th_;   // (last: it starts once the rest exists)
 };
 
+/// Remote-stage config-fingerprint switches shared by `generate.cpp` (both remote_main and stage_worker) and tests.
+/// Appending these ONLY for remote-stage keeps solo non-remote config fingerprints byte-identical.
+inline void remote_session_config_append(SessionConfig& c, bool is_main, int64_t own_lo, int64_t own_hi,
+                                         bool deterministic, int64_t tail_skip, int64_t remote_rows) {
+    c.switches.push_back({"remote_stage", is_main ? 1 : 2});
+    c.switches.push_back({"stage_own_lo", own_lo});
+    c.switches.push_back({"stage_own_hi", own_hi});
+    c.switches.push_back({"deterministic", deterministic ? 1 : 0});
+    c.switches.push_back({"tail_skip", tail_skip});
+    c.switches.push_back({"remote_rows", remote_rows});
+}
+
+/// Trim a remote-stage SavedConversation's checkpoints to the single checkpoint persisted in the worker half
+/// (`keep_ckpt_tokens`), preventing in-RAM recovery from `BackgroundWriter` from mismatching the worker's file.
+inline void remote_trim_checkpoints_to(SavedConversation& img, int64_t keep_ckpt_tokens) {
+    if (keep_ckpt_tokens > 0) {
+        std::vector<ConversationCheckpoint> kept;
+        for (auto& ck : img.checkpoints) {
+            if ((int64_t) ck.ids.size() == keep_ckpt_tokens) {
+                kept.push_back(std::move(ck));
+                break;
+            }
+        }
+        img.checkpoints = std::move(kept);
+    } else {
+        img.checkpoints.clear();
+    }
+}
+
+/// Aliasing-safe reuse of an already-persisted worker token on a SavedConversation (e.g. an entry returned to RAM
+/// after an aborted SSD restore). Safe even when `&tok_out == &img.remote_token` or
+/// `&ckpt_tokens_out == &img.remote_ckpt_tokens`.
+inline bool remote_reuse_persisted_token(const SavedConversation& img, SessionToken& tok_out,
+                                         int64_t& ckpt_tokens_out) {
+    const SessionToken existing_tok = img.remote_token;
+    const int64_t existing_ckpt = img.remote_ckpt_tokens;
+    if (session_token_zero(existing_tok)) return false;
+    tok_out = existing_tok;
+    ckpt_tokens_out = existing_ckpt >= 0
+        ? existing_ckpt
+        : (img.checkpoints.empty() ? 0 : (int64_t) img.checkpoints[0].ids.size());
+    return true;
+}
+
+/// Outcome of attempting to park/persist one idle batch slot during idle/stop persistence.
+/// Distinguishes direct-to-SSD writes (`SpilledToDisk`, so `spill_persist_one` reports progress to the outer loop)
+/// from RAM parking (`ParkedInRam`, so `spill_persist_one` falls through to persist the newly parked RAM entry).
+enum class IdleSlotParkOutcome : int { None = 0, ParkedInRam = 1, SpilledToDisk = 2 };
+
 }  // namespace strata::core

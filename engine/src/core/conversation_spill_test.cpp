@@ -535,17 +535,16 @@ int main() {
                   "take_serial with worker_token_out recovers token and single checkpoint");
             sp2.close();
         }
-        // Wire row format (fp32 vs bf16) and split/numeric settings bound into config_fp: switching bf16 -> fp32 must miss
+        // Wire row format (fp32 vs bf16) and split/numeric settings bound via shared remote_session_config_append
         {
             SessionConfig cfg_bf16;
             cfg_bf16.engine_version = "0.1.89-link.1";
             cfg_bf16.backend = "cuda";
             cfg_bf16.kv = "fp16";
             cfg_bf16.max_context = 65536;
-            cfg_bf16.switches = {{"remote_stage", 1}, {"stage_own_lo", 0}, {"stage_own_hi", 16},
-                                 {"deterministic", 0}, {"tail_skip", 7}, {"remote_rows", 1}};
             SessionConfig cfg_fp32 = cfg_bf16;
-            cfg_fp32.switches.back().second = 0;   // remote_rows: bf16(1) -> fp32(0)
+            remote_session_config_append(cfg_bf16, /*is_main=*/true, 0, 16, /*deterministic=*/false, 7, /*bf16=*/1);
+            remote_session_config_append(cfg_fp32, /*is_main=*/true, 0, 16, /*deterministic=*/false, 7, /*fp32=*/0);
             const uint64_t fp_bf16 = session_config_fingerprint(cfg_bf16);
             const uint64_t fp_fp32 = session_config_fingerprint(cfg_fp32);
             check(fp_bf16 != fp_fp32, "remote-stage bf16 vs fp32 produce distinct config fingerprints");
@@ -585,7 +584,7 @@ int main() {
             }
             fs::remove_all(wroot, ec);
         }
-        // Multi-checkpoint (128/256) background-writer trimming: kept checkpoint matches remote_ckpt_tokens=256
+        // Multi-checkpoint (128/256) background-writer trimming + aliasing-safe token reuse (returned-to-RAM eviction)
         {
             SavedConversation mc;
             mc.cvec = false;
@@ -602,11 +601,14 @@ int main() {
             mc.checkpoints = {c128, c256};
             mc.remote_token = want_tok;
             mc.remote_ckpt_tokens = 256;
-            // Trim as evict_sink does before pushing to BackgroundWriter
-            std::vector<ConversationCheckpoint> kept;
-            for (auto& ck : mc.checkpoints)
-                if ((int64_t) ck.ids.size() == mc.remote_ckpt_tokens) { kept.push_back(std::move(ck)); break; }
-            mc.checkpoints = std::move(kept);
+            // Aliasing-safe reuse when tok_out/ckpt_tokens_out alias mc.remote_token/mc.remote_ckpt_tokens
+            check(remote_reuse_persisted_token(mc, mc.remote_token, mc.remote_ckpt_tokens) &&
+                      mc.remote_token == want_tok && mc.remote_ckpt_tokens == 256,
+                  "aliased remote_reuse_persisted_token preserves token and 256-token checkpoint length");
+            // Trim via shared production helper
+            remote_trim_checkpoints_to(mc, mc.remote_ckpt_tokens);
+            check(mc.checkpoints.size() == 1 && mc.checkpoints[0].ids.size() == 256,
+                  "remote_trim_checkpoints_to retains only the 256-token checkpoint");
             const fs::path mroot = root / "remote-multi-ckpt";
             fs::remove_all(mroot, ec);
             ConversationSpill sp_m;
@@ -621,6 +623,29 @@ int main() {
                   "multi-checkpoint 128/256 restore recovers exact 256-token checkpoint (not 128)");
             sp_m.close();
             fs::remove_all(mroot, ec);
+        }
+        // Two idle batch slots spilling directly to SSD (disk_only): outer loop sees progress for BOTH slots
+        {
+            std::vector<int> slot_written = {0, 0};
+            int direct_writes = 0;
+            auto park_idle = [&]() -> IdleSlotParkOutcome {
+                for (size_t b = 0; b < slot_written.size(); ++b) {
+                    if (slot_written[b]) continue;
+                    slot_written[b] = 1;
+                    ++direct_writes;
+                    return IdleSlotParkOutcome::SpilledToDisk;
+                }
+                return IdleSlotParkOutcome::None;
+            };
+            auto persist_one = [&]() -> bool {
+                const auto sr = park_idle();
+                if (sr == IdleSlotParkOutcome::SpilledToDisk) return true;
+                return false;   // RAM cache empty
+            };
+            int outer_progress = 0;
+            while (persist_one()) ++outer_progress;
+            check(direct_writes == 2 && outer_progress == 2,
+                  "two direct-to-SSD idle batch slots both report progress to outer persist loop");
         }
         fs::remove_all(rroot, ec);
     }

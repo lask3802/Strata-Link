@@ -837,6 +837,7 @@ void StageClient::close() {
     fd_ = -1;
     broken_ = false;
     return_r_ = false;
+    session_slot_ = false;
     tls_.reset();
 }
 
@@ -976,6 +977,7 @@ bool StageClient::connect(const std::string& host_port, const StageHello& mine, 
     rows_ = stage_rows_agreed(mine.row_formats, peer.row_formats);
     return_r_ = ((mine.row_formats & peer.row_formats) & kStageCapReturnR) != 0 &&
                 mine.hc > 0 && mine.n_embd > 0 && (int64_t) mine.hc * (int64_t) mine.n_embd <= mine.handoff_floats;
+    session_slot_ = (peer.row_formats & kStageCapSessionSlot) != 0;
     return true;
 }
 
@@ -1381,6 +1383,10 @@ bool StageClient::session_put(int64_t ckpt_id, int64_t L, const StageToken& toke
                               bool& missing, std::string& err, int wait_s, int slot) {
     bytes = 0;
     missing = false;
+    if (slot >= 0 && !session_slot_) {
+        err = "remote stage: worker does not advertise kStageCapSessionSlot (refusing batch-slot SessionPut)";
+        return false;
+    }
     const int64_t c = slot >= 0 ? (int64_t) slot + 1 : 0;
     if (session_call_(StageMsg::SessionPut, StageMsg::SessionPutOk, ckpt_id, L, token, Lc, {}, bytes, err, wait_s, c))
         return true;
