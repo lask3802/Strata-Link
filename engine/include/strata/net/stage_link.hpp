@@ -290,11 +290,12 @@ public:
                           int64_t& bytes, bool& missing, std::string& err, int wait_s = 0);
     /// Session files (a worker whose hello lists kStageCapSession): the worker writes its half of the session at L
     /// (and its checkpoint part `ckpt_id`, saved at Lc; 0: none) to its disk under `token`; `bytes`: what it wrote.
+    /// `slot >= 0` saves from batch slot `slot` instead of the live main session (kStageCapBatch).
     /// An error from the worker leaves its session and stores as they were; `missing` (with false): the worker does
     /// not hold checkpoint part `ckpt_id` (the caller may save again without a checkpoint).  `wait_s` > 0: the reply
     /// may take that long (else STRATA_REMOTE_TIMEOUT_S, as every reply); the link counts as lost after it.
     bool session_put(int64_t ckpt_id, int64_t L, const StageToken& token, int64_t Lc, int64_t& bytes, bool& missing,
-                     std::string& err, int wait_s = 0);
+                     std::string& err, int wait_s = 0, int slot = -1);
     /// The worker reads its half under `token` back (the whole file checked before it writes anything): its session
     /// at L, the checkpoint at Lc kept under `ckpt_id` (0: none), its stores pruned to `keep`.  `missing` (with
     /// false): it has no such half or the half failed its check - nothing changed there.  Any other error: the
@@ -417,6 +418,8 @@ struct StageHandlers {
                        std::string& err)> slot_copy;
     std::function<bool(int slot, std::string& err)> slot_zero;
     std::function<int(int slot, int64_t id, int64_t L, const std::vector<int64_t>& keep, std::string& err)> park_save_slot;
+    std::function<bool(int slot, int64_t ckpt_id, int64_t L, const StageToken& token, int64_t Lc, int64_t& bytes,
+                       std::string& err)> session_put_slot;
     std::function<bool(int64_t park_id, int64_t ckpt_id, int64_t L, const StageToken& token, int64_t Lc,
                        int64_t& bytes, std::string& err)> park_session_put;
     std::function<void()> disconnected;   ///< the main process went away (the session is stale)

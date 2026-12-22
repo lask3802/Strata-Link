@@ -7243,8 +7243,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         cudaGraphExec_t run_exec = has_active_tree()
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
-        if (remote_run_batch_ && !remote_run_batch_(rows, S, tokens, pos, err)) return false;
-    const cudaError_t le = cudaGraphLaunch(run_exec, cs_);
+        const cudaError_t le = cudaGraphLaunch(run_exec, cs_);
 #endif
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         graph_launched = true;

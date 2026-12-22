@@ -1378,10 +1378,11 @@ bool StageClient::park_session_put(int64_t park_id, int64_t ckpt_id, int64_t L, 
 }
 
 bool StageClient::session_put(int64_t ckpt_id, int64_t L, const StageToken& token, int64_t Lc, int64_t& bytes,
-                              bool& missing, std::string& err, int wait_s) {
+                              bool& missing, std::string& err, int wait_s, int slot) {
     bytes = 0;
     missing = false;
-    if (session_call_(StageMsg::SessionPut, StageMsg::SessionPutOk, ckpt_id, L, token, Lc, {}, bytes, err, wait_s))
+    const int64_t c = slot >= 0 ? (int64_t) slot + 1 : 0;
+    if (session_call_(StageMsg::SessionPut, StageMsg::SessionPutOk, ckpt_id, L, token, Lc, {}, bytes, err, wait_s, c))
         return true;
     missing = connected() && err.rfind(std::string("remote stage (worker): ") + kStageCkptMissing, 0) == 0;
     return false;
@@ -1898,10 +1899,26 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
         // a failed one-way message, reported on the next reply: pending_err a Commit's (a Reset drops it: it was the
         // request before), pos_err the position table's (the request the next Reset starts: it is reported there; a
         // later table replaces it, as the main process sent no Reset for a request it refused)
-        std::string err, pending_err, pos_err;
+        std::string err, pending_err, batch_err, pos_err;
+        std::vector<bool> slot_ready;
         // both pending errors, cleared: what the next Run or Prefill answers instead
         auto take_pending = [&]() {
             std::string e = pending_err.empty() ? pos_err : pos_err.empty() ? pending_err : pending_err + "; " + pos_err;
+            pending_err.clear();
+            pos_err.clear();
+            return e;
+        };
+        auto take_batch_pending = [&]() {
+            std::string e;
+            auto add = [&](const std::string& s) {
+                if (s.empty()) return;
+                if (!e.empty()) e += "; ";
+                e += s;
+            };
+            add(batch_err);
+            add(pending_err);
+            add(pos_err);
+            batch_err.clear();
             pending_err.clear();
             pos_err.clear();
             return e;
@@ -2080,7 +2097,8 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                     continue;
                 }
                 if (type == StageMsg::BatchCommit) {
-                    if (pending_err.empty()) pending_err = in.bad;
+                    if (batch_err.empty()) batch_err = in.bad;
+                    std::fill(slot_ready.begin(), slot_ready.end(), false);
                     continue;
                 }
                 if (!reply_error(in.bad)) break;
@@ -2111,6 +2129,8 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                 if (!replies_out() || !send_msg(link, r, &mine, sizeof mine, nullptr, 0, err)) keep = false;
                 greeted = true;
                 greeted_mine = mine;
+                slot_ready.assign((size_t) std::max<int32_t>(0, mine.batch_slots), false);
+                batch_err.clear();
                 const bool return_r_on = ((in.hello.row_formats & mine.row_formats) & kStageCapReturnR) != 0 &&
                                          mine.hc > 0 && mine.n_embd > 0 &&
                                          (int64_t) mine.hc * (int64_t) mine.n_embd <= buf.handoff_floats;
@@ -2335,7 +2355,12 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                 int stored = -1;
                 if (!replies_out()) { keep = false; break; }
                 const int park_slot = in.h.c > 0 ? (int) (in.h.c - 1) : -1;
-                if (!pending_err.empty() || !pos_err.empty()) {
+                if (park_slot >= 0 && !batch_err.empty()) {
+                    const std::string kept_pos = pos_err;
+                    e = take_batch_pending();
+                    pos_err = kept_pos;
+                }
+                else if (!pending_err.empty() || !pos_err.empty()) {
                     const std::string kept_pos = pos_err;
                     e = take_pending();
                     pos_err = kept_pos;
@@ -2346,6 +2371,8 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                 else if (in.h.b < 1) e = "an empty parked conversation";
                 else if (park_slot >= 0) {
                     if (!h.park_save_slot) e = "this worker does not park batch slots";
+                    else if ((size_t) park_slot >= slot_ready.size() || !slot_ready[(size_t) park_slot])
+                        e = "batch slot " + std::to_string(park_slot) + " is not initialized";
                     else stored = h.park_save_slot(park_slot, in.h.a, in.h.b, in.keep, e);
                 }
                 else if (!h.park_save) e = "this worker keeps no parked conversations";
@@ -2396,13 +2423,21 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                 bool ok = false;
                 int64_t bytes = 0;
                 if (!replies_out()) { keep = false; break; }
-                if (!pending_err.empty() || !pos_err.empty()) {
+                const int put_slot = in.h.c > 0 ? (int) (in.h.c - 1) : -1;
+                if (put_slot >= 0 && !batch_err.empty()) {
+                    const std::string kept_b = batch_err, kept = pending_err, kept_pos = pos_err;
+                    e = take_batch_pending();
+                    batch_err = kept_b;
+                    pending_err = kept;
+                    pos_err = kept_pos;
+                }
+                else if (!pending_err.empty() || !pos_err.empty()) {
                     const std::string kept = pending_err, kept_pos = pos_err;
                     e = take_pending();
                     pending_err = kept;
                     pos_err = kept_pos;
                 }
-                else if (in.h.b != pos)
+                else if (put_slot < 0 && in.h.b != pos)
                     e = "a session file at " + std::to_string(in.h.b) + ", the worker's session is at " +
                         std::to_string(pos);
                 else if (in.h.b < 1) e = "an empty session";
@@ -2410,6 +2445,12 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                 else if (in.lc < 0 || in.lc > in.h.b || (in.lc == 0) != (in.h.a == 0))
                     e = "a session file's checkpoint at " + std::to_string(in.lc) + " (part " +
                         std::to_string(in.h.a) + ") of " + std::to_string(in.h.b) + " tokens";
+                else if (put_slot >= 0) {
+                    if (!h.session_put_slot) e = "this worker keeps no batch slot session files";
+                    else if ((size_t) put_slot >= slot_ready.size() || !slot_ready[(size_t) put_slot])
+                        e = "batch slot " + std::to_string(put_slot) + " is not initialized";
+                    else ok = h.session_put_slot(put_slot, in.h.a, in.h.b, in.token, in.lc, bytes, e);
+                }
                 else if (!h.session_put) e = "this worker keeps no session files";
                 else ok = h.session_put(in.h.a, in.h.b, in.token, in.lc, bytes, e);
                 if (!ok) { keep = reply_error(e.empty() ? std::string("the session file was not written") : e); break; }
@@ -2458,12 +2499,21 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                 stats.ms_decode += in.decode_ms;
                 std::string e;
                 bool ok = false;
-                if (!pending_err.empty() || !pos_err.empty()) { e = take_pending(); ok = false; }
+                if (!batch_err.empty() || !pending_err.empty() || !pos_err.empty()) { e = take_batch_pending(); ok = false; }
                 else if (!h.batch_run) { e = "this worker was started without --batch"; ok = false; }
                 else {
                     std::vector<int> rows_i((size_t) S);
-                    for (int t = 0; t < S; ++t) rows_i[(size_t) t] = (int) in.slot_rows[(size_t) t];
-                    ok = h.batch_run(rows_i.data(), S, in.tok32.data(), in.tok64.data(), e);
+                    bool slots_ok = true;
+                    for (int t = 0; t < S; ++t) {
+                        const int r = (int) in.slot_rows[(size_t) t];
+                        if (r < 0 || (size_t) r >= slot_ready.size() || !slot_ready[(size_t) r]) {
+                            e = "batch slot " + std::to_string(r) + " is not initialized";
+                            slots_ok = false;
+                            break;
+                        }
+                        rows_i[(size_t) t] = r;
+                    }
+                    if (slots_ok) ok = h.batch_run(rows_i.data(), S, in.tok32.data(), in.tok64.data(), e);
                 }
                 release();
                 if (!ok) { keep = reply_error(e); break; }
@@ -2488,12 +2538,17 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
             }
             case StageMsg::BatchCommit: {
                 std::string e;
-                if (pending_err.empty()) {
-                    if (!h.batch_commit) pending_err = "this worker was started without --batch";
-                    else {
+                if (batch_err.empty()) {
+                    if (!h.batch_commit) {
+                        batch_err = "this worker was started without --batch";
+                        std::fill(slot_ready.begin(), slot_ready.end(), false);
+                    } else {
                         std::vector<int> keep_i(in.slot_rows.size());
                         for (size_t i = 0; i < in.slot_rows.size(); ++i) keep_i[i] = (int) in.slot_rows[i];
-                        if (!h.batch_commit(keep_i.data(), (int) keep_i.size(), e)) pending_err = e;
+                        if (!h.batch_commit(keep_i.data(), (int) keep_i.size(), e)) {
+                            batch_err = e.empty() ? std::string("batch commit failed") : e;
+                            std::fill(slot_ready.begin(), slot_ready.end(), false);
+                        }
                     }
                 }
                 ++stats.commits;
@@ -2507,9 +2562,9 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                 const int slot = (int) in.h.a;
                 const int64_t upto = in.h.b;
                 if (to_slot) {
-                    if (!pending_err.empty() || !pos_err.empty()) {
+                    if (!batch_err.empty() || !pending_err.empty() || !pos_err.empty()) {
                         const std::string kept_pos = pos_err;
-                        e = take_pending();
+                        e = take_batch_pending();
                         pos_err = kept_pos;
                         keep = reply_error(e);
                         break;
@@ -2520,6 +2575,12 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                         break;
                     }
                 } else {
+                    if (!batch_err.empty()) {
+                        e = batch_err;
+                        batch_err.clear();
+                        keep = reply_error(e);
+                        break;
+                    }
                     if (!pending_err.empty()) {
                         std::fprintf(stderr, "strata stage worker: a commit failed before a slot restore: %s\n",
                                      pending_err.c_str());
@@ -2531,17 +2592,26 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
                         keep = reply_error(e);
                         break;
                     }
+                    if (slot < 0 || (size_t) slot >= slot_ready.size() || !slot_ready[(size_t) slot]) {
+                        keep = reply_error("batch slot " + std::to_string(slot) + " is not initialized");
+                        break;
+                    }
                 }
                 if (!h.slot_copy) {
                     keep = reply_error("this worker was started without --batch");
                     break;
                 }
+                if (to_slot && slot >= 0 && (size_t) slot < slot_ready.size()) slot_ready[(size_t) slot] = false;
                 if (!h.slot_copy(to_slot, slot, upto, ckpt_id, in.keep, e)) {
                     if (!to_slot && e.rfind(kStageCkptMissing, 0) != 0) pos = -1;
                     keep = reply_error(e.empty() ? std::string("slot copy failed") : e);
                     break;
                 }
-                if (!to_slot) pos = upto;
+                if (to_slot) {
+                    if (slot >= 0 && (size_t) slot < slot_ready.size()) slot_ready[(size_t) slot] = true;
+                } else {
+                    pos = upto;
+                }
                 StageHeader r;
                 r.type = (uint32_t) StageMsg::SlotCopyOk;
                 if (!send_msg(link, r, nullptr, 0, nullptr, 0, err)) keep = false;
@@ -2550,11 +2620,13 @@ int serve_stage(const std::string& bind_addr, int port, std::shared_ptr<TlsCrede
             case StageMsg::SlotZero: {
                 std::string e;
                 if (!replies_out()) { keep = false; break; }
+                const int slot = (int) in.h.a;
                 if (!h.slot_zero) {
                     keep = reply_error("this worker was started without --batch");
                     break;
                 }
-                if (!h.slot_zero((int) in.h.a, e)) {
+                if (slot >= 0 && (size_t) slot < slot_ready.size()) slot_ready[(size_t) slot] = false;
+                if (!h.slot_zero(slot, e)) {
                     keep = reply_error(e.empty() ? std::string("slot zero failed") : e);
                     break;
                 }

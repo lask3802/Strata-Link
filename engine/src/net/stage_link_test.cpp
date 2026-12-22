@@ -2958,16 +2958,19 @@ int main(int argc, char** argv) {
             };
             std::vector<int> got_rows, got_commit;
             std::vector<int64_t> got_pos;
-            int slot_copy_calls = 0, slot_zero_calls = 0, park_slot_got = -1;
+            int slot_copy_calls = 0, slot_zero_calls = 0, park_slot_got = -1, session_put_slot_got = -1;
             int64_t park_session_park = 0, park_session_ckpt = 0, park_session_lc = 0;
             StageToken park_session_tok{};
+            bool fail_next_batch_commit = false;
+            constexpr int kWorkerSlots = 3;
             StageHandlers bhs{};
             bhs.hello = [&](const StageHello& theirs, StageHello& m, std::string& e) {
-                if (theirs.batch_slots > 2) {
+                if (theirs.batch_slots > kWorkerSlots) {
                     e = "too many batch slots";
                     return false;
                 }
-                m = b_hello(2, kStageRowsAll | kStageCapReturnR | kStageCapBatch | kStageCapPark | kStageCapSession);
+                m = b_hello(kWorkerSlots,
+                            kStageRowsAll | kStageCapReturnR | kStageCapBatch | kStageCapPark | kStageCapSession);
                 return true;
             };
             bhs.run = [&](int, const int32_t*, int64_t, std::string&) { return true; };
@@ -2987,8 +2990,18 @@ int main(int argc, char** argv) {
                 }
                 return true;
             };
-            bhs.batch_commit = [&](const int* keep, int n_slots, std::string&) {
-                got_commit.assign(keep, keep + n_slots);
+            bhs.batch_commit = [&](const int* keep, int n_slots, std::string& e) {
+                if (fail_next_batch_commit) {
+                    fail_next_batch_commit = false;
+                    e = "injected batch commit failure";
+                    return false;
+                }
+                if (n_slots < 1 || n_slots > kWorkerSlots) {
+                    e = "batch commit slot count out of range";
+                    return false;
+                }
+                got_commit.assign(kWorkerSlots, 0);
+                for (int i = 0; i < n_slots; ++i) got_commit[(size_t) i] = keep[i];
                 return true;
             };
             bhs.slot_copy = [&](bool to_slot, int slot, int64_t upto, int64_t ckpt_id, const std::vector<int64_t>&,
@@ -2998,16 +3011,22 @@ int main(int argc, char** argv) {
                     e = std::string(kStageCkptMissing) + "999";
                     return false;
                 }
-                return slot >= 0 && slot < 2 && upto >= 0;
+                return slot >= 0 && slot < kWorkerSlots && upto >= 0;
             };
             bhs.slot_zero = [&](int slot, std::string&) {
                 ++slot_zero_calls;
-                return slot >= 0 && slot < 2;
+                return slot >= 0 && slot < kWorkerSlots;
             };
             bhs.park_save = [&](int64_t, int64_t, const std::vector<int64_t>&, std::string&) { return 1; };
             bhs.park_save_slot = [&](int slot, int64_t, int64_t, const std::vector<int64_t>&, std::string&) {
                 park_slot_got = slot;
                 return 1;
+            };
+            bhs.session_put_slot = [&](int slot, int64_t, int64_t L, const StageToken&, int64_t, int64_t& bytes,
+                                       std::string&) {
+                session_put_slot_got = slot;
+                bytes = L * 512;
+                return true;
             };
             bhs.park_session_put = [&](int64_t park_id, int64_t ckpt_id, int64_t L, const StageToken& tok, int64_t Lc,
                                        int64_t& bytes, std::string&) {
@@ -3029,16 +3048,36 @@ int main(int argc, char** argv) {
                 std::string err;
                 check(!bad.connect(wkb.where, b_hello(4, kStageRowsAll | kStageCapBatch), peer, err) &&
                           contains(err, "too many batch slots"),
-                      "21 batch_slots > worker slots refused in hello");
+                      "21 batch_slots > worker slots (4 > 3) refused in hello");
                 bad.close();
             }
             {
                 Client cl;
                 StageHello peer;
                 std::string err;
-                const uint32_t caps = kStageRowsAll | kStageCapReturnR | kStageCapBatch | kStageCapPark;
-                check(cl.connect(wkb.where, b_hello(2, caps), peer, err) && cl.return_r(),
-                      "21 batch worker connect with kStageCapBatch + kStageCapReturnR");
+                const uint32_t caps = kStageRowsAll | kStageCapReturnR | kStageCapBatch | kStageCapPark | kStageCapSession;
+                // Main requests 2 slots against a 3-slot worker (2 <= 3 must succeed and pad batch_commit)
+                check(cl.connect(wkb.where, b_hello(2, caps), peer, err) && cl.return_r() && peer.batch_slots == 3,
+                      "21 batch worker connect (main 2 <= worker 3) with kStageCapBatch + kStageCapReturnR");
+                // Before slot_copy(to_slot=true), uninitialized batch slots must be rejected
+                {
+                    const int r0[1] = {0};
+                    const int32_t t0[1] = {5};
+                    const int64_t p0[1] = {0};
+                    std::vector<float> bi((size_t) kBD, 1.0f), bo((size_t) kBPfD, 0.0f);
+                    bool miss = false, st = false;
+                    int64_t wb = 0;
+                    const StageToken tok0 = {1, 2};
+                    check(!cl.batch_run(r0, 1, t0, p0, bi.data(), bi.size(), bo.data(), bo.size(), err) &&
+                              contains(err, "not initialized"),
+                          "21 batch_run rejects uninitialized slot before slot_copy");
+                    check(!cl.slot_copy(false, 0, 0, 0, {}, miss, err) && contains(err, "not initialized"),
+                          "21 slot_copy(from_slot) rejects uninitialized slot");
+                    check(!cl.park_save(1, 4, {1}, st, err, 0) && contains(err, "not initialized"),
+                          "21 park_save(slot=0) rejects uninitialized slot");
+                    check(!cl.session_put(0, 4, tok0, 0, wb, miss, err, 0, 0) && contains(err, "not initialized"),
+                          "21 session_put(slot=0) rejects uninitialized slot");
+                }
                 // prefill 4 tokens so worker pos == 4, then copy main -> slot 0 and slot 1
                 std::vector<int64_t> ptok(4, 1);
                 std::vector<float> pin((size_t) (4 * kBPfD), 0.5f), pout((size_t) (4 * kBPfD), 0.0f);
@@ -3062,15 +3101,21 @@ int main(int argc, char** argv) {
                 const float w1 = f32_from_bf16(bf16_from_f32(2.0f + 0.0f + 22.0f + 7.0f));
                 check(bout[0] == w0 && bout[(size_t) kBPfD] == w1, "21 batch_run ReturnR BF16 output matches");
                 const int keep_b[2] = {1, 1};
-                check(cl.batch_commit(keep_b, 2, err), "21 batch_commit succeeds");
+                check(cl.batch_commit(keep_b, 2, err), "21 batch_commit(2) succeeds against 3-slot worker");
                 // park from batch slot 1
                 bool stored = false;
                 check(cl.park_save(42, 8, {42}, stored, err, 1) && stored && park_slot_got == 1,
                       "21 park_save(slot=1) invokes park_save_slot(1)");
-                check(got_commit == std::vector<int>({1, 1}), "21 batch_commit arrived before park_save");
+                check(got_commit == std::vector<int>({1, 1, 0}),
+                      "21 batch_commit(2) zero-padded slot 2 on 3-slot worker before park_save");
+                // direct batch-slot session_put reads slot 1 (never live main session)
+                const StageToken slot_tok = {0xaaaa111122223333ull, 0xbbbb444455556666ull};
+                int64_t wbytes = 0;
+                check(cl.session_put(0, 8, slot_tok, 0, wbytes, missing, err, 0, 1) && wbytes == 4096 &&
+                          session_put_slot_got == 1,
+                      "21 session_put(slot=1) invokes session_put_slot(1) directly");
                 // persist parked conversation 42 to disk via ParkSessionPut
                 const StageToken tok = {0x123456789abcdef0ull, 0xfedcba9876543210ull};
-                int64_t wbytes = 0;
                 check(cl.park_session_put(42, 7, 8, tok, 4, wbytes, missing, err) && wbytes == 8192 &&
                           park_session_park == 42 && park_session_ckpt == 7 && park_session_lc == 4 &&
                           park_session_tok == tok,
@@ -3078,10 +3123,26 @@ int main(int argc, char** argv) {
                 // slot_copy slot -> main missing checkpoint returns missing=true
                 check(!cl.slot_copy(false, 0, 4, 999, {}, missing, err) && missing,
                       "21 slot_copy missing checkpoint reports missing=true");
-                // slot_copy slot -> main and slot_zero
+                // slot_copy slot -> main and slot_zero; after slot_zero(1), slot 1 is uninitialized again
                 check(cl.slot_copy(false, 0, 4, 0, {}, missing, err) && cl.slot_zero(1, err) &&
                           slot_copy_calls == 4 && slot_zero_calls == 1,
                       "21 slot_copy slot -> main and slot_zero succeed");
+                check(!cl.slot_copy(false, 1, 4, 0, {}, missing, err) && contains(err, "not initialized"),
+                      "21 slot_copy(from_slot) rejects slot 1 after slot_zero(1)");
+                // Failing batch_commit must NOT be swallowed by slot_copy(from_slot) and invalidates slot readiness
+                fail_next_batch_commit = true;
+                check(cl.batch_commit(keep_b, 2, err), "21 failing batch_commit queued one-way");
+                check(!cl.slot_copy(false, 0, 4, 0, {}, missing, err) && contains(err, "injected batch commit failure"),
+                      "21 slot_copy(from_slot) reports failed batch_commit instead of swallowing it");
+                check(!cl.batch_run(rows, 1, toks, pos_b, bin.data(), (size_t) kBD, bout.data(), (size_t) kBPfD, err) &&
+                          contains(err, "not initialized"),
+                      "21 failed batch_commit invalidated slot_ready");
+                cl.close();
+                // Reconnect must reset slot_ready so active slots cannot silently run on uninitialized worker slots
+                check(cl.connect(wkb.where, b_hello(2, caps), peer, err), "21 reconnect succeeds");
+                check(!cl.batch_run(rows, 1, toks, pos_b, bin.data(), (size_t) kBD, bout.data(), (size_t) kBPfD, err) &&
+                          contains(err, "not initialized"),
+                      "21 reconnect resets slot_ready (batch_run rejected without fresh slot_copy)");
                 cl.close();
             }
             wkb.stop();

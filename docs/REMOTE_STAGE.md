@@ -639,19 +639,29 @@ ones).
 
 - **Refused at start** on a build without TLS (`-DSTRATA_STAGE_TLS=OFF`: the Windows AMD engine,
   `terminal/tools/hip/build_windows.bat`): every remote stage, as the main PC or as a worker ("this build has no TLS").
-- **Refused at start** with a remote stage: `--batch`, `--peer-device`, `--control-vector` (and the speed
-  projection, which is one), `--expert-cache-remote`, `--prefill-head-alias`, and `--pipeline-windows` on a worker
+- **Refused at start** with a remote stage: `--peer-device`, `--control-vector` (and the speed
+  projection, which is one), `--expert-cache-remote`, `--prefill-head-alias`, `--batch` on a relay worker
+  (`--stage-end` / `--stage-next`), and `--pipeline-windows` on a worker
   (the main process takes it, see [Overlapping the decode windows](#overlapping-the-decode-windows---pipeline-windows-2)).
   So are a Qwen3.6-35B-A3B file (its own engine path, one GPU) and the Metal build.
-- **Turned off without an error** (the log says so): the prompt cache, conversation
-  parking (`--conversation-cache-mib`) and mid-prompt checkpoints (each PC holds only its layers' state, so every
-  prompt is read from token 0), `--kv-grow`, pin by need (`STRATA_PIN_BY_NEED=1`: the prefix pinning stays), and
-  `--adapt-async 1` on a worker (it runs the blocking adaptive tier between its windows) and in the expert arena's
-  mode on the main PC (0.1.44's copy-in tier: off until it is measured with a remote stage). With `--prompt-cache N`
-  given on the main process, conversation checkpoints at the prompt's turn boundaries come back: the worker keeps its
-  layers' part of each ([remote-stage/CHECKPOINTS.md](remote-stage/CHECKPOINTS.md): later turns of a 16K-token chat
-  get their first token in 0.32-0.44 s instead of 14.2-15.1 s on an RTX 3080 + RTX 2080 Ti, engine 0.1.43).
-  Mid-prompt checkpoints and parking stay off, and session files are refused.
+- **Opt-in remote-stage features** (off by default, so the solo remote-stage path is unchanged):
+  - **Parallel batch inference (`--batch N`)**: supported on a non-relay main + worker pair when the worker is started
+    with at least `N` batch slots (`--batch N` or larger; main may request fewer slots than the worker has). Plain
+    parallel batching is used: `--batch-mtp` and DFlash2 per-slot drafting stay off on remote-stage (and when `--mtp`
+    is enabled alongside `--batch`, idle batch slots without full per-slot draft K/V are not parked before overwrite).
+  - **Conversation checkpoints (`--prompt-cache N`)**: turn-boundary checkpoints are kept on both sides
+    ([remote-stage/CHECKPOINTS.md](remote-stage/CHECKPOINTS.md)).
+  - **Conversation parking (`--conversation-cache-mib N`)**: parked conversations are kept on both sides when the
+    worker allows parking (`--stage-park-mib` not `0`, non-relay, single-GPU worker;
+    [remote-stage/PARKING.md](remote-stage/PARKING.md)).
+  - **Session files and persistent SSD KV cache (`--stage-session-dir` on the worker, plus `--conversation-spill-persist`
+    or `--conversation-spill-mib > 0` on the main process)**: the worker persists its half of session files and spilled
+    conversations under a 128-bit token bound to the model, split range, negotiated wire row format (`fp32` / `bf16`),
+    determinism, and `STRATA_ROUTE_TAIL_SKIP` rank ([remote-stage/SESSIONS.md](remote-stage/SESSIONS.md)).
+- **Turned off without an error** (the log says so): default prompt cache / parking / SSD spill when not opted into,
+  mid-prompt checkpoints, `--batch-mtp`, `--kv-grow`, pin by need (`STRATA_PIN_BY_NEED=1`: the prefix pinning stays),
+  and `--adapt-async 1` on a worker (it runs the blocking adaptive tier between its windows) and in the expert arena's
+  mode on the main PC (0.1.44's copy-in tier: off until it is measured with a remote stage).
 - **Not checked** with a remote stage: `STRATA_PREFILL_HELP`, `--adapt-async 1` on the main PC in the resident RAM
   mode, `--resident-experts`,
   `--mmap-experts` / `--resident-budget-gib` (the mapped expert source gets no layer range; it maps the whole pack),

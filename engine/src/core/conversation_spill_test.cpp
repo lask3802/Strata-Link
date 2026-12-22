@@ -535,6 +535,93 @@ int main() {
                   "take_serial with worker_token_out recovers token and single checkpoint");
             sp2.close();
         }
+        // Wire row format (fp32 vs bf16) and split/numeric settings bound into config_fp: switching bf16 -> fp32 must miss
+        {
+            SessionConfig cfg_bf16;
+            cfg_bf16.engine_version = "0.1.89-link.1";
+            cfg_bf16.backend = "cuda";
+            cfg_bf16.kv = "fp16";
+            cfg_bf16.max_context = 65536;
+            cfg_bf16.switches = {{"remote_stage", 1}, {"stage_own_lo", 0}, {"stage_own_hi", 16},
+                                 {"deterministic", 0}, {"tail_skip", 7}, {"remote_rows", 1}};
+            SessionConfig cfg_fp32 = cfg_bf16;
+            cfg_fp32.switches.back().second = 0;   // remote_rows: bf16(1) -> fp32(0)
+            const uint64_t fp_bf16 = session_config_fingerprint(cfg_bf16);
+            const uint64_t fp_fp32 = session_config_fingerprint(cfg_fp32);
+            check(fp_bf16 != fp_fp32, "remote-stage bf16 vs fp32 produce distinct config fingerprints");
+            const SessionFileIdentity id_bf16{77, fp_bf16};
+            const SessionFileIdentity id_fp32{77, fp_fp32};
+            const fs::path wroot = root / "remote-wire-fp";
+            fs::remove_all(wroot, ec);
+            {
+                ConversationSpill sp_w;
+                uint64_t ser = 0;
+                check(sp_w.open(wroot, uint64_t(64) << 20, err, nullptr, &id_bf16) &&
+                          sp_w.put(img, id_bf16, err, &ser, &want_tok, 4) && ser != 0,
+                      "persist under bf16 config fingerprint");
+                sp_w.close();
+            }
+            {
+                ConversationSpill sp_same;
+                size_t adopted = 0;
+                check(sp_same.open(wroot, uint64_t(64) << 20, err, nullptr, &id_bf16, &adopted) && adopted == 1,
+                      "same bf16 config fingerprint adopts persisted conversation");
+                sp_same.close();
+            }
+            {
+                ConversationSpill sp_diff;
+                size_t adopted = 99;
+                check(sp_diff.open(wroot, uint64_t(64) << 20, err, nullptr, &id_fp32, &adopted) &&
+                          adopted == 0 && sp_diff.size() == 0,
+                      "switching bf16 -> fp32 config fingerprint refuses to adopt old bf16 spill files");
+                sp_diff.close();
+            }
+            {
+                ConversationSpill sp_recheck;
+                size_t adopted = 99;
+                check(sp_recheck.open(wroot, uint64_t(64) << 20, err, nullptr, &id_bf16, &adopted) && adopted == 0,
+                      "stale bf16 spill files were purged when fp32 opened the folder");
+                sp_recheck.close();
+            }
+            fs::remove_all(wroot, ec);
+        }
+        // Multi-checkpoint (128/256) background-writer trimming: kept checkpoint matches remote_ckpt_tokens=256
+        {
+            SavedConversation mc;
+            mc.cvec = false;
+            mc.live.ids.resize(300);
+            for (int i = 0; i < 300; ++i) mc.live.ids[(size_t) i] = i + 1;
+            mc.live.gdn.assign(64, 9);
+            ConversationCheckpoint c128, c256;
+            c128.ids.assign(mc.live.ids.begin(), mc.live.ids.begin() + 128);
+            c128.gdn.assign(64, 3);
+            c128.remote_id = 11;
+            c256.ids.assign(mc.live.ids.begin(), mc.live.ids.begin() + 256);
+            c256.gdn.assign(64, 4);
+            c256.remote_id = 12;
+            mc.checkpoints = {c128, c256};
+            mc.remote_token = want_tok;
+            mc.remote_ckpt_tokens = 256;
+            // Trim as evict_sink does before pushing to BackgroundWriter
+            std::vector<ConversationCheckpoint> kept;
+            for (auto& ck : mc.checkpoints)
+                if ((int64_t) ck.ids.size() == mc.remote_ckpt_tokens) { kept.push_back(std::move(ck)); break; }
+            mc.checkpoints = std::move(kept);
+            const fs::path mroot = root / "remote-multi-ckpt";
+            fs::remove_all(mroot, ec);
+            ConversationSpill sp_m;
+            uint64_t mser = 0;
+            check(sp_m.open(mroot, uint64_t(64) << 20, err, nullptr, &rid) &&
+                      sp_m.put(mc, rid, err, &mser, &want_tok, 256) && mser != 0,
+                  "multi-checkpoint 128/256 spill persists only 256-token checkpoint");
+            SavedConversation mback;
+            SessionToken mtok{};
+            check(sp_m.take_serial(mser, rid, {}, mback, err, nullptr, &mtok) && mtok == want_tok &&
+                      mback.checkpoints.size() == 1 && mback.checkpoints[0].ids.size() == 256,
+                  "multi-checkpoint 128/256 restore recovers exact 256-token checkpoint (not 128)");
+            sp_m.close();
+            fs::remove_all(mroot, ec);
+        }
         fs::remove_all(rroot, ec);
     }
     fs::remove_all(root, ec);
