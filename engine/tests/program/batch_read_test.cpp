@@ -9,6 +9,7 @@ using strata::program::batch_read_piece;
 using strata::program::busy_piece_cap;
 using strata::program::concurrent_read_off;
 using strata::program::ConcurrentReadSetup;
+using strata::program::has_pipelined_stages;
 using strata::program::piped_decode_budget_ms;
 using strata::program::piped_read_lead_in;
 using strata::program::piped_read_piece;
@@ -28,6 +29,13 @@ int main() {
     // layer split, nobody decoding: pieces of 8 chunks - the BYIELD of a shorter request can be taken (it was one run)
     CHECK(batch_read_piece(true, false, true, false, 2048, 8) == 8 * 2048);
     CHECK(batch_read_piece(true, false, true, false, 1024, 4) == 4096);
+    // remote-stage split (--remote-stage with empty local stages): pipelines across yield_chunks when idle, 1 chunk beside decoding slots
+    CHECK(!has_pipelined_stages(false, false));
+    CHECK(has_pipelined_stages(true, false));
+    CHECK(has_pipelined_stages(false, true));
+    CHECK(has_pipelined_stages(true, true));
+    CHECK(batch_read_piece(true, false, has_pipelined_stages(false, true), false, 8192, 8) == 8 * 8192);
+    CHECK(batch_read_piece(true, false, has_pipelined_stages(false, true), true, 8192, 8) == 8192);
     // STRATA_BATCH_YIELD_CHUNKS=0 keeps the old single run
     CHECK(batch_read_piece(true, false, true, false, 2048, 0) == 0);
     // a degenerate chunk never gives a zero piece

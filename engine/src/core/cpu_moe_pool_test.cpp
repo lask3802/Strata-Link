@@ -207,6 +207,95 @@ int main() {
         CHECK(pool.current_pcie_frac() >= 0.10 && pool.current_pcie_frac() <= 0.20);
     }
 
+    // 10. Remote-stage worker (--stage-begin 16..40): layer 0 is not pinned locally, owned layers 16..39 are.
+    {
+        auto worker_pcie_layer = [](int64_t l) { return l >= 16 && l < 40; };
+        CHECK(!worker_pcie_layer(0));
+        CHECK(owned_layers_pcie_capable(16, 40, worker_pcie_layer));
+        CHECK(!owned_layers_pcie_capable(0, 16, worker_pcie_layer));
+
+        // Empty and reversed ranges return true without invoking the predicate.
+        int empty_calls = 0;
+        CHECK(owned_layers_pcie_capable(0, 0, [&](int64_t) { ++empty_calls; return false; }));
+        CHECK(owned_layers_pcie_capable(16, 16, [&](int64_t) { ++empty_calls; return false; }));
+        CHECK(owned_layers_pcie_capable(40, 16, [&](int64_t) { ++empty_calls; return false; }));
+        CHECK(empty_calls == 0);
+
+        // First owned layer false, last owned layer true: must scan through own_end - 1 and stay inside [own_lo, own_end).
+        int last_only_calls = 0;
+        CHECK(owned_layers_pcie_capable(16, 40, [&](int64_t l) {
+            CHECK(l >= 16 && l < 40);
+            ++last_only_calls;
+            return l == 39;
+        }));
+        CHECK(last_only_calls == 24);
+        CHECK(stage_pcie_capable(/*stage_worker=*/true, /*n_layers=*/40, 16, 40,
+                                 [](int64_t l) { return l == 39; }));
+
+        // Only out-of-range layers pinned (15 and 40): worker owns [16, 40), so must return false.
+        int oor_calls = 0;
+        CHECK(!stage_pcie_capable(/*stage_worker=*/true, /*n_layers=*/48, 16, 40, [&](int64_t l) {
+            CHECK(l >= 16 && l < 40);
+            ++oor_calls;
+            return l == 15 || l == 40;
+        }));
+        CHECK(oor_calls == 24);
+
+        CpuMoeActivationInput in;
+        in.pool_frac = 0.294;   // RTX 3080 remote worker (1805 / 6144 slots)
+        in.link_gbs = 13.0;
+        in.cpu_workers = 12;
+        in.batch_slots = 2;
+        in.pcie_capable = stage_pcie_capable(/*stage_worker=*/true, /*n_layers=*/40, 16, 40, worker_pcie_layer);
+        auto p = plan_cpu_moe_activation(in);
+        CHECK(!p.dormant);
+        CHECK(p.cpu_miss_enabled);
+        CHECK(p.self_calibrate);
+        CHECK(p.initial_pcie_frac > 0.0);
+
+        // STRATA_CPU_EXPERTS=0 on the same remote worker must select GPU PCIe DMA (1.0), not unpinned fallback (0.0)
+        in.cfg = parse_cpu_experts_env("0");
+        auto p_off = plan_cpu_moe_activation(in);
+        CHECK(!p_off.cpu_miss_enabled);
+        CHECK(near(p_off.initial_pcie_frac, 1.0));
+    }
+
+    // 11. Single-GPU regression: non-worker serve keeps the original layer-0 check even if later layers are pinned.
+    {
+        int calls = 0;
+        auto later_only = [&](int64_t l) {
+            ++calls;
+            return l >= 1;   // layer 0 unpinned (e.g. partial Q4S host pinning), layer 1..39 pinned
+        };
+        CHECK(!stage_pcie_capable(/*stage_worker=*/false, /*n_layers=*/40, 0, 40, later_only));
+        CHECK(calls == 1);
+
+        // Single-GPU default policy stays unchanged (initial_pcie_frac == 0.0, self_calibrate == false).
+        CpuMoeActivationInput single;
+        single.pool_frac = 0.50;
+        single.link_gbs = 13.0;
+        single.cpu_workers = 12;
+        single.pcie_capable = stage_pcie_capable(/*stage_worker=*/false, /*n_layers=*/40, 0, 40, later_only);
+        auto p_single = plan_cpu_moe_activation(single);
+        CHECK(!p_single.dormant);
+        CHECK(p_single.cpu_miss_enabled);
+        CHECK(!p_single.self_calibrate);
+        CHECK(near(p_single.initial_pcie_frac, 0.0));
+
+        // When layer 0 IS pinned, single-GPU serve remains PCIe-capable as before.
+        single.pcie_capable = stage_pcie_capable(/*stage_worker=*/false, /*n_layers=*/40, 0, 40,
+                                                 [](int64_t l) { return l == 0; });
+        auto p_l0 = plan_cpu_moe_activation(single);
+        CHECK(p_l0.self_calibrate);
+        CHECK(p_l0.initial_pcie_frac > 0.0);
+
+        // n_layers <= 0 returns true without touching the predicate (preserves original `g.n_layers <= 0 || ...`).
+        int zero_calls = 0;
+        CHECK(stage_pcie_capable(/*stage_worker=*/false, /*n_layers=*/0, 0, 0,
+                                 [&](int64_t) { ++zero_calls; return false; }));
+        CHECK(zero_calls == 0);
+    }
+
     if (fails == 0) std::printf("cpu_moe_pool_test: ok\n");
     return fails == 0 ? 0 : 1;
 }

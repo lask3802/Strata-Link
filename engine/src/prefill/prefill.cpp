@@ -9,6 +9,7 @@
 #include "../backends/cuda/startup.hpp"
 #endif
 #include "strata/prefill/prefill.hpp"
+#include "strata/prefill/remote_recv_chain.hpp"
 #include "strata/prefill/pp_pool_tracker.hpp"
 #include "strata/prefill/residency.hpp"
 #include "strata/execution/runtime_policy.hpp"
@@ -10635,18 +10636,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     continue;
                 }
                 // its reply on the receiving thread, after the previous chunk's (the replies come in order)
-                auto prev = std::make_shared<std::future<bool>>(std::move(next_run_));
                 const int dev = m.device;
-                next_run_ = std::async(std::launch::async, [this, prev, T, p0, skip, dev] {
-                    if (prev->valid() && !prev->get()) {
-                        // an earlier chunk failed: still take this chunk's reply off the link, so the next
-                        // request's reset does not read it
+                next_run_ = launch_remote_recv_step(
+                    next_run_, recv_err_,
+                    [this, T, skip] {
                         std::string ignored;
                         (void) remote_recv(impl_->rx_host, T, skip, ignored);
-                        return false;
-                    }
-                    return remote_tail(T, p0, skip, dev, recv_err_);
-                });
+                    },
+                    [this, T, p0, skip, dev](std::string& e) { return remote_tail(T, p0, skip, dev, e); });
                 hand_buf_ ^= 1;
                 continue;
             }
