@@ -252,18 +252,24 @@ class Qwen4TemplateTests(unittest.TestCase):
                 "messages": [{"role": "user", "content": "hi"}],
                 "chat_template_kwargs": {"enable_thinking": True, "preserve_thinking": True},
             })
-            self.assertEqual(kw1, {"enable_thinking": True, "preserve_thinking": True})
-            # Key order must not drop preserve_thinking
+            self.assertEqual(kw1, {"enable_thinking": True, "preserve_thinking": True, "preserve_reasoning": True})
+            # Key order must not drop preserve_thinking; both aliases stay synced
             _, _, kw1_rev = frontend.openai_to_messages({
                 "messages": [{"role": "user", "content": "hi"}],
                 "chat_template_kwargs": {"preserve_thinking": False, "enable_thinking": True},
             })
-            self.assertEqual(kw1_rev, {"enable_thinking": True, "preserve_thinking": False})
+            self.assertEqual(kw1_rev, {"enable_thinking": True, "preserve_thinking": False, "preserve_reasoning": False})
             _, _, kw2 = frontend.openai_to_messages({
                 "messages": [{"role": "user", "content": "hi"}],
                 "chat_template_kwargs": {"preserve_thinking": True, "enable_thinking": False},
             })
-            self.assertEqual(kw2, {"enable_thinking": False, "preserve_thinking": True})
+            self.assertEqual(kw2, {"enable_thinking": False, "preserve_thinking": True, "preserve_reasoning": True})
+            # Explicit preserve_reasoning syncs both aliases and takes precedence over preserve_thinking
+            _, _, kw2_pr = frontend.openai_to_messages({
+                "messages": [{"role": "user", "content": "hi"}],
+                "chat_template_kwargs": {"preserve_thinking": True, "preserve_reasoning": False},
+            })
+            self.assertEqual(kw2_pr, {"preserve_thinking": False, "preserve_reasoning": False})
             # enable_thinking: true must NOT clobber explicit reasoning_effort
             _, _, kw3 = frontend.openai_to_messages({
                 "messages": [{"role": "user", "content": "hi"}],
@@ -275,7 +281,7 @@ class Qwen4TemplateTests(unittest.TestCase):
                 "messages": [{"role": "user", "content": "hi"}],
                 "chat_template_kwargs": {"enable_thinking": True, "reasoning_effort": "low", "preserve_thinking": False},
             })
-            self.assertEqual(kw4, {"reasoning_effort": "low", "preserve_thinking": False})
+            self.assertEqual(kw4, {"reasoning_effort": "low", "preserve_thinking": False, "preserve_reasoning": False})
             # enable_thinking: true overrides reasoning_effort: off
             _, _, kw5 = frontend.openai_to_messages({
                 "messages": [{"role": "user", "content": "hi"}],
@@ -317,6 +323,8 @@ class Qwen4ServiceTests(unittest.TestCase):
                 "a" * 30, "wrapped answer",
             ])
             svc = Service(eng, tok, ct)
+            svc.set_family("qwen4")
+            self.addCleanup(FE.use_family, None)
             svc.reasoning_close_retry = True
             httpd = serve(svc, port=0)
             base = f"http://127.0.0.1:{httpd.server_address[1]}"

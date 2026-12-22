@@ -175,6 +175,8 @@ struct SessionWriteOptions {
     // a remote main process's file: the token of its worker's half, in the header's reserved words (all zeros: the
     // header as before).  A read that does not ask for a token (SessionReadLimits::worker_token) refuses such a file.
     SessionToken worker_token{};
+    // >= 0: write only the first checkpoint whose token count equals this (0: write no checkpoints); -1: all (default).
+    int64_t only_checkpoint_tokens = -1;
 };
 
 // Writes a temporary file beside `path` (a unique hidden name, created exclusively: never an existing file or link;

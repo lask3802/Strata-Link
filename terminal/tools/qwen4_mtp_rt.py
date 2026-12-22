@@ -64,6 +64,13 @@ def _shards_of(path: Path) -> list[Path]:
     return existing if existing else [path]
 
 
+FLOAT_EXPERT_TYPE_IDS = frozenset({
+    int(gguf.GGMLQuantizationType.F32),
+    int(gguf.GGMLQuantizationType.F16),
+    int(gguf.GGMLQuantizationType.BF16),
+})
+
+
 def _dequant_f32(t, expected_shape: tuple[int, ...]) -> np.ndarray:
     tname = gguf.GGMLQuantizationType(int(t.tensor_type)).name
     raw = np.asarray(t.data)
@@ -295,6 +302,11 @@ def _build_mtp_rt_from_readers(
     src_g_type = int(gate_t.tensor_type)
     src_u_type = int(up_t.tensor_type)
     src_d_type = int(down_t.tensor_type)
+
+    if experts_fmt == "native" and any(t in FLOAT_EXPERT_TYPE_IDS for t in (src_g_type, src_u_type, src_d_type)):
+        # Engine native_expert_supported() rejects unquantized float experts (e.g. Unsloth UD-Q8_K_XL blk.40 BF16 type=30):
+        # quantize float routed experts cleanly to Q8_0 (#4741).
+        experts_fmt = "q8_0"
 
     if experts_fmt == "native":
         if src_g_type != src_u_type:

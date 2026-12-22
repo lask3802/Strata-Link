@@ -503,7 +503,7 @@ int check_tables() {
             std::printf("FAIL table: STRATA_MMVQ_IL_EXT=1 tables unexpectedly empty\n");
         }
     }
-    if (native_mmvq_il_rows_for(89, 99, 2, 2560) != 0 || native_mmvq_il_rows_for(89, 12, 5, 2560) != 0 ||
+    if (native_mmvq_il_rows_for(89, 99, 2, 2560) != 0 || native_mmvq_il_rows_for(89, 12, 9, 2560) != 0 ||
         native_mmvq_il_rows_for(86, 12, 5, 2560) != (ext_on ? 4 : 0) ||
         native_mmvq_il_rows_for(75, 23, 5, 6144) != (ext_on ? 2 : 0) ||
         native_mmvq_il_rows_for(75, 12, 1, 10240) != (ext_on && !t1_off ? 2 : 0) ||

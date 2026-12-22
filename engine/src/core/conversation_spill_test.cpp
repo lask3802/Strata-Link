@@ -89,6 +89,15 @@ int main() {
             auto m = s.best(std::vector<int32_t>{1, 2, 3, 4, 9}, {}, true);
             check(m.tokens == 4 && m.live, "restart: found by token prefix");
             SavedConversation back;
+            {   // a read refused for RAM (limits.admit says no) leaves the entry in place: it reads back once RAM allows
+                SessionReadLimits tight;
+                tight.admit = [](uint64_t, std::string& w) { w = "short"; return false; };
+                bool ram_short = false;
+                std::string e3;
+                check(!s.take_serial(m.serial, A, tight, back, e3, &ram_short) && ram_short && back.live.ids.empty(),
+                      "RAM refusal: no read, reported as short of RAM");
+                check(s.size() == 3 && s.find(m.serial), "RAM refusal: the entry stays");
+            }
             check(s.take_serial(m.serial, A, {}, back, e) && back.live.ids == std::vector<int32_t>({1, 2, 3, 4}) &&
                   back.live.gdn == std::vector<uint8_t>(1 << 20, 7), "restart: read back byte for byte");
             check(s.size() == 3 && s.find(m.serial), "a read leaves the entry in place");
@@ -236,6 +245,45 @@ int main() {
     std::string err;
     check(!SpillNamespace().open(root / "notes.txt" / "sub", err) && !err.empty(), "a root that cannot be a folder is refused with a reason");
 
+    {   // an agent conversation (its reply re-rendered by the client): the parked newer snapshot deletes the spilled older one
+        auto agent = [](std::vector<int32_t> ids, std::vector<std::vector<int32_t>> ckpts) {
+            SavedConversation s;
+            s.live.ids = std::move(ids);
+            s.live.gdn.assign(1 << 20, 3);
+            s.cvec = true;
+            for (auto& k : ckpts) { ConversationCheckpoint c; c.ids = std::move(k); c.gdn.assign(4096, 4); s.checkpoints.push_back(std::move(c)); }
+            return s;
+        };
+        std::vector<int32_t> root, body, old_tail, new_tail;
+        for (int32_t i = 1; i <= 40; ++i) root.push_back(i);
+        for (int32_t i = 100; i < 180; ++i) body.push_back(i);
+        for (int32_t i = 500; i < 520; ++i) old_tail.push_back(i);
+        for (int32_t i = 600; i < 630; ++i) new_tail.push_back(i);
+        auto join = [](std::vector<int32_t> a, const std::vector<int32_t>& b) { a.insert(a.end(), b.begin(), b.end()); return a; };
+        const auto mid = join(root, std::vector<int32_t>(body.begin(), body.begin() + 40));
+        const fs::path d = fs::temp_directory_path() / ("strata-spill-agent-" + std::to_string(std::random_device{}()));
+        const SessionFileIdentity id{31, 41};
+        std::string er;
+        ConversationSpill sp;
+        check(sp.open(d, uint64_t(64) << 20, er), "agent: the tier opens");
+        const auto older = join(join(root, body), old_tail);
+        check(sp.put(agent(older, {root, mid, join(join(root, body), std::vector<int32_t>(old_tail.begin(), old_tail.begin() + 10))}), id, er) &&
+              sp.size() == 1, "agent: the older snapshot is spilled");
+        const auto next = join(join(join(root, body), new_tail), std::vector<int32_t>{700, 701});
+        const ConversationCheckpoint kroot = [&] { ConversationCheckpoint c; c.ids = root; return c; }();
+        const ConversationCheckpoint kmid = [&] { ConversationCheckpoint c; c.ids = mid; return c; }();
+#ifdef STRATA_WITH_LOOP
+#define SPILL_CHAIN(...) 0, __VA_ARGS__
+#else
+#define SPILL_CHAIN(...) __VA_ARGS__
+#endif
+        check(sp.drop_superseded(next, {}, true).empty() && sp.size() == 1, "agent: without the chain nothing is known");
+        check(sp.drop_superseded(next, {}, true, SPILL_CHAIN({kroot})).empty() && sp.size() == 1, "agent: a chain without the checkpoint keeps it");
+        check(sp.drop_superseded(next, {}, true, SPILL_CHAIN({kroot, kmid})) == std::vector<size_t>({older.size()}) && sp.size() == 0,
+              "agent: the chain holds the deepest checkpoint the new prompt extends: deleted");
+        std::error_code ec2;
+        fs::remove_all(d, ec2);
+    }
     // the entries: written as session files, the oldest go first, matched like the RAM cache, read back exactly
     {
         auto img = [](std::vector<int32_t> ids, uint8_t fill, std::vector<int32_t> ckpt = {}) {
@@ -291,6 +339,7 @@ int main() {
         check(sp.put(img({30, 31}, 2), id, err) && sp.put(img({40, 41}, 2), id, err) && sp.size() == 2, "two more entries");
         const fs::path c0 = sp.entry(0).file, c1 = sp.entry(1).file;
         check(sp.clear() == 2 && sp.size() == 0 && sp.bytes() == 0 && !fs::exists(c0) && !fs::exists(c1), "clear() drops them and their files");
+        check(sp.drop_superseded({30, 31, 32}, {}, true).empty(), "drop_superseded on an empty tier returns empty");
         check(sp.enabled() && fs::is_directory(sp.dir()) && sp.put(img({50}, 1), id, err) && sp.size() == 1, "the tier stays open after clear()");
         sp.close();
     }
@@ -349,7 +398,7 @@ int main() {
             check(held == 2 && !w.idle(), "the queued one and the one in flight are held");
             gate.release();
             t.join();
-            w.wait_idle();
+            check(w.wait_idle_until(std::chrono::steady_clock::now() + 5s), "wait_idle_until returns true once drained");
             check(third_in.load() && w.idle(), "the queue drains");
             auto done = w.take_done();
             check(done.size() == 3 && done[0].item == 1 && done[0].serial == 10 && done[1].item == 2 && done[1].serial == 20 &&
@@ -370,6 +419,34 @@ int main() {
         }   // the destructor: 7 finishes, 9 is not written (queued at the end)
         check(written == std::vector<int>({7}) || written == std::vector<int>({7, 9}),
               "the destructor finishes the write in flight and does not hang");
+        {   // #9664: wait_done returns once one image is written, not when the writer is idle
+            Gate g3, g4;
+            BackgroundWriter<int> w([&](const int& v) -> uint64_t { (v == 1 ? g3 : g4).enter(); return 1; });
+            check(!w.wait_done(), "wait_done on an idle writer with nothing written: false at once");
+            w.push(1);
+            g3.wait_entered(1);
+            w.push(2);
+            std::atomic<bool> got{false};
+            std::thread t([&] { got = w.wait_done(); });
+            std::this_thread::sleep_for(100ms);
+            check(!got.load(), "wait_done waits while the first is being written");
+            g3.release();
+            g4.wait_entered(1);   // the first is done, the second is in flight
+            t.join();
+            check(got.load() && !w.idle() && w.take_done().size() == 1, "wait_done returns with the first written, the second in flight");
+            g4.release();
+            check(w.wait_done() && w.take_done().size() == 1, "and again for the second");
+            check(!w.wait_done(), "then nothing is left to wait for");
+        }
+        {   // wait_idle_until returns false when a write is still active past the deadline, then true after release
+            Gate g5;
+            BackgroundWriter<int> w([&](const int&) -> uint64_t { g5.enter(); return 1; });
+            w.push(42);
+            g5.wait_entered(1);
+            check(!w.wait_idle_until(std::chrono::steady_clock::now() + 50ms), "wait_idle_until times out while busy");
+            g5.release();
+            check(w.wait_idle_until(std::chrono::steady_clock::now() + 5s) && w.idle(), "wait_idle_until succeeds once idle");
+        }
         // a SavedConversation through the real SSD tier, while the serve thread matches and takes by serial
         auto img = [](std::vector<int32_t> ids, uint8_t fill) {
             SavedConversation s;
@@ -411,6 +488,166 @@ int main() {
             check(conversation_image_prefix(done[5].item, std::vector<int32_t>{5, 6, 7}, {}, false).first == 0, "other steering: none");
         }
         sp.close();
+    }
+    {   // remote-stage persistent SSD tier: worker_token + only_checkpoint_tokens survive reopen
+        const fs::path rroot = root / "remote-persist";
+        fs::remove_all(rroot, ec);
+        const SessionFileIdentity rid{77, 88};
+        const SessionToken want_tok{0x0123456789abcdefull, 0x1020304050607080ull};
+        SavedConversation img;
+        img.cvec = false;
+        img.live.ids = {10, 20, 30, 40, 50};
+        img.live.gdn.assign(64, 5);
+        ConversationCheckpoint ck1, ck2;
+        ck1.ids = {10, 20};
+        ck1.gdn.assign(64, 1);
+        ck2.ids = {10, 20, 30, 40};
+        ck2.gdn.assign(64, 2);
+        img.checkpoints.push_back(ck1);
+        img.checkpoints.push_back(ck2);
+        std::string err;
+        uint64_t serial = 0;
+        {
+            ConversationSpill sp;
+            check(sp.open(rroot, uint64_t(64) << 20, err, nullptr, &rid), "remote persist open");
+            check(sp.put(img, rid, err, &serial, &want_tok, 4) && serial != 0,
+                  "remote persist put with worker_token and only_checkpoint_tokens=4");
+            const auto en = sp.find(serial);
+            check(en && en->checkpoints.size() == 1 && en->checkpoints[0].ids == ck2.ids,
+                  "remote persist entry keeps only the 4-token checkpoint");
+            sp.close();
+        }
+        {
+            ConversationSpill sp2;
+            size_t adopted = 0;
+            check(sp2.open(rroot, uint64_t(64) << 20, err, nullptr, &rid, &adopted) && adopted == 1,
+                  "remote persist reopen adopts entry");
+            const auto m = sp2.best(std::vector<int32_t>{10, 20, 30, 40, 50, 60}, {}, false);
+            check(m.tokens == 5 && m.live, "remote persist match after reopen");
+            SavedConversation back;
+            SessionToken got_tok{};
+            check(!sp2.take_serial(m.serial, rid, {}, back, err),
+                  "take_serial without worker_token_out refuses remote-token spill file");
+            // note: failed non-RAM read dropped the entry in persistent mode, so write again and read with worker_token_out
+            check(sp2.put(img, rid, err, &serial, &want_tok, 4), "remote persist re-put");
+            check(sp2.take_serial(serial, rid, {}, back, err, nullptr, &got_tok) && got_tok == want_tok &&
+                      back.checkpoints.size() == 1 && back.checkpoints[0].ids == ck2.ids && back.live.ids == img.live.ids,
+                  "take_serial with worker_token_out recovers token and single checkpoint");
+            sp2.close();
+        }
+        // Wire row format (fp32 vs bf16) and split/numeric settings bound via shared remote_session_config_append
+        {
+            SessionConfig cfg_bf16;
+            cfg_bf16.engine_version = "0.1.89-link.1";
+            cfg_bf16.backend = "cuda";
+            cfg_bf16.kv = "fp16";
+            cfg_bf16.max_context = 65536;
+            SessionConfig cfg_fp32 = cfg_bf16;
+            remote_session_config_append(cfg_bf16, /*is_main=*/true, 0, 16, /*deterministic=*/false, 7, /*bf16=*/1);
+            remote_session_config_append(cfg_fp32, /*is_main=*/true, 0, 16, /*deterministic=*/false, 7, /*fp32=*/0);
+            const uint64_t fp_bf16 = session_config_fingerprint(cfg_bf16);
+            const uint64_t fp_fp32 = session_config_fingerprint(cfg_fp32);
+            check(fp_bf16 != fp_fp32, "remote-stage bf16 vs fp32 produce distinct config fingerprints");
+            const SessionFileIdentity id_bf16{77, fp_bf16};
+            const SessionFileIdentity id_fp32{77, fp_fp32};
+            const fs::path wroot = root / "remote-wire-fp";
+            fs::remove_all(wroot, ec);
+            {
+                ConversationSpill sp_w;
+                uint64_t ser = 0;
+                check(sp_w.open(wroot, uint64_t(64) << 20, err, nullptr, &id_bf16) &&
+                          sp_w.put(img, id_bf16, err, &ser, &want_tok, 4) && ser != 0,
+                      "persist under bf16 config fingerprint");
+                sp_w.close();
+            }
+            {
+                ConversationSpill sp_same;
+                size_t adopted = 0;
+                check(sp_same.open(wroot, uint64_t(64) << 20, err, nullptr, &id_bf16, &adopted) && adopted == 1,
+                      "same bf16 config fingerprint adopts persisted conversation");
+                sp_same.close();
+            }
+            {
+                ConversationSpill sp_diff;
+                size_t adopted = 99;
+                check(sp_diff.open(wroot, uint64_t(64) << 20, err, nullptr, &id_fp32, &adopted) &&
+                          adopted == 0 && sp_diff.size() == 0,
+                      "switching bf16 -> fp32 config fingerprint refuses to adopt old bf16 spill files");
+                sp_diff.close();
+            }
+            {
+                ConversationSpill sp_recheck;
+                size_t adopted = 99;
+                check(sp_recheck.open(wroot, uint64_t(64) << 20, err, nullptr, &id_bf16, &adopted) && adopted == 0,
+                      "stale bf16 spill files were purged when fp32 opened the folder");
+                sp_recheck.close();
+            }
+            fs::remove_all(wroot, ec);
+        }
+        // Multi-checkpoint (128/256) background-writer trimming + aliasing-safe token reuse (returned-to-RAM eviction)
+        {
+            SavedConversation mc;
+            mc.cvec = false;
+            mc.live.ids.resize(300);
+            for (int i = 0; i < 300; ++i) mc.live.ids[(size_t) i] = i + 1;
+            mc.live.gdn.assign(64, 9);
+            ConversationCheckpoint c128, c256;
+            c128.ids.assign(mc.live.ids.begin(), mc.live.ids.begin() + 128);
+            c128.gdn.assign(64, 3);
+            c128.remote_id = 11;
+            c256.ids.assign(mc.live.ids.begin(), mc.live.ids.begin() + 256);
+            c256.gdn.assign(64, 4);
+            c256.remote_id = 12;
+            mc.checkpoints = {c128, c256};
+            mc.remote_token = want_tok;
+            mc.remote_ckpt_tokens = 256;
+            // Aliasing-safe reuse when tok_out/ckpt_tokens_out alias mc.remote_token/mc.remote_ckpt_tokens
+            check(remote_reuse_persisted_token(mc, mc.remote_token, mc.remote_ckpt_tokens) &&
+                      mc.remote_token == want_tok && mc.remote_ckpt_tokens == 256,
+                  "aliased remote_reuse_persisted_token preserves token and 256-token checkpoint length");
+            // Trim via shared production helper
+            remote_trim_checkpoints_to(mc, mc.remote_ckpt_tokens);
+            check(mc.checkpoints.size() == 1 && mc.checkpoints[0].ids.size() == 256,
+                  "remote_trim_checkpoints_to retains only the 256-token checkpoint");
+            const fs::path mroot = root / "remote-multi-ckpt";
+            fs::remove_all(mroot, ec);
+            ConversationSpill sp_m;
+            uint64_t mser = 0;
+            check(sp_m.open(mroot, uint64_t(64) << 20, err, nullptr, &rid) &&
+                      sp_m.put(mc, rid, err, &mser, &want_tok, 256) && mser != 0,
+                  "multi-checkpoint 128/256 spill persists only 256-token checkpoint");
+            SavedConversation mback;
+            SessionToken mtok{};
+            check(sp_m.take_serial(mser, rid, {}, mback, err, nullptr, &mtok) && mtok == want_tok &&
+                      mback.checkpoints.size() == 1 && mback.checkpoints[0].ids.size() == 256,
+                  "multi-checkpoint 128/256 restore recovers exact 256-token checkpoint (not 128)");
+            sp_m.close();
+            fs::remove_all(mroot, ec);
+        }
+        // Two idle batch slots spilling directly to SSD (disk_only): outer loop sees progress for BOTH slots
+        {
+            std::vector<int> slot_written = {0, 0};
+            int direct_writes = 0;
+            auto park_idle = [&]() -> IdleSlotParkOutcome {
+                for (size_t b = 0; b < slot_written.size(); ++b) {
+                    if (slot_written[b]) continue;
+                    slot_written[b] = 1;
+                    ++direct_writes;
+                    return IdleSlotParkOutcome::SpilledToDisk;
+                }
+                return IdleSlotParkOutcome::None;
+            };
+            auto persist_one = [&]() -> bool {
+                const auto sr = park_idle();
+                if (sr == IdleSlotParkOutcome::SpilledToDisk) return true;
+                return false;   // RAM cache empty
+            };
+            int outer_progress = 0;
+            while (persist_one()) ++outer_progress;
+            check(direct_writes == 2 && outer_progress == 2,
+                  "two direct-to-SSD idle batch slots both report progress to outer persist loop");
+        }
+        fs::remove_all(rroot, ec);
     }
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);

@@ -85,6 +85,17 @@ enum class StageMsg : uint32_t {
     SessionGet = 22,     // a = the id the worker keeps the checkpoint at Lc under (0: none), b = L; payload: uint64
                          // token[2], int64 Lc, int64 keep[] (with a).  The worker reads its half back: session at L
     SessionGetOk = 23,
+    // parallel batch inference on remote-stage (opt-in --batch N; only when both hellos advertise kStageCapBatch)
+    BatchRun = 24,       // a = S; payload: int32 rows[S], int32 tokens[S], int64 pos[S], rows[S * handoff_floats]
+    BatchRunOk = 25,     // a = worker time (us); payload: rows[S * reply_floats]
+    BatchCommit = 26,    // a = n_slots; payload: int32 keep[n_slots]; one way (error on next reply)
+    SlotCopy = 27,       // a = slot, b = upto, c = (ckpt_id << 1) | (to_slot ? 1 : 0); payload: int64 keep[]
+    SlotCopyOk = 28,
+    SlotZero = 29,       // a = slot; no payload
+    SlotZeroOk = 30,
+    // persist a worker-side parked conversation to --stage-session-dir (for remote-stage --conversation-spill-persist)
+    ParkSessionPut = 31, // a = park_id, b = L, c = ckpt_id (0: none); payload: uint64 token[2], int64 Lc
+    ParkSessionPutOk = 32, // a = bytes written
 };
 
 #pragma pack(push, 1)
@@ -113,7 +124,8 @@ struct StageHello {
     /// process lists fp32 and the one it asks for (STRATA_REMOTE_ROWS), a worker every one it has
     uint32_t row_formats = 1u << 0;
     char build[48] = {};          ///< engine build id (informational)
-    char unused[64] = {};         ///< (protocol 7's token: the TLS handshake proves both ends now)
+    int32_t batch_slots = 0;      ///< --batch N (0: solo only; advertised with kStageCapBatch)
+    char unused[60] = {};         ///< (protocol 7's token: the TLS handshake proves both ends now)
 };
 #pragma pack(pop)
 // one size across protocols: an older peer's hello is read whole and refused for its protocol, not as malformed
@@ -159,6 +171,13 @@ inline constexpr uint32_t kStageCapSession = 1u << 29;
 /// of the full handoff_floats (R + bo + inj2), saving 20% return wire bandwidth and BF16 encode/decode work.
 /// Active only when both hellos advertise it; older peers ignore bit 28 and exchange full handoff_floats.
 inline constexpr uint32_t kStageCapReturnR = 1u << 28;
+/// Bit 27 (kStageCapBatch): parallel batch inference (--batch N) across remote-stage (BatchRun / BatchCommit /
+/// SlotCopy / SlotZero / ParkSave with slot).  `StageHello::batch_slots` carries N; older peers ignore bit 27.
+inline constexpr uint32_t kStageCapBatch = 1u << 27;
+/// Bit 26 (kStageCapSessionSlot): worker supports StageMsg::SessionPut with h.c = slot + 1 (batch slot source) and
+/// enforces per-connection slot_ready tracking. Main MUST NOT send SessionPut(slot >= 0) unless peer advertises it,
+/// preventing mixed-version builds from silently persisting the worker's live session instead of the requested slot.
+inline constexpr uint32_t kStageCapSessionSlot = 1u << 26;
 /// The 128-bit token of a session file's worker half (SessionPut / SessionGet): all zeros is no token.
 using StageToken = std::array<uint64_t, 2>;
 /// the row_formats bits for a K/V element type as --kv names it (fp16, int8, q4_0, k8v4, fp8); 0 for another name
@@ -251,18 +270,36 @@ public:
     bool ckpt_restore(int64_t id, int64_t L, const std::vector<int64_t>& keep, bool& missing, std::string& err);
     /// Parked conversations (a worker whose hello lists kStageCapPark): the worker drops what `keep` does not name,
     /// then keeps its layers' K/V of cells [0, L) and its running state at L under `id`; `stored` false: it could not
-    /// (the prune happened).  An error: the worker's session is lost.
-    bool park_save(int64_t id, int64_t L, const std::vector<int64_t>& keep, bool& stored, std::string& err);
+    /// (the prune happened).  `slot >= 0` saves from batch slot `slot` instead of the live main session (kStageCapBatch).
+    /// An error: the worker's session is lost.
+    bool park_save(int64_t id, int64_t L, const std::vector<int64_t>& keep, bool& stored, std::string& err,
+                   int slot = -1);
     /// The worker puts park `id` (saved at L) back whole and keeps only `keep`; `missing` (with false): it does not
     /// hold `id`, or the park failed its check before anything was written.  Any other error: the session is lost.
     bool park_restore(int64_t id, int64_t L, const std::vector<int64_t>& keep, bool& missing, std::string& err);
+    /// Parallel batch window (kStageCapBatch): send S rows of (slot, token, pos) and rows_in, receive rows_out.
+    bool batch_run(const int* rows, int S, const int32_t* tokens, const int64_t* pos, const float* rows_in,
+                   size_t in_floats, float* rows_out, size_t out_floats, std::string& err);
+    /// Commit accepted prefixes per slot for the last batch window (one way).
+    bool batch_commit(const int* keep, int n_slots, std::string& err);
+    /// Copy between live main session and batch slot `slot` (`to_slot`: true = main -> slot, false = slot -> main;
+    /// `ckpt_id != 0` on slot -> main restores the running state from checkpoint `ckpt_id` and KV [0, upto) from slot).
+    bool slot_copy(bool to_slot, int slot, int64_t upto, int64_t ckpt_id, const std::vector<int64_t>& keep,
+                   bool& missing, std::string& err);
+    /// Zero batch slot `slot` on the worker.
+    bool slot_zero(int slot, std::string& err);
+    /// Persist an already-parked worker conversation `park_id` (and optional checkpoint `ckpt_id` at `Lc`) to
+    /// `--stage-session-dir` under `token`, without disturbing the worker's live session.
+    bool park_session_put(int64_t park_id, int64_t ckpt_id, int64_t L, const StageToken& token, int64_t Lc,
+                          int64_t& bytes, bool& missing, std::string& err, int wait_s = 0);
     /// Session files (a worker whose hello lists kStageCapSession): the worker writes its half of the session at L
     /// (and its checkpoint part `ckpt_id`, saved at Lc; 0: none) to its disk under `token`; `bytes`: what it wrote.
+    /// `slot >= 0` saves from batch slot `slot` instead of the live main session (kStageCapBatch).
     /// An error from the worker leaves its session and stores as they were; `missing` (with false): the worker does
     /// not hold checkpoint part `ckpt_id` (the caller may save again without a checkpoint).  `wait_s` > 0: the reply
     /// may take that long (else STRATA_REMOTE_TIMEOUT_S, as every reply); the link counts as lost after it.
     bool session_put(int64_t ckpt_id, int64_t L, const StageToken& token, int64_t Lc, int64_t& bytes, bool& missing,
-                     std::string& err, int wait_s = 0);
+                     std::string& err, int wait_s = 0, int slot = -1);
     /// The worker reads its half under `token` back (the whole file checked before it writes anything): its session
     /// at L, the checkpoint at Lc kept under `ckpt_id` (0: none), its stores pruned to `keep`.  `missing` (with
     /// false): it has no such half or the half failed its check - nothing changed there.  Any other error: the
@@ -276,6 +313,8 @@ public:
     StageRows rows() const { return rows_; }
     /// true when both hellos agreed on kStageCapReturnR (RunOk carries hc * n_embd floats/row instead of handoff_floats)
     bool return_r() const { return return_r_; }
+    /// true when the worker advertised kStageCapSessionSlot (safe to send SessionPut with slot >= 0)
+    bool session_slot() const { return session_slot_; }
     /// After connect: the worker's certificate (its name and fingerprint), the TLS version and cipher.
     std::string tls_peer() const { return tls_ != nullptr ? tls_->peer() : std::string(); }
 
@@ -284,12 +323,12 @@ private:
     /// their conversion's time added to *conv_ms
     bool read_reply_(StageMsg want, void* reply, size_t reply_bytes, int64_t& worker_us, std::string& err,
                      size_t rows = 0, size_t width = 0, double* conv_ms = nullptr);
-    /// a synchronous message with a keep[] payload (Reset, CkptSave, CkptRestore); `reply_a`: the reply's `a`
+    /// a synchronous message with a keep[] payload (Reset, CkptSave, CkptRestore, ParkSave, SlotCopy); `reply_a`: the reply's `a`
     bool keep_call_(StageMsg type, StageMsg want, int64_t a, int64_t b, const std::vector<int64_t>& keep,
-                    int64_t& reply_a, std::string& err);
-    /// SessionPut / SessionGet: the token and Lc before keep[], and a reply that may take `wait_s`
+                    int64_t& reply_a, std::string& err, int64_t c = 0);
+    /// SessionPut / SessionGet / ParkSessionPut: the token and Lc before keep[], and a reply that may take `wait_s`
     bool session_call_(StageMsg type, StageMsg want, int64_t a, int64_t b, const StageToken& token, int64_t Lc,
-                       const std::vector<int64_t>& keep, int64_t& reply_a, std::string& err, int wait_s);
+                       const std::vector<int64_t>& keep, int64_t& reply_a, std::string& err, int wait_s, int64_t c = 0);
     /// a failed link: shut down (both directions fail from now on) - the descriptor is closed only by close(), so
     /// the other thread never reads or writes a number the process may have reused
     void break_();
@@ -298,6 +337,7 @@ private:
     std::string peer_;
     StageRows rows_ = StageRows::F32;
     bool return_r_ = false;
+    bool session_slot_ = false;
     std::shared_ptr<TlsCredentials> cred_;
     std::unique_ptr<TlsSession> tls_;     ///< the connection's (both threads': it locks inside)
     std::vector<char> tls_tx_, tls_rx_;   ///< records going out (send_mu_), bytes coming in (recv_mu_)
@@ -378,6 +418,17 @@ struct StageHandlers {
                        std::string& err)> session_put;
     std::function<bool(int64_t ckpt_id, int64_t L, const StageToken& token, int64_t Lc,
                        const std::vector<int64_t>& keep, std::string& err)> session_get;
+    /// Parallel batch handlers (optional; set when worker started with --batch N).
+    std::function<bool(const int* rows, int S, const int32_t* tokens, const int64_t* pos, std::string& err)> batch_run;
+    std::function<bool(const int* keep, int n_slots, std::string& err)> batch_commit;
+    std::function<bool(bool to_slot, int slot, int64_t upto, int64_t ckpt_id, const std::vector<int64_t>& keep,
+                       std::string& err)> slot_copy;
+    std::function<bool(int slot, std::string& err)> slot_zero;
+    std::function<int(int slot, int64_t id, int64_t L, const std::vector<int64_t>& keep, std::string& err)> park_save_slot;
+    std::function<bool(int slot, int64_t ckpt_id, int64_t L, const StageToken& token, int64_t Lc, int64_t& bytes,
+                       std::string& err)> session_put_slot;
+    std::function<bool(int64_t park_id, int64_t ckpt_id, int64_t L, const StageToken& token, int64_t Lc,
+                       int64_t& bytes, std::string& err)> park_session_put;
     std::function<void()> disconnected;   ///< the main process went away (the session is stale)
     /// optional (a relay worker): about once a second while the served main process is idle (no message read or being
     /// read, no reply going out), on the serving thread.  False ends that connection with `err`, as a closed one ends:
@@ -395,6 +446,20 @@ struct StageBuffers {
     int64_t handoff_floats = 0; ///< floats per verify row
     int64_t pf_row_floats = 0;  ///< floats per prompt row (D)
 };
+
+/// Pad a main process's BatchCommit `keep[0..n_slots)` to the worker's `worker_slots` (zeroing unused trailing
+/// slots when `n_slots < worker_slots`). Shared by the worker handler and unit tests.
+inline bool stage_batch_commit_pad(const int* keep, int n_slots, int worker_slots, std::vector<int>& out,
+                                   std::string& err) {
+    if (keep == nullptr || n_slots < 1 || worker_slots < 1 || n_slots > worker_slots) {
+        err = "stage worker: batch commit slot count out of range (" + std::to_string(n_slots) + " vs " +
+              std::to_string(worker_slots) + ")";
+        return false;
+    }
+    out.assign((size_t) worker_slots, 0);
+    for (int i = 0; i < n_slots; ++i) out[(size_t) i] = keep[i];
+    return true;
+}
 
 /// A worker's position table (`cells` x (t, h, w)) from a Positions message: cells [0, cells_in) from `table`, the
 /// rest continuing from the last one sent, as the main process's own table continues past its prompt; `table` nullptr:

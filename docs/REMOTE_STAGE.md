@@ -213,7 +213,9 @@ process at a time; when the main process goes away it waits for the next one. Th
 
 Then start the server as usual. `--layer-split K --split-device 0` keeps the head on this card and sends layers K
 onward to the worker. Keep the split in `"args"` (the config's `"layer_split"` key is for cards in one PC);
-`--conversation-cache-mib` may stay: a remote main process turns conversation parking off and says so in one line.
+without `--prompt-cache`, a remote main process turns conversation parking off by default and says so in one line
+(when `--prompt-cache` and `--conversation-cache-mib` are passed, parked conversations are kept on both PCs unless the
+worker disables parking).
 The main process connects once, at start, and stops if the worker is not listening. The log then says:
 
 ```
@@ -240,6 +242,30 @@ hand-off rows, image positions and checkpoint ids; each side keeps its own layer
 process's rank goes in the hello and every worker uses it, as the stages of a split in one process share one rank (a worker says
 so in one line when its own differed). The other routing variables that change answers
 (`STRATA_ROUTE_PRIOR`, `STRATA_ROUTE_RESIDENT` and their kin) are not sent: set them alike on every PC.
+
+## Parallel inference (`--batch`) and persistent KV cache (`--conversation-spill-persist`)
+
+Both features are opt-in and leave the default solo `--remote-stage` path unchanged.
+
+- **Parallel requests (`--batch N` / `"parallel": N`)**: start both the worker and the main process with `--batch N`
+  (or `"parallel": N` in the main config, with the worker's `--batch` at least as large; single-worker remote stage,
+  not relay or `--pipeline-windows`). Each side allocates `N` batch slot sessions for its own layer range, copies
+  admitted prompts between the live session and slot sessions in lockstep (`SlotCopy`), runs batched verify windows
+  over the active slots (`BatchRun` / `BatchCommit`), and parks idle slot states when overwritten (except when `--mtp`
+  is enabled alongside `--batch`: `--batch-mtp` stays off on remote-stage, so idle batch slots without full per-slot
+  draft K/V skip overwrite-parking while the live conversation still persists). Manual `SAVE` / `LOAD` session
+  commands remain refused while `--batch` is active; automatic SSD spill persistence works alongside `--batch`.
+- **Persistent KV cache across restarts (`--conversation-spill-persist`)**: start the worker with
+  `--stage-session-dir DIR --stage-session-keep K` (and `--stage-park-mib` > 0) and the main process with
+  `--prompt-cache`, `--conversation-cache-mib`, and `--conversation-spill-persist` (plus optional
+  `--conversation-spill-dir`, `--conversation-spill-mib`, `--conversation-spill-idle-s`). Passing only
+  `--conversation-spill-mib > 0` (without `--conversation-spill-persist`) enables a per-process SSD spill tier on RAM
+  pressure that is removed on exit; `--conversation-spill-persist` keeps spilled entries across restarts in a
+  fingerprint-bound folder. On eviction, idle, or graceful stop, the main process persists the worker's half into
+  `--stage-session-dir` under a 128-bit token (`SessionPut` / `ParkSessionPut`) and stores the main half with that
+  token in the spill folder. Direct batch-slot `SessionPut` requires the worker to advertise `kStageCapSessionSlot`.
+  After a restart of either or both machines, matching prompts restore both halves automatically (`SessionGet`) and
+  fall back cleanly to reading from token 0 if the worker's half was pruned.
 
 ## More than two PCs (relay workers)
 
@@ -621,19 +647,33 @@ ones).
 
 - **Refused at start** on a build without TLS (`-DSTRATA_STAGE_TLS=OFF`: the Windows AMD engine,
   `terminal/tools/hip/build_windows.bat`): every remote stage, as the main PC or as a worker ("this build has no TLS").
-- **Refused at start** with a remote stage: `--batch`, `--peer-device`, `--control-vector` (and the speed
-  projection, which is one), `--expert-cache-remote`, `--prefill-head-alias`, and `--pipeline-windows` on a worker
+- **Refused at start** with a remote stage: `--peer-device`, `--control-vector` (and the speed
+  projection, which is one), `--expert-cache-remote`, `--prefill-head-alias`, `--batch` on a relay worker
+  (`--stage-end` / `--stage-next`), and `--pipeline-windows` on a worker
   (the main process takes it, see [Overlapping the decode windows](#overlapping-the-decode-windows---pipeline-windows-2)).
   So are a Qwen3.6-35B-A3B file (its own engine path, one GPU) and the Metal build.
-- **Turned off without an error** (the log says so): the prompt cache, conversation
-  parking (`--conversation-cache-mib`) and mid-prompt checkpoints (each PC holds only its layers' state, so every
-  prompt is read from token 0), `--kv-grow`, pin by need (`STRATA_PIN_BY_NEED=1`: the prefix pinning stays), and
-  `--adapt-async 1` on a worker (it runs the blocking adaptive tier between its windows) and in the expert arena's
-  mode on the main PC (0.1.44's copy-in tier: off until it is measured with a remote stage). With `--prompt-cache N`
-  given on the main process, conversation checkpoints at the prompt's turn boundaries come back: the worker keeps its
-  layers' part of each ([remote-stage/CHECKPOINTS.md](remote-stage/CHECKPOINTS.md): later turns of a 16K-token chat
-  get their first token in 0.32-0.44 s instead of 14.2-15.1 s on an RTX 3080 + RTX 2080 Ti, engine 0.1.43).
-  Mid-prompt checkpoints and parking stay off, and session files are refused.
+- **Opt-in remote-stage features** (off by default, so the solo remote-stage path is unchanged):
+  - **Parallel batch inference (`--batch N`)**: supported on a non-relay main + worker pair when the worker is started
+    with at least `N` batch slots (`--batch N` or larger; main may request fewer slots than the worker has). Plain
+    parallel batching is used: `--batch-mtp` and DFlash2 per-slot drafting stay off on remote-stage (and when `--mtp`
+    is enabled alongside `--batch`, idle batch slots without full per-slot draft K/V are not parked before overwrite).
+  - **Conversation checkpoints (`--prompt-cache N`)**: turn-boundary checkpoints are kept on both sides
+    ([remote-stage/CHECKPOINTS.md](remote-stage/CHECKPOINTS.md)).
+  - **Conversation parking (`--conversation-cache-mib N`)**: parked conversations are kept on both sides when the
+    worker allows parking (`--stage-park-mib` not `0`, non-relay, single-GPU worker;
+    [remote-stage/PARKING.md](remote-stage/PARKING.md)).
+  - **Session files and SSD KV spill (`--stage-session-dir` on the worker)**:
+    - Passing `--conversation-spill-mib > 0` alone enables a per-process SSD spill tier on RAM pressure (cleaned on
+      exit).
+    - Passing `--conversation-spill-persist` keeps spilled conversations across restarts in a folder bound to the
+      model, split range, negotiated wire row format (`fp32` / `bf16`), determinism, and `STRATA_ROUTE_TAIL_SKIP` rank
+      ([remote-stage/SESSIONS.md](remote-stage/SESSIONS.md)).
+    - Direct batch-slot persistence uses `kStageCapSessionSlot` (mixed-version workers without it are skipped rather
+      than falling back to the live session). Manual `SAVE` / `LOAD` commands remain refused when `--batch` is active.
+- **Turned off without an error** (the log says so): default prompt cache / parking / SSD spill when not opted into,
+  mid-prompt checkpoints, `--batch-mtp`, `--kv-grow`, pin by need (`STRATA_PIN_BY_NEED=1`: the prefix pinning stays),
+  and `--adapt-async 1` on a worker (it runs the blocking adaptive tier between its windows) and in the expert arena's
+  mode on the main PC (0.1.44's copy-in tier: off until it is measured with a remote stage).
 - **Not checked** with a remote stage: `STRATA_PREFILL_HELP`, `--adapt-async 1` on the main PC in the resident RAM
   mode, `--resident-experts`,
   `--mmap-experts` / `--resident-budget-gib` (the mapped expert source gets no layer range; it maps the whole pack),
