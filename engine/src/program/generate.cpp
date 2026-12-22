@@ -20519,7 +20519,8 @@ int main(int argc, char** argv) {
         moe_in.explicit_pcie_frac = o.pcie_frac;
         moe_in.deterministic      = g_deterministic;
         moe_in.pcie_capable       = srcp != nullptr &&
-            strata::core::owned_layers_pcie_capable(own_lo, own_end, [&](int64_t l) { return srcp->pcie_layer(l); });
+            strata::core::stage_pcie_capable(stage_worker, g.n_layers, own_lo, own_end,
+                                             [&](int64_t l) { return srcp->pcie_layer(l); });
         moe_in.user_device_hits   = user_device_hits_env && (::strata::program::RuntimeConfig::value("STRATA_VERIFY_DEVICE_HITS") != nullptr &&
                                     std::atoi(::strata::program::RuntimeConfig::value("STRATA_VERIFY_DEVICE_HITS")) != 0);
         moe_in.auto_device_hits   = auto_device_hits_env;
@@ -39746,9 +39747,7 @@ int main(int argc, char** argv) {
             cli_in.pcie_explicit      = pcie_given;
             cli_in.explicit_pcie_frac = o.pcie_frac;
             cli_in.deterministic      = g_deterministic;
-            const int64_t cli_end = own_hi < 0 ? g.n_layers : own_hi;
-            cli_in.pcie_capable       = srcp != nullptr &&
-                strata::core::owned_layers_pcie_capable(own_lo, cli_end, [&](int64_t l) { return srcp->pcie_layer(l); });
+            cli_in.pcie_capable       = srcp != nullptr && (g.n_layers <= 0 || srcp->pcie_layer(0));
             cli_in.user_device_hits   = user_device_hits_env && (::strata::program::RuntimeConfig::value("STRATA_VERIFY_DEVICE_HITS") != nullptr &&
                                         std::atoi(::strata::program::RuntimeConfig::value("STRATA_VERIFY_DEVICE_HITS")) != 0);
             cli_in.auto_device_hits   = auto_device_hits_env;

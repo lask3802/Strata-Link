@@ -15,6 +15,7 @@
 #pragma once
 
 #include <cstdint>
+#include <utility>
 
 namespace strata::core {
 
@@ -51,6 +52,18 @@ inline bool owned_layers_pcie_capable(int64_t own_lo, int64_t own_end, PcieLayer
         if (pcie_layer(l)) return true;
     }
     return false;
+}
+
+/// Determines CpuMoeActivationInput::pcie_capable for a serve process.
+/// Only remote-stage workers (--stage-worker) scan their owned layer range [own_lo, own_end);
+/// all other serve paths keep the original layer-0 check so single-GPU defaults stay unchanged.
+template <typename PcieLayerFn>
+inline bool stage_pcie_capable(bool stage_worker, int64_t n_layers, int64_t own_lo, int64_t own_end,
+                               PcieLayerFn&& pcie_layer) noexcept {
+    if (stage_worker) {
+        return owned_layers_pcie_capable(own_lo, own_end, std::forward<PcieLayerFn>(pcie_layer));
+    }
+    return n_layers <= 0 || pcie_layer(0);
 }
 
 /// Thresholds governing universal dynamic CPU-miss activation and online calibration.
