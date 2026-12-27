@@ -659,6 +659,10 @@ async function loadModelControl() {
     if (!r.ok) return;
     mc = await r.json();
   } catch (e) { return; }
+  if (mcSwitch && mc.this === mcSwitch.to) {
+    location.reload();
+    return;
+  }
   if (mcSwitch && !mcSwitch.lost && !mc.switching && Date.now() - mcSwitch.at > 20000) {
     // the command ended and this server still runs: the switch did not happen (or went back)
     mcSwitch = null;
@@ -671,7 +675,7 @@ function renderModelCard() {
   card.hidden = !(mc && mc.enabled);
   if (card.hidden) return;
   const sel = $("mc-model");
-  const ids = mc.models.map((m) => m.id).join("\n");
+  const ids = JSON.stringify([mc.this, ...mc.models.map((m) => m.id)]);
   if (sel.dataset.ids !== ids) {
     sel.dataset.ids = ids;
     sel.innerHTML = mc.models.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}${m.id === mc.this ? " (this server)" : ""}</option>`).join("");
@@ -703,6 +707,7 @@ $("mc-load").onclick = async () => {
     return;
   }
   if (!confirm(`Switch this port to ${mcLabel(target)}? ${mcLabel(mc.this)} stops (the conversations it holds are dropped) and ${mcLabel(target)} loads. This takes a few minutes; the page reloads when it answers.`)) return;
+  const originalModel = health === unknownModel ? engineName : health.model;
   let r, body = {};
   try {
     r = await fetch("model-control", {method: "POST", headers: headers(true), body: JSON.stringify({model: target})});
@@ -715,17 +720,20 @@ $("mc-load").onclick = async () => {
     toast(r.status === 409 ? "warn" : "error", "Switch not started", (body.error && body.error.message) || `HTTP ${r.status}`, 6000);
     return;
   }
-  mcSwitch = {to: target, at: Date.now(), lost: false};
+  const pending = {to: target, at: Date.now(), lost: false};
+  mcSwitch = pending;
   renderModelCard();
   toast("info", `Switching to ${mcLabel(target)}`, "This takes a few minutes.", 6000);
   const wait = async () => {
-    if (!mcSwitch) return;
+    if (mcSwitch !== pending) return;
     try {
       const h = await (await fetch("health", {cache: "no-store"})).json();
       // the old server answered until it stopped; the first answer after a gap, or another model's, is the new one
-      if (mcSwitch.lost || (h.model && h.model !== health.model)) { location.reload(); return; }
+      if (mcSwitch !== pending) return;
+      if (pending.lost || (originalModel && h.model && h.model !== originalModel)) { location.reload(); return; }
     } catch (e) {
-      mcSwitch.lost = true;
+      if (mcSwitch !== pending) return;
+      pending.lost = true;
     }
     if (Date.now() - mcSwitch.at > 45 * 60 * 1000) {
       toast("error", "Switch takes too long", "Nothing answers on this port after 45 minutes: look at the switch log.", 15000);

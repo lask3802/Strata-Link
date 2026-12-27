@@ -27,10 +27,14 @@ would move an expert to the GPU, which rounds its result differently. Each stage
 cache and can choose different hits. In this mode the engine skips the VRAM expert cache even
 if you set its size. This can slow down answers. The GPU still runs the rest of the model.
 
-For a single GPU and a remote stage, use the same settings on all processes. The default lookup
-window follows the split path. The main process reads the prompt in the same parts as a single
-process even when it stores no remote checkpoints. To turn off the cuts as well, give both runs
-`--prompt-cache 0`. To keep remote checkpoints, set the same positive count on both runs.
+Use the same settings on all processes. In this mode a single process and a remote main both
+read each prompt from the start by default. They split it at the same turn and message boundaries.
+Long follow-ups can take longer. To skip the cuts too, use `--prompt-cache 0`. To reuse prefixes,
+set the same positive count on the single process and the remote main. The worker keeps its
+part of each remote checkpoint.
+
+With no expert cache to borrow from, `--prefill auto` starts with buffers for at most 2048
+tokens. A fixed `--prefill N` still requests N tokens. Use the same size on both ends.
 
 ## What was measured
 

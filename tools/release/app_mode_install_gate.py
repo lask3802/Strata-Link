@@ -323,7 +323,7 @@ def setup_parses(S, args: list) -> str | None:
 
 def stage_plans(S, root: Path) -> None:
     import strata_mcp as M
-    from strata_control import qwen4_family
+    from strata_control import engine_component, qwen4_family
     refusals_seen: dict = {}
     planned: set = set()
     failed: dict = {}
@@ -332,7 +332,12 @@ def stage_plans(S, root: Path) -> None:
         with tempfile.TemporaryDirectory(prefix="gate-plan-") as tmp:
             s = M.Strata(Path(tmp), root)
             t = M.Tools(s)
-            with mock.patch.object(s, "hardware", return_value=hw), mock.patch.object(s, "disk_free", return_value=5000.0), contextlib.redirect_stdout(io.StringIO()):
+            # The Hy4 GGUF catalog also probes the backend independently of
+            # Strata.hardware(). Use the simulated card for both probes.
+            backend = "metal" if hw.get("mac") else {"nvidia": "cuda", "amd": "hip", "intel": "sycl"}[hw["gpus"][0]["vendor"]]
+            with (mock.patch.object(s, "hardware", return_value=hw),
+                  mock.patch.object(engine_component, "detect_backend", lambda: (backend, "app-mode profile")),
+                  mock.patch.object(s, "disk_free", return_value=5000.0), contextlib.redirect_stdout(io.StringIO())):
                 models, families, contexts, _src = s.tables()
                 schema = next(d for d in t.defs() if d["name"] == "strata_install")["inputSchema"]
                 for family in families:

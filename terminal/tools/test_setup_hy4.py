@@ -251,6 +251,7 @@ class Offered(unittest.TestCase):
             self.assertEqual(got, out)
             self.assertEqual(seen[0][0][:2], [str(eng), "--export-tokenizer"])
 
+    @mock.patch.dict(os.environ, {"STRATA_HY4_SOURCE": "https://example.invalid/hy4"})
     def test_strata_mcp_install_plan_omits_qwen_drafter_flags_for_hy4(self):
         # #109 regression: strata_mcp install_plan for hy4-flash must not pass Qwen's --drafter mtp / --mtp
         with tempfile.TemporaryDirectory() as d:

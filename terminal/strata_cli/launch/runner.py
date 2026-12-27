@@ -2983,6 +2983,8 @@ class Runner:
             more = " " + next((m for m in plan.get("messages") or [] if "holds" in m), "")
             raise LaunchError(f"These files cannot be used as they are ({issues}).{more.rstrip()}",
                               "Choose the matching model in the list, or check that every shard is in the folder.", 5)
+        if fam == S.QWEN4_FAMILY and s.effort == "medium":
+            raise LaunchError(S.QWEN4_MEDIUM_ERROR, code=2)
         s.family, s.model = fam, model
         if S.is_hy4_gguf(s):
             from strata_control import hy4_flash

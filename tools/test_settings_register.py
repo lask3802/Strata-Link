@@ -36,6 +36,17 @@ class SettingsRegister(unittest.TestCase):
         self.assertEqual(missing, [], "the engine reads settings that are not in terminal/data/settings-register.json "
                                       "(run python tools/settings_register.py and give each a status): " + ", ".join(missing[:20]))
 
+    def test_metal_environment_switches(self):
+        reads, _ = sr.scan_engine()
+        entries = {e["name"]: e for e in self.entries}
+        for name, state, usage in (("STRATA_METAL_NEIGHBOURS", "on", "0 to disable"),
+                                   ("STRATA_DS4_METAL_CTX", "off", "even 0")):
+            with self.subTest(name=name):
+                e = entries[name]
+                self.assertEqual(sr._merge_parse(reads[name]), ("flag", state, None))
+                self.assertEqual((e["parse"], e["default_state"], e["code_default"]), ("flag", state, None))
+                self.assertIn(usage, sr.render_page([e]))
+
     def test_register_has_no_orphans(self):
         retired = {e["name"] for e in self.entries if e.get("status") == "retired" and e.get("retired_in")}
         orphans = sorted(self.registered - self.engine - retired)

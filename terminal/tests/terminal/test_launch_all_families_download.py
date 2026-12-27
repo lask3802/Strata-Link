@@ -38,6 +38,17 @@ class AllFamiliesLaunchDownloadTest(unittest.TestCase):
 
             walk(data)
 
+    def test_local_community_files_keep_their_size(self):
+        ap = argparse.ArgumentParser()
+        C.add_parsers(ap.add_subparsers())
+        with Home(), tempfile.TemporaryDirectory() as td:
+            cat = Catalog(src=TERMINAL_ROOT, root=Path(td), hardware=HW_12)
+            for size in ("IQ2_XXS", "IQ2_XS", "IQ3_XXS"):
+                a = ap.parse_args(["launch", "--family", "nemochonk", "--model", size.lower(),
+                                   "--model-path", str(Path(td) / f"{size}.gguf")])
+                s, _ = C.settings_from_args(a, catalog=cat)
+                self.assertEqual(s.model, size)
+
     def test_real_runner_plans_every_shipped_family_and_shorthand(self):
         cases = [
             ("nemochonk", "GSQ-RCO-IQ3_S", "GSQ-RCO-IQ3_S", "nemochonk"),
@@ -48,6 +59,8 @@ class AllFamiliesLaunchDownloadTest(unittest.TestCase):
             ("nemochonk", "IQ3_S", "GSQ-RCO-IQ3_S", "nemochonk"),
             ("nemochonk", "IQ2_S", "GSQ-RCO-IQ2_S", "nemochonk"),
             ("nemochonk", "IQ2_XXS", "GSQ-RCO-IQ2_XXS", "nemochonk"),
+            ("nemochonk", "IQ2_XS", "GSQ-RCO-IQ2_XS", "nemochonk"),
+            ("nemochonk", "IQ3_XXS", "GSQ-RCO-IQ3_XXS", "nemochonk"),
             ("nemochonk", "Ultra", "Ultra", "nemochonk"),
             ("nemochonk", "Compact", "Compact", "nemochonk"),
             ("hy4-flash", "IQ2_CH", "IQ2_CH", "hy4"),

@@ -2,7 +2,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { transform } from 'esbuild';
+import { build, transform } from 'esbuild';
+import { resolve } from "node:path";
+import { createRequire } from "node:module";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 
 const { code } = await transform(await readFile(new URL('../src/lib/native-fit.ts', import.meta.url), 'utf8'), { loader: 'ts', format: 'esm' });
 const { versionGroups, versionFit, recommendedVersions, PICK_NOTE } = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
@@ -106,8 +110,24 @@ test("the list is for one base model: the page passes only the chosen model's ve
   assert.ok(!/models=\{families\}/.test(screen));
 });
 
-test('the picker has no maker groups, and the technical lines sit behind Show details', () => {
+test('the picker has no maker groups', () => {
   assert.ok(!/VERSION_GROUPS|groupOpen|version-group/.test(source), 'no Swift / GSQ-RCO / Unsloth group headings');
   assert.ok(!/\(GSQ-RCO\)/.test(source), 'the maker is not part of the main name');
-  assert.match(source, /details \? <span className="version-row__tech" title=\{v\.credit \? tr\(v\.credit\) : undefined\}>/, 'maker, RAM + VRAM and the SSD figure are shown only with details on');
+});
+test('Show details includes the Inkling credit in the row text', async () => {
+  // Render the menu open and inline, without the browser portal.
+  const contents = source.replace('const [open, setOpen] = useState(false)', 'const [open, setOpen] = useState(true)')
+    .replace("import { FloatingMenu } from './FloatingMenu';", 'const FloatingMenu = ({children}) => children;');
+  const out = await build({
+    stdin: { contents, loader: 'tsx', resolveDir: resolve(import.meta.dirname, '../src/components') },
+    bundle: true, write: false, platform: 'node', format: 'cjs', jsx: 'automatic', external: ['react', 'react-dom'],
+  });
+  const mod = { exports: {} };
+  new Function('module', 'exports', 'require', out.outputFiles[0].text)(mod, mod.exports, createRequire(import.meta.url));
+  const version = v('inkling-2-mini', 'GSQ-RCO-IQ3_S', 12, { credit: 'GSQ + RCO by IST Austria DASLab, Apache-2.0' });
+  const text = details => renderToStaticMarkup(createElement(mod.exports.VersionPicker, {
+    versions: [version], selectedId: version.id, hardware: null, details,
+  })).replace(/<[^>]*>/g, '');
+  assert.match(text(true), /by IST Austria DASLab, Apache-2.0/);
+  assert.doesNotMatch(text(false), /by IST Austria DASLab, Apache-2.0/);
 });

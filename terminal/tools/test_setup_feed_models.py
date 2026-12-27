@@ -411,7 +411,9 @@ class TerminalAndApp(Base):
         s._hardware = lambda: {"os": "TestOS 1", "ram_gb": ram, "cpu": {"name": "Fake CPU", "cores": 12, "avx2": True, "avx512": False},
                                "gpus": [{"index": 0, "name": "NVIDIA GeForce RTX 5070", "vram_gb": 11.9, "arch": "120", "vendor": "nvidia",
                                          "problem": None, "usable": True}]}
-        return s, s.model_table({"ram_gb": ram, "gpus": [{"index": 0, "name": "x", "vendor": "nvidia", "vram_gb": 12.0, "usable": True}]})
+        # Hy4 GGUF availability also probes the backend outside s._hardware.
+        with mock.patch("strata_control.engine_component.detect_backend", return_value=("cuda", None)):
+            return s, s.model_table({"ram_gb": ram, "gpus": [{"index": 0, "name": "x", "vendor": "nvidia", "vram_gb": 12.0, "usable": True}]})
 
     @contextlib.contextmanager
     def ling32_released(self, released):

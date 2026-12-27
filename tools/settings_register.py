@@ -289,6 +289,10 @@ def _analyze(lines, i, name, fn, col):
     if cut:
         text = text[: len(first.split(name, 1)[0]) + len(name) + cut.start()]
     prev = lines[i - 1] if i > 0 else ""
+    # The 0 before this call initializes the memory counter, not the switch.
+    if name == "STRATA_METAL_NEIGHBOURS" and re.search(
+            r"\b(\w+)\s*==\s*nullptr\s*\|\|\s*std::atoi\(\1\)\s*!=\s*0\b", text):
+        return "flag", "on", None
     kind = None
     if _FLOAT_RE.search(text):
         kind = "float"
@@ -550,6 +554,10 @@ def _where(e):
 
 
 def _kind(e):
+    if e["name"] == "STRATA_DS4_METAL_CTX":
+        return "any value enables it, even 0. Unset to disable"
+    if e["name"] == "STRATA_METAL_NEIGHBOURS":
+        return "0 to disable"
     return {"flag": "on / off", "int": "number", "float": "number", "string": "text", "debug-gated": "on / off"}.get(e["parse"], e["parse"])
 
 

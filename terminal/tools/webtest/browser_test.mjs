@@ -184,6 +184,50 @@ test("math: off by default, drawn when switched on, source kept", async ({ brows
 const btnText = (page) => page.$eval("#unload-btn", (b) => b.textContent);
 const waitBtn = (page, text) => page.waitForFunction((t) => document.getElementById("unload-btn").textContent === t, { timeout: 8000 }, text);
 const posts = (mock, what) => mock.state.calls.filter((c) => c === "POST " + what).length;
+for (const scenario of ["metrics first", "target after grace period", "external change"]) {
+  test("Monitor model card: " + scenario, async ({ browser, mock }) => {
+    mock.state.loaded = true;
+    mock.state.modelControl = { enabled: true, this: "qwen4", models: [
+      { id: "qwen4", label: "Qwen4" }, { id: "ink", label: "Inkling" },
+    ] };
+    const page = await openPage(browser, mock, { hash: "#monitor" });
+    try {
+      await page.waitForSelector("#mc-unload:not(:disabled)", { visible: true });
+      if (scenario === "external change") {
+        mock.state.modelControl.this = "ink";
+        await page.evaluate(() => loadModelControl());
+      } else {
+        await page.select("#mc-model", "ink");
+        await page.click("#mc-load");
+        await page.waitForFunction(() => document.querySelector("#mc-state").innerText.includes("Switching"));
+        if (scenario === "metrics first") {
+          mock.state.model = "Inkling";
+          await page.waitForFunction(() => health.model === "Inkling", { timeout: 2500 });
+          // Only the health poll can trigger this reload.
+          page.once("framenavigated", () => { mock.state.modelControl.this = "ink"; });
+          await page.waitForNavigation({ timeout: 4500 });
+        } else {
+          mock.state.modelControl.this = "ink";
+          const reload = page.waitForNavigation({ timeout: 4500 });
+          await page.evaluate(() => {
+            const now = Date.now();
+            Date.now = () => now + 21000;
+            void loadModelControl();
+          });
+          await reload;
+        }
+      }
+      await page.waitForSelector("#mc-model option");
+      assert.deepEqual(await page.$$eval("#mc-model option", opts => opts.map(o => o.text)), ["Qwen4", "Inkling (this server)"]);
+      assert.equal(await page.$eval("#mc-model", el => el.value), "ink");
+    } finally {
+      delete mock.state.model;
+      delete mock.state.modelControl;
+      await page.close();
+    }
+  });
+}
+
 
 test("Monitor model card: unload and reload on the Monitor tab", async ({ browser, mock }) => {
   mock.state.loaded = true;

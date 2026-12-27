@@ -109,7 +109,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_DMA_BATCH` | number | NVIDIA and AMD, Intel Arc | [BATCHED_DMA.md](BATCHED_DMA.md), [DETAILS.md](DETAILS.md) |
 | `STRATA_DOORBELL_PLAIN` | on / off | Intel Arc | - |
 | `STRATA_DOWN_WS` | on / off | NVIDIA and AMD | [OLDER_GPUS.md](OLDER_GPUS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
-| `STRATA_DS4_METAL_CTX` | on / off | Mac | - |
+| `STRATA_DS4_METAL_CTX` | any value enables it, even 0. Unset to disable | Mac | - |
 | `STRATA_DS4_RAM_TIER` | number | NVIDIA and AMD | - |
 | `STRATA_DS4_READ_PIECES` | number | NVIDIA and AMD | - |
 | `STRATA_DS4_SLOT_KEEP` | number | NVIDIA and AMD | - |
@@ -1036,7 +1036,7 @@ version made it the default.
 | `STRATA_METAL_MMA_DENSE` | on / off | Mac | - | - |
 | `STRATA_METAL_MTP_OVERLAP` | on / off | Mac | v0.2.16 | - |
 | `STRATA_METAL_MTP_Q8` | on / off | Mac | v0.2.16 | [MAC.md](MAC.md) |
-| `STRATA_METAL_NEIGHBOURS` | number | Mac | - | - |
+| `STRATA_METAL_NEIGHBOURS` | 0 to disable | Mac | - | - |
 | `STRATA_METAL_QSA_SCORE_T` | on / off | Mac | - | - |
 | `STRATA_METAL_SUFFIX` | on / off | Mac | - | - |
 | `STRATA_METAL_TOPK_SPLIT` | on / off | Mac | - | - |

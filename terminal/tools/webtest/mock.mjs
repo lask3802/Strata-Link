@@ -45,11 +45,12 @@ export async function startMock({ port = 0, root = WEB, loaded = true, csp = tru
     const p = url.pathname.replace(/\/+$/, "");
     state.calls.push(`${req.method} ${p}`);
     const json = (code, body) => { res.writeHead(code, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
+    if (req.method === "POST" && p === "/model-control" && state.modelControl) return json(202, {});
     if (req.method === "GET") {
       if (p === "") return file(res, path.join(root, "index.html"), undefined, csp && PAGE_CSP ? { "Content-Security-Policy": PAGE_CSP } : {});
       if (p.startsWith("/web/")) return file(res, path.join(root, p.slice(5)), root);
       if (p.startsWith("/fonts/")) return file(res, path.join(root, "fonts", p.slice(7)), root);
-      if (p === "/health") return json(200, { status: "ok", max_context: 32768, model: "Mock-Model", images: true, image_generation: false, loaded: state.loaded, service: "strata" });
+      if (p === "/health") return json(200, { status: "ok", max_context: 32768, model: state.model || "Mock-Model", images: true, image_generation: false, loaded: state.loaded, service: "strata" });
       if (p === "/model-control" && state.modelControl) return json(200, state.modelControl);
       if (p === "/metrics") return json(200, metrics(state));
       if (p === "/mcp") return json(200, { servers: [], tools: 0 });
@@ -116,7 +117,7 @@ function metrics(state) {
   const spark = Array.from({ length: 30 }, (_, i) => 20 + 10 * Math.sin(i / 3));
   return {
     live: { state: state.loaded ? "idle" : "unloaded", queued: 0 },
-    engine: { model: "Mock-Model", version: "0.0", max_context: 32768, expert_slots: 1200, expert_cache_mib: 9000 },
+    engine: { model: state.model || "Mock-Model", version: "0.0", max_context: 32768, expert_slots: 1200, expert_cache_mib: 9000 },
     hardware: { gpu_util: 35, gpu_mem_used: 9e9, gpu_mem_total: 12e9, gpu_temp: 61, gpu_power: 140, cpu: 22, ram_total: 64e9, ram_used: 30e9, disk_read_mb: 5 },
     hardware_static: { gpu_name: "Mock GPU", cpu_name: "Mock CPU", threads: 16, cores: 8, psutil: true },
     history: { tok_s: spark, gpu_util: spark, gpu_mem_used: spark, gpu_temp: spark, gpu_power: spark, cpu: spark, disk_read_mb: spark, gpu_pcie_rx_mb: spark, prefill_tok_s_mean: spark },

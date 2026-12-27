@@ -6335,13 +6335,15 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-    if (o.prefill_auto && (o.no_prefill_borrow || o.expert_profile.empty())) {
+    auto own_auto_prefill = [&] {
+        if (!o.prefill_auto) return;
         o.prefill_own_from_auto = !o.prefill_own_keep_chunk;
         o.prefill_auto = false;       // nothing to lend from: the buffers are reserved for the session, so keep them small
         // 0.2.8 Strix Halo: the gfx1151 rule above chose a chunk that fits this box; the "keep them small" 2048 would throw
         // the whole 8K prompt back into 4 chunks (measured: 2048 against 8192 costs ~26% of an 8K prompt on this box).
-        o.prefill_chunk = o.prefill_own_keep_chunk ? o.prefill_chunk : 2048;
-    }
+        o.prefill_chunk = o.prefill_own_keep_chunk ? o.prefill_chunk : std::min<int64_t>(o.prefill_chunk, 2048);
+    };
+    if (o.no_prefill_borrow || o.expert_profile.empty()) own_auto_prefill();
     if (!have_tokens && o.serve) {   // plan v0.3 P8: requests bring their own tokens
         o.tokens = {248045};
         o.max_new = 1;
@@ -8830,6 +8832,28 @@ int main(int argc, char** argv) {
     // `layer_ms`, so on four GPUs the free VRAM a placement leaves for expert caches - the whole point of
     // the search - never entered it.  It does now; see the ns == 4 branch below.
     // STRATA_SPLIT_MISS_MS tunes the miss cost (a slower CPU: higher).
+    auto fixed_file_decode = [&] {
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+        // With mapped files, a stage-local cache hit can switch a row from CPU
+        // to GPU rounding. Use the zero-slot verifier for deterministic decode.
+#if defined(STRATA_HAVE_Q4S)
+        if (strata::kernels::cpu::expert_layout().sk) return false;
+#endif
+        return g_deterministic && !g_repeatable && o.serve && native_pack &&
+            !o.resident_cpu_experts && !profile.empty() && !o.no_pool && !multi_gpu &&
+            !peer_on(o) && !remote_caches && stages.empty();
+#else
+        return false;
+#endif
+    };
+    auto use_owned_prefill = [&] {
+        o.expert_cache = 0;
+        o.adapt_swaps = 0;
+        o.no_prefill_borrow = true;
+        own_auto_prefill();
+    };
+    // Budget for owned buffers from the start, including the worker's I/O rings.
+    if (o.mmap_experts && fixed_file_decode()) use_owned_prefill();
     // THE PROMPT PATH'S BUFFERS ARE BORROWED FROM THE CACHE, NOT WITHHELD BESIDE IT.  With borrowing the cache
     // is sized first and at full size, and the prompt path is laid out in the tail of it (`Prefill::relayout`),
     // so it withholds no VRAM of its own and this reserve is zero.  Only without borrowing - no profile to fill
@@ -12405,22 +12429,15 @@ int main(int argc, char** argv) {
         o.expert_cache = 0;
     }
 #endif
-#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
-    // Mapped GGUF misses cannot use the pinned PCIe path. A stage filters the profile
-    // and adapts it independently, so a cache hit can switch a row from CPU to GPU
-    // rounding. Use the existing zero-slot verifier for deterministic file-backed
-    // decode. The prompt still runs on the GPU with its own buffers.
-    const bool fixed_mapped_decode = g_deterministic && !g_repeatable && o.serve && native_pack && srcp == &src &&
-        !o.resident_cpu_experts && !profile.empty() && !o.no_pool && !multi_gpu &&
-        !peer_on(o) && !remote_caches && stages.empty();
-#else
-    constexpr bool fixed_mapped_decode = false;
-#endif
+    // An arena allocation can fall back to a mapped file. Apply the same owned
+    // buffer limit then, before sizing the cache or allocating any prefill buffers.
+    const bool fixed_mapped_decode = srcp == &src && fixed_file_decode();
     if (fixed_mapped_decode) {
-        o.expert_cache = 0;
-        o.adapt_swaps = 0;
-        o.no_prefill_borrow = true;
+        use_owned_prefill();
         pf_borrow = false;
+        // Only explicitly requested checkpoints may reuse a prefix. The remote
+        // protocol pairs each such checkpoint with the worker's layer state.
+        if (!o.prompt_cache_explicit) o.prompt_cache = 0;
         std::fprintf(stderr, "strata serve: deterministic Qwen4: mapped experts use CPU decode "
                              "(no pinned PCIe path, VRAM expert cache disabled)\n");
     }
@@ -34811,12 +34828,12 @@ int main(int argc, char** argv) {
             // (the conversation so far), a checkpoint there, then the new turn's header.  The next request of the same
             // chat renders the same history - but not always the same header or the thinking of this reply - so that
             // checkpoint is the one it reuses.
-            // A remote main defaults to no checkpoints. Still cut at the same tokens
-            // as solo: a different final window can change a close greedy pick.
+            // Both deterministic paths default to no checkpoints. Keep the original
+            // solo cuts: a different final window can change a close greedy pick.
             // checkpoint_at is a no-op with zero slots. Explicit --prompt-cache 0
             // keeps the uncut prompt on both paths.
             const bool turn_cuts = o.prompt_cache > 0 ||
-                (fixed_mapped_decode && remote_main && !o.prompt_cache_explicit);
+                (fixed_mapped_decode && !o.prompt_cache_explicit);
             int64_t turn_at = -1;
             if (turn_cuts && o.turn_token >= 0)
                 for (int64_t i = n - 1; i > resume; --i)
@@ -34862,7 +34879,7 @@ int main(int argc, char** argv) {
             }();
             // Only add a snapshot; the existing token and image checks still decide reuse.
             // #6533: allow final turns up to 16384 tokens so branching follow-ups still find the message boundary.
-            const int64_t message_at = message_checkpoint && !multi_gpu && o.prompt_cache > 0
+            const int64_t message_at = message_checkpoint && !multi_gpu && turn_cuts
                 ? strata::program::message_checkpoint_boundary(ids, resume, turn_at, o.turn_token, 8192, 16384) : -1;
             // pin=N (opt-in): one more place the prompt is read to and checkpointed.  One pinned prefix at a time: a
             // new pin replaces the old; it needs room for the root, the pin and a rotating checkpoint

@@ -130,7 +130,7 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
     const on = v.id === selectedId, have = !!downloaded?.has(v.id) && !v.custom;       // a custom build has its own "Custom" tag instead of "Downloaded": its files are the person's own
     const onDisk = !have && !v.custom && v.files_on_disk === true;
     const state = versionFit(v, hardware, cache);
-    const technical = [makerOf(v), need(v, true)].filter(Boolean).join(' · ');
+    const technical = [makerOf(v), need(v, true), v.credit ? tr(v.credit) : ''].filter(Boolean).join(' · ');
     const note = versionNote(v.model);
     const hint = plainVersionHint(v);
     const sizeText = have || v.custom
@@ -145,7 +145,7 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
         <span className="version-row__title"><strong>{versionName(v)}</strong>{tr(have || onDisk || v.offered === false || v.custom || nemoBadge ? <span className="version-row__tags">{tr(nemoBadge ? <span className={cx('version-tag', (nemoBadge === 'Smartest GGUF' || nemoBadge === 'Smallest GGUF') && 'version-tag--have')}>{tr(nemoBadge)}</span> : null)}{tr(v.custom ? <span className="version-tag version-tag--custom">{tr("Custom")}</span> : null)}{tr(have ? <span className="version-tag version-tag--have">{tr("Downloaded")}</span> : null)}{tr(onDisk ? <span className="version-tag version-tag--have">{tr("On disk")}</span> : null)}{tr(v.offered === false ? (v.sourceFamily === 'nemochonk' ? <span className="version-tag" title={v.offered_note ? tr(v.offered_note) : undefined}>{tr("Not available here yet")}</span> : <span className="version-tag">{tr("No longer offered")}</span>) : null)}{tr(have && v.update_available ? <span className="version-tag">{tr("Update available")}</span> : null)}</span> : null)}</span>
         {tr(!details && hint ? <span className="version-row__hint">{tr(hint)}</span> : null)}
         {tr(state === 'ssd' ? <span className="version-row__fit" data-fit={state}>{tr('may run slower')}</span> : null)}
-        {tr(details ? <span className="version-row__tech" title={v.credit ? tr(v.credit) : undefined}>{technical}{tr(note ? <><br/>{note}</> : null)}</span> : null)}
+        {tr(details ? <span className="version-row__tech">{technical}{tr(note ? <><br/>{note}</> : null)}</span> : null)}
       </span>
       <span className="version-row__size">{sizeText}</span>
     </button>;

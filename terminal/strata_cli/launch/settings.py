@@ -40,6 +40,7 @@ EFFORT_MODES = ("off", "low", "high", "xhigh")
 #: Qwen4-35B-A3B Loop adapter (qwen4_family.LOOP_*): `--loop on|off`, off unless asked
 LOOP_MODES = ("on", "off")
 QWEN4_FAMILY = "qwen4-35b-a3b"
+QWEN4_MEDIUM_ERROR = "Qwen4 does not support --effort medium. Choose off, low, high or xhigh."
 #: strata_control/split_engine.py MODES: the all-cards split engine on NVIDIA and AMD gfx1201 cards (auto = by itself where it is supported, the default)
 SPLIT_MODES = ("auto", "on", "off")
 #: Ling-3.2-Air (strata_control/ling32_family.py THINKING, TIERS; tests/terminal/test_ling32_launch.py keeps them the same)

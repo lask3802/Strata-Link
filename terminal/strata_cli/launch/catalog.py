@@ -749,7 +749,7 @@ class Catalog:
     def _all_families(self, families: dict) -> dict:
         return _merge_families(self, families)
 
-    def resolve(self, model: str, family: str | None = None) -> tuple[str, str]:
+    def resolve(self, model: str, family: str | None = None, *, download: bool = False) -> tuple[str, str]:
         """`iq3_xxs` or `IQ3_XXS` (and an optional family) -> (family, model); raises ValueError with the closest match."""
         if family == "hy4-flash":
             from strata_control import hy4_fit, hy4_gguf
@@ -769,6 +769,11 @@ class Catalog:
             resolved_n = nemochonk_family.resolve_build(model)
             if resolved_n in nemochonk_family.ALL_BUILDS:
                 return family, resolved_n
+            # Download shorthands overlap with community quant names on local files.
+            if download:
+                short = "GSQ-RCO-" + model.strip().upper()
+                if short in nemochonk_family.GSQRCO_BUILDS:
+                    return family, short
             own = next((n for n in nemochonk_family.COMMUNITY_SIZES if n.lower() == model.lower()), None)
             if own:
                 return family, own

@@ -363,7 +363,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         if found is not None:
             custom.use_installed(s, found)
         else:
-            s.family, s.model = catalog.resolve(a.model, a.family)
+            s.family, s.model = catalog.resolve(a.model, a.family, download=not a.model_path)
             s.custom_id = s.custom_label = None
             if not a.model_path:
                 s.model_path = None
@@ -407,8 +407,8 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
     if getattr(a, "thinking", None):                         # Ling-3.2-Air (strata_control/ling32_family.py): the chat template's thinking switch, serve's default
         s.thinking = a.thinking
     if getattr(a, "effort", None):                           # Qwen4-35B-A3B: the thinking effort (strata_control/qwen4_family.py EFFORTS)
-        if a.effort == "medium" and (s.family or a.family) == "qwen4-35b-a3b":
-            raise ValueError("Qwen4 does not support --effort medium. Choose off, low, high or xhigh.")
+        if a.effort == "medium" and (s.family or a.family) == S.QWEN4_FAMILY:
+            raise ValueError(S.QWEN4_MEDIUM_ERROR)
         s.effort = a.effort
     if getattr(a, "loop", None):
         s.loop = a.loop                                              # (whether it counts is decided per build and backend: check_qwen4 says "coming", derive_config leaves it out)
