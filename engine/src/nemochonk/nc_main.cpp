@@ -372,6 +372,15 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 std::fflush(stdout);
                 continue;
             }
+#ifdef NEMOCHONK_LINK
+            if (opts.nano && std::any_of(ids.begin(), ids.end(), [&](int id) {
+                    return id < 0 || id >= cfg.vocab_size;
+                })) {
+                std::printf("ERR token_out_of_range\n");
+                std::fflush(stdout);
+                continue;
+            }
+#endif
             if ((int)ids.size() > opts.max_ctx) {
                 std::printf("ERR prompt_exceeds_ctx\n");
                 std::fflush(stdout);
@@ -777,6 +786,9 @@ int main(int argc, char** argv) {
     bool do_info = false, do_bench = false, do_serve = false;
     NcHttpServerConfig http_cfg;
     int http_port = 0;
+#ifdef NEMOCHONK_LINK
+    bool stage_bind_given = false;
+#endif
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -810,9 +822,21 @@ int main(int argc, char** argv) {
             if (a == "--link-low-vram") { link.low_vram = true; continue; }
             auto value = nx();
             if (value.empty()) { std::fprintf(stderr, "Empty %s\n", a.c_str()); return 2; }
-            if (a == "--remote-stage") link.remote = value;
-            else if (a == "--stage-bind") link.bind = value;
-            else if (a == "--cvec") link.cvec = value;
+            if (a == "--remote-stage") {
+                const auto sep = value.rfind(':');
+                const auto service = sep == std::string::npos ? std::string{} : value.substr(sep + 1);
+                int port = 0;
+                if (!sep || service.empty() ||
+                    service.find_first_not_of("0123456789") != std::string::npos ||
+                    !parse_i32_safe(service, port) || port < 1 || port > 65535) {
+                    std::fprintf(stderr, "Expected --remote-stage HOST:PORT (1..65535)\n");
+                    return 2;
+                }
+                link.remote = value;
+            } else if (a == "--stage-bind") {
+                stage_bind_given = true;
+                link.bind = value;
+            } else if (a == "--cvec") link.cvec = value;
             else {
                 int& field = a == "--layer-split" ? link.split : a == "--stage-begin" ? link.begin : link.port;
                 if (!parse_i32_safe(value, field) || field <= 0) {
@@ -886,6 +910,12 @@ int main(int argc, char** argv) {
         print_usage();
         return 2;
     }
+#ifdef NEMOCHONK_LINK
+    if (stage_bind_given && !opts.nano->worker()) {
+        std::fprintf(stderr, "--stage-bind requires --stage-worker\n");
+        return 2;
+    }
+#endif
     if (do_info) return run_info(opts.model_dir);
 
     if (num_gpus_flag > 0 && !explicit_gpu_ids) {

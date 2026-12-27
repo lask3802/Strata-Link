@@ -9,6 +9,27 @@ import subprocess
 import time
 
 
+def check_options(engine, scratch, env):
+    # A missing params.json distinguishes reaching model loading from a CLI error.
+    base = [engine, "--model", str(scratch / "absent")]
+    def check(options, status, message):
+        r = subprocess.run(base + options, input=b"", capture_output=True, env=env, timeout=15)
+        assert r.returncode == status and message in r.stderr.decode(), (options, r.returncode, r.stderr)
+
+    for endpoint in ("host", ":1", "host:", "host:0", "host:-1", "host:+1", "host: 1",
+                     "host:1 ", "host:abc", "host:1x", "host:65536", "host:117545", "host:" + "9" * 30):
+        check(["--remote-stage", endpoint, "--layer-split", "1", "--serve"], 2, "HOST:PORT")
+    for mode in ("--serve", "--info"):
+        check(["--stage-bind", "127.0.0.1", mode], 2, "requires --stage-worker")
+    for port in ("1", "019741", "65535"):
+        check(["--remote-stage", "127.0.0.1:" + port, "--layer-split", "1", "--serve"], 1, "params.json")
+    check(["--stage-bind", "127.0.0.1", "--stage-worker", "1", "--stage-begin", "1"], 1, "params.json")
+    for role in (["--nano-link"], ["--stage-worker", "19741", "--stage-begin", "20"],
+                 ["--remote-stage", "127.0.0.1:19741", "--layer-split", "20"]):
+        for spec in (["--mtp", "1"], ["--lookup", "3"]):
+            check(role + spec + ["--serve"], 2, "no speculation")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("engine", type=Path)
@@ -40,6 +61,7 @@ def main():
     for a, b in (("main", "worker"), ("worker", "main")):
         shutil.copyfile(out / a / "cert.pem", out / b / "peers" / f"{a}.pem")
 
+    check_options(engine, out, env)
     run("invalid-cut", common + ["--stage-worker", "19999", "--stage-begin", "40"], reject="1..39")
     run("invalid-scale", base + ["--cvec", f"{cvec}:nan", "--serve"], reject="NCV1")
     bad = out / "truncated.ncb"
@@ -69,11 +91,13 @@ def main():
     # Multiple independent requests on the same TLS connection, including
     # replay after a different prompt. EOF lets --serve drain all requests.
     prompts = [prompt, second, prompt]
-    commands = "".join(f"GEN 32 temp=0 seed=42 {','.join(p)}\n" for p in prompts)
+    commands = "GEN 1 262144\nGEN 1 1,-1\n" + "".join(f"GEN 32 temp=0 seed=42 {','.join(p)}\n" for p in prompts)
 
     def serve(name, extra):
         data, _ = run(name, common + extra + ["--serve"], commands)
-        assert b"READY 256 " in data and b"ERR " not in data
+        assert b"READY 256 " in data
+        assert [line for line in data.splitlines() if line.startswith(b"ERR ")] == [
+            b"ERR token_out_of_range", b"ERR token_out_of_range"]
         answers, tokens = [], []
         for line in data.decode().splitlines():
             if line.startswith("T "):

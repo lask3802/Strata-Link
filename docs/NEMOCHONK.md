@@ -1,6 +1,6 @@
 # Mistral 5 NemoChonk (`strata-nemochonk`)
 
-Native Strata multi-SM CUDA + cross-ISA CPU inference engine for the Mistral 5 NemoChonk architecture, loading both Hugging Face sharded safetensors (`params.json`, `tekken.json`, `consolidated-*.safetensors`) and multi-shard native GGUF across all 19 quant formats (`Q4_K`, `Q6_K`, `Q5_K`, `Q3_K`, `Q2_K`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, plus `MXFP4`, `F16`, `BF16`, `F32`) directly with zero external runtime dependencies.
+Native Strata multi-SM CUDA + cross-ISA CPU inference engine for the Mistral 5 NemoChonk architecture, loading both Hugging Face sharded safetensors (`params.json`, `tekken.json`, `consolidated-*.safetensors`) and multi-shard native GGUF across all 19 quant formats (`Q4_K`, `Q6_K`, `Q5_K`, `Q3_K`, `Q2_K`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, plus `MXFP4`, `F16`, `BF16`, `F32`) directly. The optional Nano Link build requires OpenSSL 1.1.1 or newer.
 
 Supports both preview scales natively from `params.json` or GGUF metadata:
 - **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (95.2B total, 6.7B active: 63.33 GB native BF16 + MXFP4 safetensors, 49.72 GiB Unsloth `UD-Q4_K_XL` native MXFP4 + dynamic K-quant GGUF + standalone `mtp-Q8_0.gguf` + `mmproj-BF16.gguf`, or 55.00 GiB `Q4_K_M` GGUF)
@@ -119,7 +119,10 @@ STRATA_STAGE_TLS="$PWD/main-tls" "$bin" "${common[@]}" --remote-stage 127.0.0.1:
   --chat 'Count from 1 to 12.' --reasoning none --gen 32 --temp 0
 ```
 
+Use a decimal port from 1 through 65535. Only the worker accepts `--stage-bind`.
 On separate hosts, set `--stage-bind` to the worker's private interface and use that address on the main side.
+If the worker disconnects, wait until it is listening again, then restart the main process and resend the request.
+The main process does not reconnect automatically.
 Choose the same K from 1 through 39 on each side. K counts fused engine blocks, with 40 blocks for 72 logical
 sublayers. The main process owns [0,K), embedding, readout and sampling. The worker owns [K,40).
 Each keeps its own GDP and DSA state. A row carries 9,216 fp32 values each way over mutually authenticated
