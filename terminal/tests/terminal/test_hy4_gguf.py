@@ -327,6 +327,54 @@ class InstallEligibility(unittest.TestCase):
                         else:
                             self.assertNotIn("--models-dir", argv)
 
+    def test_legacy_partial_primary_resumes_in_its_own_library(self):
+        self.hw.update(gpus=[NV])
+        self.s.disk_free.return_value = 100.0
+        sizes = {name: hy4.size_of(name) for name in hy4.FILES}
+        for model in ("SQ-64", "SQ-96"):
+            with self.subTest(model=model), small_legacy_files(), mock.patch.object(hy4, "size_of", side_effect=sizes.get):
+                library = self.s.root / ("Strata-" + model)
+                os.environ.update(STRATA_MODELS_DIR=str(library), STRATA_HY4_SOURCE="")
+                folder = library / hy4.FAMILY
+                folder.mkdir(parents=True)
+                primary = hy4.build_file(model)
+                for name in hy4.files_of(model, True):
+                    (folder / name).write_bytes(bytes(16))
+                (folder / (primary + ".part")).write_bytes(b"x")
+                args = dict(family=hy4.FAMILY, model=model, data_dir=str(library), vision="yes")
+                self.launch.reset_mock()
+                for confirm in (False, True):
+                    with self.assertRaisesRegex(M.ToolError, "source"):
+                        self.tools.call("strata_install", dict(args, confirm=confirm))
+                self.launch.assert_not_called()
+
+                os.environ["STRATA_HY4_SOURCE"] = "https://example.invalid/legacy"
+                preview = self.tools.call("strata_install", args)["plan"]
+                gb = round(sizes[primary] / 1e9, 1)
+                self.assertEqual(preview["download_gb"], gb)
+                self.tools.call("strata_install", dict(args, confirm=True))
+                self.launch.assert_called_once()
+                plan, argv = self.launch.call_args.args
+                self.assertEqual(argv[argv.index("--models-dir") + 1], str(library))
+                for result in (preview, plan):
+                    self.assertEqual(result["model_folder"], str(folder))
+                    self.assertFalse(result["files_complete"])
+                    self.assertEqual((result["download_gb"], result["download_left_gb"]), (gb, gb))
+
+                child = library / "models" / hy4.FAMILY
+                child.mkdir(parents=True)
+                (folder / hy4.VISION_FILE).rename(child / hy4.VISION_FILE)
+                split = self.tools.call("strata_install", args)["plan"]
+                self.assertEqual(split["model_folder"], str(folder))
+                self.assertEqual(split["download_gb"], round((sizes[primary] + sizes[hy4.VISION_FILE]) / 1e9, 1))
+
+                for name in (primary, hy4.ENGRAM_FILE):
+                    (child / name).write_bytes(bytes(16))
+                complete = self.tools.call("strata_install", args)["plan"]
+                self.assertEqual(complete["model_folder"], str(child))
+                self.assertTrue(complete["files_complete"])
+                self.assertEqual(complete["download_gb"], 0)
+
     @small_legacy_files()
     def test_legacy_partial_engram_requires_a_source_unless_setup_marked_it_done(self):
         self.hw.update(gpus=[NV])

@@ -727,7 +727,7 @@ class Strata:
         except Exception:                               # noqa: BLE001 - the list never fails on this
             return False
 
-    def hy4_local_files(self, target: Path | None = None) -> dict:
+    def hy4_local_files(self, target: Path | None = None) -> tuple[dict, dict[str, Path]]:
         """Keep the files in each folder together. An explicit data_dir limits the search to that folder."""
         data = target or self.data_dir()
         bases = [data / "models", data / "Models"]
@@ -740,17 +740,22 @@ class Strata:
                 bases.append(target)
         return self._hy4_files_by_base(bases)
 
-    def _hy4_files_by_base(self, bases) -> dict:
+    def _hy4_files_by_base(self, bases) -> tuple[dict, dict[str, Path]]:
+        """Return usable files by folder and the first resume folder for each unfinished file."""
         from strata_control import hy4_family
-        local = {}
+        local, resume = {}, {}
         for base in dict.fromkeys(bases):
             files = hy4_family.local_files(base / hy4_family.FAMILY)
             # A pinned size alone is not enough for a partial download. A setup finish mark wins.
-            ready = {name: p for name, p in files.items()
-                     if not p.with_name(p.name + ".part").exists() or self.setup_module().done(p)}
+            ready = {}
+            for name, p in files.items():
+                if p.with_name(p.name + ".part").exists() and not self.setup_module().done(p):
+                    resume.setdefault(name, base)
+                else:
+                    ready[name] = p
             if ready:
                 local[base] = ready
-        return local
+        return local, resume
 
     @staticmethod
     def hy4_build_base(local, model, vision, preferred=None):
@@ -772,7 +777,8 @@ class Strata:
             from strata_control import hy4_family
             if os.environ.get("STRATA_HY4_SHOW") == "1" or hy4_family.sources():
                 return True
-            return bool(self.hy4_local_files())
+            local, _ = self.hy4_local_files()
+            return bool(local)
         except Exception:                               # noqa: BLE001 - the list never fails on this
             return False
 
@@ -797,7 +803,7 @@ class Strata:
             sizes.extend(legacy)
         else:
             if local is None:
-                local = self.hy4_local_files()
+                local, _ = self.hy4_local_files()
             sizes.extend(m for m in legacy if any(hy4_family.build_file(m) in files for files in local.values()))
         return sizes
 
@@ -1530,7 +1536,7 @@ class Strata:
             return None, None
         if d.get("hy4"):
             from strata_control import hy4_family
-            local = self._hy4_files_by_base(bases if bases is not None else self._candidate_models_dirs())
+            local, _ = self._hy4_files_by_base(bases if bases is not None else self._candidate_models_dirs())
             base = self.hy4_build_base(local, model, True)
             if base is None:
                 return None, None
@@ -3897,7 +3903,9 @@ class Tools:
         target = self.check_data_dir(data_dir) if data_dir else s.data_dir()
         hw = s.hardware()
         hy4 = s.hy4_size("hy4-flash", model) if family in (None, "hy4-flash") and model else None
-        hy4_local = s.hy4_local_files(target if data_dir else None) if hy4 and not hy4.get("gguf") else None
+        hy4_local = None
+        if hy4 and not hy4.get("gguf"):
+            hy4_local, hy4_resume = s.hy4_local_files(target if data_dir else None)
         models, families, contexts, _src = s.install_tables(hw, hy4_local)
         hy4_sizes = families.get("hy4-flash", {}).get("install_sizes", [])
         if (family == "hy4-flash" or hy4) and not hy4_sizes:
@@ -4033,11 +4041,13 @@ class Tools:
             md = {**md, "download_gb": 0.0 if gguf_dir else round(sum((hy4_gguf.size_of(n) or 0) / 1e9 for n in hy4_gguf.files_of(model, vision != "no", dfly=dfly_req) if n not in have_files), 1)}
         elif md.get("hy4"):                                     # Hy4-Flash: the files are in <models>/hy4-flash (the build, the shared Engram shard); the disk need is what is not there yet
             from strata_control import hy4_family
-            local = hy4_local if hy4_local is not None else s.hy4_local_files(target if data_dir else None)
-            # An explicit target is itself a candidate only for the desktop's selected library.
-            legacy_base = s.hy4_build_base(local, model, vision != "no", preferred=target) or target / "models"
+            if hy4_local is None:
+                hy4_local, hy4_resume = s.hy4_local_files(target if data_dir else None)
+            # Only fall back to a partial primary after complete sets and usable primaries.
+            legacy_base = (s.hy4_build_base(hy4_local, model, vision != "no", preferred=target)
+                           or hy4_resume.get(hy4_family.build_file(model)) or target / "models")
             have_dir = legacy_base / hy4_family.FAMILY
-            have_files = local.get(legacy_base, {})
+            have_files = hy4_local.get(legacy_base, {})
             missing = [n for n in hy4_family.files_of(model, vision != "no") if n not in have_files]
             if missing and not md["offered"] and not gguf_dir:
                 raise ToolError(f"Hy4-Flash {model} needs a legacy source or local files: {', '.join(missing)}")
