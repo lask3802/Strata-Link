@@ -76,9 +76,9 @@ QWEN35_PATTERN = (
 # JoyAI and Hunyuan-dense).  UNLIKE the single-pattern families it is a SEQUENCE: each pattern splits the pieces the
 # one before it left (a span a pattern does not match stays a piece of its own), so digits (runs of 1..3) and CJK
 # runs are cut out before the general word / punctuation / whitespace pattern sees the rest.
-# Hy4-Flash (GGUF tokenizer.ggml.pre "hy_v4") splits like the deepseek3 sequence; no other name is added here (a model whose pre-tokenizer
-# is another type is still refused with its name).
-DEEPSEEK3_PRES = ("hy_v4",)
+# Hy4-Flash (GGUF tokenizer.ggml.pre "hy_v4") and DeepSeek-V4.1-Flash-1214 GGUFs ("joyai-llm") split like the
+# deepseek3 sequence; any other unknown pre-tokenizer name is still refused with its name.
+DEEPSEEK3_PRES = ("hy_v4", "joyai-llm")
 
 DEEPSEEK3_PATTERNS = (
     r"\p{N}{1,3}",
@@ -99,6 +99,9 @@ O200K_PATTERN = (
     r"|\s+"
 )
 O200K_PRES = ("o200k", "o200k_base", "gpt-4o", "inkling", "inkling2")
+# Muse Glimmer's `tokenizer.ggml.pre` is "llama4": llama.cpp maps it to the GPT4O rule and leaves ignore_merges OFF
+# (src/llama-vocab.cpp: the llama4 arm sets clean_spaces = false only), unlike the o200k names above.
+LLAMA4_PRES = ("llama4",)
 # Qwen4 (`tokenizer.ggml.pre = "qwen4"`) uses the qwen35 splitting rule with ignore_merges=true (llama.cpp src/llama-vocab.cpp).
 IGNORE_MERGES_PRES = O200K_PRES + ("qwen4",)
 
@@ -198,7 +201,7 @@ def pre_tokenizer_kind(pre) -> str | None:
         return "tekken"
     if p.startswith("deepseek") or p in DEEPSEEK3_PRES:
         return "deepseek3"
-    if p in O200K_PRES:
+    if p in O200K_PRES or p in LLAMA4_PRES:
         return "o200k"
     return None
 
@@ -667,13 +670,15 @@ class PromptEncoder:
 
 # ------------------------------------------------------------------ the pack's tokenizer/ directory
 def extract_dir(gguf_path, tok_dir) -> dict:
-    """Write the tokenizer directly into `tok_dir/` (vocab.json, merges.txt, token_type.json, tokenizer.json, chat_template.jinja)."""
+    """Write the tokenizer directly into `tok_dir` (e.g. `<pack>/tokenizer` or any explicit serve tokenizer path)."""
     out = pathlib.Path(tok_dir)
     out.mkdir(parents=True, exist_ok=True)
     tk = Tokenizer.from_gguf(gguf_path)
     kind = pre_tokenizer_kind(tk.pre)
     if kind == "o200k":
         pat, src = O200K_PATTERN, "o200k / Inkling-2-Mini pre_tokenizer"
+    elif kind == "deepseek3":
+        pat, src = list(DEEPSEEK3_PATTERNS), "deepseek3 sequence pre_tokenizer"
     elif kind == "tekken":
         pat, src = TEKKEN_PATTERN, "Tekken / Nemotron Cascade 3 pre_tokenizer (LLAMA_VOCAB_PRE_TYPE_TEKKEN)"
     else:

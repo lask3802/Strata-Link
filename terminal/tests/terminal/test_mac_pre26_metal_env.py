@@ -207,7 +207,13 @@ class EngineReading(unittest.TestCase):
                     if m.start() - (txt.rfind("\n", 0, m.start()) + 1) > text.find("//") >= 0 or text.lstrip().startswith("//"):
                         continue
                     sites.setdefault(p.relative_to(self.metal).as_posix(), []).append(pat)
-        self.assertEqual(sorted(sites), ["src/engine/prompt_chain.inc", "src/engine/window.cpp"], sites)
+        # DeepSeek builds its own executable. Keep its MPP sites separate from Qwen's pre-26 guards.
+        cmake = self.read("CMakeLists.txt")
+        self.assertEqual(cmake.count("ds4_finish.cpp"), 1)
+        self.assertIn("${DS4_METAL}/ds4_finish.cpp", cmake.split("set(STRATA_DS4_SOURCES", 1)[1].split(")", 1)[0])
+        self.assertEqual(cmake.count("${STRATA_DS4_SOURCES}"), 1)
+        self.assertIn("add_executable(strata_ds4 ${STRATA_DS4_SOURCES}", cmake)
+        self.assertEqual(sorted(sites), ["src/dsv41/ds4_finish.cpp", "src/engine/prompt_chain.inc", "src/engine/window.cpp"], sites)
 
     def test_each_site_is_behind_its_guard(self):
         window = self.read("src/engine/window.cpp")

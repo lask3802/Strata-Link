@@ -281,7 +281,8 @@ class MainLogTest(LogCase):
     def test_which_lines_are_errors(self):
         """Each remote-stage line of the engine (src/program/generate.cpp, main-next 3db1c468) as it prints it: the
         ones that say how it goes leave a made link as it is; the link's errors (src/net/stage_link.cpp) end it."""
-        info = ["strata serve: remote stage: checkpoint 3 at 900 tokens saved on the worker",
+        info = ["strata serve: remote stage: the worker has reconnected",
+                "strata serve: remote stage: checkpoint 3 at 900 tokens saved on the worker",
                 "strata serve: remote stage: checkpoint 3 at 900 tokens restored on both sides",
                 "strata serve: remote stage: continuing the live session at 900 tokens",
                 "strata serve: remote stage: the worker's hello predates the K/V element check: --kv must match by "
@@ -317,6 +318,11 @@ class MainLogTest(LogCase):
                   "remote stage: unexpected reply to hello (type 3, 12 bytes)",
                   "remote stage: bad message magic (not a Strata stage peer?)",
                   "remote stage: a window's rows are not T whole rows",
+                  "remote stage: bad batch window arguments",
+                  "remote stage: a batch window's rows are not S whole rows",
+                  "remote stage: bad batch commit",
+                  "remote stage: the worker has 2 batch slots (start it with --batch 3 or more)",
+                  "remote stage: worker does not advertise kStageCapSessionSlot (refusing batch-slot SessionPut)",
                   "remote stage: an empty position table",
                   "remote stage (worker): CUDA error: out of memory"]
         for text in errors:
@@ -357,13 +363,14 @@ class MainLogTest(LogCase):
             s = ml.poll(self.log, None, 0)
             self.assertIsNone(s["error"], line)
         # every error text src/net/stage_link.cpp has, as its literal starts
-        src = Path(__file__).resolve().parents[1] / "src" / "net" / "stage_link.cpp"
+        src = Path(__file__).resolve().parents[2] / "engine" / "src" / "net" / "stage_link.cpp"
         if not src.exists():
             self.skipTest("no engine source here")
         literals = set(re.findall(r'"(remote stage(?: \(worker\))?: [^"\\]*)', src.read_text(encoding="utf-8")))
         self.assertGreater(len(literals), 15)
         for lit in literals:
-            self.assertTrue(stages.MainLog.ERROR.search("strata serve: " + lit + "x"), lit)
+            suffix = "2 batch slots (start it with --batch 3 or more)" if lit.endswith("the worker has ") else "x"
+            self.assertTrue(stages.MainLog.ERROR.search("strata serve: " + lit + suffix), lit)
 
     def test_from_the_first_start_and_a_long_log(self):
         """Restarts before the first look count (read from this server's first start), and a log too long to read

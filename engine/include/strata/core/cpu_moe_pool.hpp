@@ -69,8 +69,8 @@ inline bool stage_pcie_capable(bool stage_worker, int64_t n_layers, int64_t own_
 /// Thresholds governing universal dynamic CPU-miss activation and online calibration.
 struct CpuMoePolicyThresholds {
     double cpu_on_pool_frac = 0.99;   ///< Dormant when pool_frac >= this; active whenever any spill occurs
-    double cpu_off_link_gbs = 20.0;   ///< Below this H2D link speed (GB/s), always favor concurrent CPU-miss
-    double fast_link_ratio  = 0.80;   ///< On fast links (>= cpu_off_link_gbs), jump to pcie_frac=1.0 when link >= ratio * R_cpu and misses fit staging
+    double cpu_off_link_gbs = 10.0;   ///< Links >= this (GB/s; PCIe 3.0/4.0/5.0) may switch to pure DMA when CPU pool loses
+    double fast_link_ratio  = 0.80;   ///< On very fast links (>= 20 GB/s), jump to pcie_frac=1.0 when link >= ratio * R_cpu and misses fit staging
     double share_ceiling    = 0.95;   ///< Upper clamp for hybrid CPU+PCIe share before DMA-only jump
     double share_floor      = 0.10;   ///< Lower clamp for non-zero hybrid PCIe share
     int    batch_dma_max_rows = 4;    ///< Never drop CPU workers (pcie_frac=1.0) on wide batches where misses exceed staging_cap

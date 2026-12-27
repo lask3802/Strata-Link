@@ -150,3 +150,16 @@ def test_published_file_name_with_no_observed_experts_does_not_crash(tmp_path):
             mock.patch.object(models, "_QWEN4_HEADERS", {}):
         plan = models.plan_import(str(path))
     assert "missing_or_unexpected_expert_quantization" in plan["issues"]
+
+
+@pytest.mark.parametrize("effort", ["medium", "low"])
+def test_effort_after_family_detection(tmp_path, effort):
+    files_in(tmp_path)
+    with Home(), mock.patch.object(Catalog, "hardware", return_value=HW_12):
+        code, out, err = run_cli(["launch", "--model-path", str(tmp_path), "--context", "64k",
+                                  "--effort", effort, "--plan", "--no-tui"])
+    if effort == "medium":
+        assert code == 2, err or out
+        assert "Qwen4 does not support --effort medium" in err + out
+    else:
+        assert code == 0, err or out

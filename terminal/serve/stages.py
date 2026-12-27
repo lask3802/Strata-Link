@@ -105,7 +105,9 @@ class MainLog:
                        r"the peer closed the connection|the two sides differ|"
                        r"the wait was cancelled|the worker refused|the worker was started without --vision|"
                        r"refused the worker at|no TLS credentials|"
-                       r"unexpected reply|bad message magic|a window's rows|an empty position table).*)")
+                       r"the worker has \d+ batch slots|worker does not advertise kStageCapSessionSlot|"
+                       r"bad batch window arguments|bad batch commit|unexpected reply|bad message magic|"
+                       r"a (?:batch )?window's rows|an empty position table).*)")
     # a scanned part of the log: the lines counted, and the lines looked for (the last of each kind; a start: a line
     # that begins "[strata]", as event() takes it; an error: the last line ERROR takes)
     COUNTED = {"connects": b" there (prompt chunk ", "relinks": b"): connected again"}

@@ -96,7 +96,20 @@ class ImportGraphTests(unittest.TestCase):
         for p in _sources():
             rel = p.relative_to(ROOT).as_posix()
             tree = ast.parse(p.read_text(encoding="utf-8"))
+            # Only the deferred update step may import setup to refresh stale defaults.
+            allowed = None
+            if rel == "strata_control/updater.py":
+                matches = [node for outer in tree.body
+                           if isinstance(outer, ast.FunctionDef) and outer.name == "_epoch_refresh_steps"
+                           for step in outer.body if isinstance(step, ast.FunctionDef) and step.name == "step"
+                           for block in step.body if isinstance(block, ast.Try)
+                           for node in block.body if isinstance(node, ast.Import)
+                           and len(node.names) == 1 and node.names[0].name == "setup"]
+                self.assertLessEqual(len(matches), 1)
+                allowed = next(iter(matches), None)
             for node in ast.walk(tree):
+                if node is allowed:
+                    continue
                 names = []
                 if isinstance(node, ast.Import):
                     names = [a.name for a in node.names]

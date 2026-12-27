@@ -123,6 +123,14 @@ void copy_file_simple(const std::filesystem::path& a, const std::filesystem::pat
     out << in.rdbuf();
 }
 
+// S1 only. getline flushes the tied stream before each read. The third
+// read starts after ServeInput has queued both BGEN lines.
+struct InputBarrier : std::streambuf {
+    std::atomic<int> reads{0};
+    int sync() override { ++reads; return 0; }
+};
+InputBarrier input_barrier;
+
 // CPU Main remote backend exercising the EXACT shared InkRemoteMainSession used by InkCudaBackend.
 class CpuRemoteMainBackend : public ink2::InkBackend {
 public:
@@ -130,6 +138,7 @@ public:
         : hp_(std::move(hp)), tls_dir_(std::move(tls_dir)), max_slots_(max_slots),
           local_max_ctx_(max_ctx), local_max_batch_(chunk) {}
 
+    bool gate_second_command = false;
     const char* backend_name() const noexcept override { return "cpu-remote-test"; }
     std::string device_info() const override { return "cpu-remote-test"; }
     ink2::BackendStats stats() const override {
@@ -304,6 +313,18 @@ public:
             }
         }
 
+        // Slot 0 has already emitted two tokens. Hold its next decode
+        // until the reader has queued the command that resets slot 1.
+        if (gate_second_command && N == 1 && batch.slot_ids[0] == 0 && batch.pos[0] == 5) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (input_barrier.reads.load() < 3) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    err = "timed out waiting for S1 second command";
+                    return false;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
         if (!dec_orig.empty()) {
             const int B = (int)dec_orig.size();
             std::vector<float> tx((size_t)kInV * B * kH, 0.f), rx((size_t)kOutV * B * kH, 0.f);
@@ -358,7 +379,6 @@ struct StatefulWorker {
     std::atomic<int> kv_limit{0};
     std::atomic<int> drop_on_save_ckpt{0};
     std::atomic<int> drop_on_reset_slot{-1};
-    std::atomic<int> step_delay_ms{0};
     std::atomic<int> shrink_on_next_hello_chunk{0};
     std::atomic<int> shrink_on_next_hello_ctx{0};
     std::atomic<int> max_seen_chunk{0};
@@ -423,8 +443,6 @@ struct StatefulWorker {
             };
             h.step = [&](int M, int mode, int slot0, int p0, bool, const int32_t* sl, const int32_t* ps,
                          const float* in, int, float* out, int& ov, int& tv, std::string& serr) {
-                int dms = step_delay_ms.load();
-                if (dms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(dms));
                 if (!guard.validate_step(M, mode, slot0, p0, sl, ps, serr)) return false;
                 int mp = (mode == 0) ? (p0 + M - 1) : 0;
                 if (mode == 1) for (int r = 0; r < M; ++r) mp = std::max(mp, ps[r]);
@@ -556,7 +574,7 @@ struct ServeChild {
     }
 };
 
-ServeChild spawn_child(const char* exe, const std::string& hp, const std::string& tls_dir, int parallel, int max_ctx) {
+ServeChild spawn_child(const char* exe, const std::string& hp, const std::string& tls_dir, int parallel, int max_ctx, bool gate = false) {
     int p_in[2], p_out[2];
     if (pipe(p_in) != 0 || pipe(p_out) != 0) std::abort();
     pid_t pid = fork();
@@ -569,7 +587,7 @@ ServeChild spawn_child(const char* exe, const std::string& hp, const std::string
         char* argv_c[] = {
             const_cast<char*>(exe), const_cast<char*>("--serve-child"),
             const_cast<char*>(hp.c_str()), const_cast<char*>(tls_dir.c_str()),
-            const_cast<char*>(par_s.c_str()), const_cast<char*>(ctx_s.c_str()), nullptr
+            const_cast<char*>(par_s.c_str()), const_cast<char*>(ctx_s.c_str()), gate ? const_cast<char*>("--gate-second") : nullptr, nullptr
         };
         execv(exe, argv_c);
         _exit(127);
@@ -592,10 +610,10 @@ bool wait_ready(ServeChild& sc) {
 
 void run_scenario_1_active_decode_reconnect(const char* exe, const std::string& dm,
                                             std::shared_ptr<TlsCredentials> cred_w) {
-    StatefulWorker wk; wk.cred = cred_w; wk.step_delay_ms.store(25); wk.start();
+    StatefulWorker wk; wk.cred = cred_w; wk.start();
     CHECK(wk.bound_port.load() > 0, "S1 worker bound");
     const std::string hp = "127.0.0.1:" + std::to_string(wk.bound_port.load());
-    auto sc = spawn_child(exe, hp, dm, 4, 64);
+    auto sc = spawn_child(exe, hp, dm, 4, 64, true);
     CHECK(wait_ready(sc), "S1 child emitted READY");
     std::string line;
 
@@ -1011,6 +1029,11 @@ int main(int argc, char** argv) {
         if (!be.init(mf, cfg.bopts, err)) {
             std::fprintf(stderr, "child init err: %s\n", err.c_str());
             return 2;
+        }
+        static std::ostream barrier_stream(&input_barrier);
+        if (argc >= 7 && std::string(argv[6]) == "--gate-second") {
+            be.gate_second_command = true;
+            std::cin.tie(&barrier_stream);
         }
         int rc = ink2::run_serve_loop(cfg, mf, be);
         ink2::leave_after_quit(rc);

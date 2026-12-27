@@ -12,12 +12,36 @@ follow timing:
 
 `--deterministic` (engine), `STRATA_DETERMINISTIC=1` (any launcher) or `strata launch --deterministic` takes both out:
 
-- every expert that is not already on the graphics card is computed on the graphics card (`--pcie-frac 1`, unless you give your own `--pcie-frac`);
+- experts in pinned memory that miss the cache run on the graphics card (`--pcie-frac 1`, unless you give your own `--pcie-frac`);
 - the prompt does not use CPU experts (`STRATA_PREFILL_CPU_SHARE=0`, unless you set it yourself);
 - the window sizes follow a fixed cost table, not the round times (`STRATA_SPEC_FIXED=1`, unless you set it yourself).
 
 The engine prints one line at the start when it is on. **It is off unless you ask for it**, and with it off nothing changes (checked: the
 logits of the old and the new build are byte-identical).
+
+## Qwen4 GGUF on CUDA
+
+When serving Qwen4 GGUF with an expert profile and the CPU pool, deterministic mode uses the
+CPU for routed expert decode. This applies to a single GPU and a remote stage. It covers both
+`--mmap-experts` and automatic placement. If the expert arena does not fit, one process may keep
+a copy in RAM while another reads the file. Both still use the CPU. A GPU cache hit or a PCIe
+transfer could otherwise move an expert to the GPU, which rounds its result differently.
+This mode overrides the expert cache size and PCIe fraction and can slow down answers.
+An explicit `--resident-cpu-experts` selects a separate placement policy.
+
+By default, a single process and a remote main read ordinary prompts from the start, with the
+same cuts at turn and message boundaries. Long follow-ups can take longer. A single process
+can still save and restore a session, including on unload. Local split serving can still hand
+a prompt from the prefill engine to the decode engine. A restore lets the next request reuse
+the matching prefix. Later requests start cold again.
+
+Use `--prompt-cache 0` to skip the cuts and disable session files and handoff. To reuse prefixes
+automatically, set the same positive count on the single process and the remote main. The worker
+keeps its part of each remote checkpoint. Remote session files also require a positive count
+on the main and a [session directory on the worker](remote-stage/SESSIONS.md).
+
+With no expert cache to borrow from, `--prefill auto` starts with buffers for at most 2048
+tokens. A fixed `--prefill N` still requests N tokens. Use the same size on both ends.
 
 ## What was measured
 

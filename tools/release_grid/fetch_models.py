@@ -80,7 +80,8 @@ def make_pins(repo_root: Path) -> dict:
     out["ink/mmproj-BF16"] = {"folder": "Inkling-2-Mini-mmproj-BF16", "files": [
         {"name": ink.MMPROJ_BF16_FILE, "bytes": ink.LEGACY_FILES[ink.MMPROJ_BF16_FILE][0], "sha256": ink.LEGACY_FILES[ink.MMPROJ_BF16_FILE][1],
          "url": "%s/%s" % (ink.hf_base(ink.UNSLOTH_REPO, ink.UNSLOTH_OLD_COMMIT), ink.MMPROJ_BF16_FILE)}]}
-    hsrc = json.loads((repo_root / "terminal" / "data" / "hy4-sources.json").read_text(encoding="utf-8"))["sources"][0]["base"]
+    # Historical SQ-64 grid cell only. Hy4.1 setup no longer publishes legacy pack sources.
+    hsrc = "https://huggingface.co/strata-engine/Hy4-Flash-Strata/resolve/main"
     for name in ("SQ-64",):
         fn = hy4.build_file(name)
         files = [fn, hy4.ENGRAM_FILE]

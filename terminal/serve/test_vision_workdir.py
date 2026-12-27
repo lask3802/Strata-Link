@@ -97,7 +97,7 @@ class RunningReader(unittest.TestCase):
         v.dir = self.tmp / "strata-vision-running"
         v.dir.mkdir()
         v.cache = {}
-        v.lock = threading.Lock()
+        v.lock = threading.RLock()  # Vision.encode can call restart while holding the reader lock, as in Vision.__init__
         v.max_tokens = 0
         v.proc = None
         v.stopped = True
