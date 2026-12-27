@@ -276,6 +276,51 @@ class InstallEligibility(unittest.TestCase):
         ling = self.tools.call("strata_install", {"family": "ling-3.2-air", "model": "SQ-96"})
         self.assertEqual(ling["plan"]["family"], "ling-3.2-air")
 
+    def test_desktop_legacy_library_is_used_only_when_it_is_the_requested_data_dir(self):
+        from strata_control import hy4_family as hy4
+        self.hw.update(gpus=[NV])
+        library = self.s.root / "Strata-library"
+        other = self.s.root / "Strata-other"
+        folder = library / hy4.FAMILY
+        folder.mkdir(parents=True)
+        # A different data root is not itself a library, even if it has a loose copy of this build.
+        (other / hy4.FAMILY).mkdir(parents=True)
+        os.environ.update(STRATA_MODELS_DIR=str(library), STRATA_SETTINGS_FILE=str(self.s.root / "settings.json"))
+        with mock.patch.dict(hy4.FILES, {name: (16, digest) for name, (_, digest) in hy4.FILES.items()}):
+            for model in ("SQ-64", "SQ-96"):
+                for name in hy4.files_of(model, True):
+                    (folder / name).write_bytes(bytes(16))
+                    (other / hy4.FAMILY / name).write_bytes(bytes(16))
+                args = {"family": hy4.FAMILY, "model": model, "data_dir": str(library)}
+                for source in ("", "https://example.invalid/legacy"):
+                    os.environ["STRATA_HY4_SOURCE"] = source
+                    with self.subTest(model=model, source=source, target=library):
+                        preview = self.tools.call("strata_install", args)["plan"]
+                        self.launch.reset_mock()
+                        self.tools.call("strata_install", {**args, "confirm": True})
+                        self.launch.assert_called_once()
+                        plan, argv = self.launch.call_args.args
+                        for result in (preview, plan):
+                            self.assertEqual(result["model_folder"], str(folder))
+                            self.assertTrue(result["files_complete"])
+                            self.assertEqual((result["download_gb"], result["download_left_gb"]), (0, 0))
+                        self.assertIn("--models-dir", argv)
+                        self.assertEqual(argv[argv.index("--models-dir") + 1], str(library))
+                    with self.subTest(model=model, source=source, target=other):
+                        self.launch.reset_mock()
+                        request = {**args, "data_dir": str(other), "confirm": True}
+                        if not source:
+                            with self.assertRaisesRegex(M.ToolError, "source"):
+                                self.tools.call("strata_install", request)
+                            self.launch.assert_not_called()
+                        else:
+                            self.tools.call("strata_install", request)
+                            self.launch.assert_called_once()
+                            plan, argv = self.launch.call_args.args
+                            self.assertEqual(plan["model_folder"], str(other / "models" / hy4.FAMILY))
+                            self.assertFalse(plan["files_complete"])
+                            self.assertNotIn("--models-dir", argv)
+
     def test_legacy_build_uses_the_requested_folder_and_rechecks_before_launch(self):
         from strata_control import hy4_family as hy4
         self.hw.update(gpus=[NV])
@@ -299,6 +344,7 @@ class InstallEligibility(unittest.TestCase):
                 with self.assertRaisesRegex(M.ToolError, "GPU"):
                     self.tools.call("strata_install", {**args, "confirm": True})
                 self.hw.update(gpus=[NV])
+            args = {"family": hy4.FAMILY, "model": "SQ-96", "data_dir": str(target)}
             # A shared file can disappear too. Without a source the old plan is no longer valid.
             (folder / hy4.ENGRAM_FILE).rename(target / hy4.ENGRAM_FILE)
             with self.assertRaisesRegex(M.ToolError, "source"):

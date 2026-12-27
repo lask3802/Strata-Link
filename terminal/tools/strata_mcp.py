@@ -734,6 +734,11 @@ class Strata:
         bases = [data / "models", data / "Models"]
         if target is None:
             bases.extend(self._candidate_models_dirs())
+        else:
+            # The desktop passes a custom models folder as both the library and the data root.
+            library = (os.environ.get("STRATA_MODELS_DIR") or "").strip()
+            if library and norm(target) == norm(library):
+                bases.append(target)
         return {base: files for base in dict.fromkeys(bases) if (files := hy4_family.local_files(base / hy4_family.FAMILY))}
 
     def hy4_visible(self) -> bool:
