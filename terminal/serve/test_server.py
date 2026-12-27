@@ -2365,9 +2365,10 @@ class SamplingKeys(unittest.TestCase):
             k = [x for x in self.keys(temperature=0.7, seed=-1) if x.startswith("seed=")]
             self.assertEqual(len(k), 1, k)
             return k[0]
-        a, b = fresh(), fresh()
-        self.assertGreater(int(a.split("=")[1]), 0, a)
-        self.assertNotEqual(a, b)
+        # Two requests can arrive on the same Windows clock tick.
+        with mock.patch("time.time_ns", return_value=123456789), mock.patch("secrets.randbelow", side_effect=[0, 2**63 - 2]):
+            self.assertEqual((fresh(), fresh()), ("seed=1", "seed=9223372036854775807"))
+        self.assertIn("seed=42", self.keys(temperature=0.7, seed=42))
         for keep in ({}, {"seed": 0}, {"seed": -2}, {"seed": "-1"}):
             self.assertFalse([x for x in self.keys(temperature=0.7, **keep) if x.startswith("seed=")], keep)
 

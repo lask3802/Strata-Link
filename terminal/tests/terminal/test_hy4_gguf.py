@@ -140,9 +140,13 @@ class Setup(unittest.TestCase):
 
 class Catalog(unittest.TestCase):
     def setUp(self):
-        patch = mock.patch.dict(os.environ, {"STRATA_HY4_SHOW": "0"})
+        patch = mock.patch.dict(os.environ, {"STRATA_HY4_SHOW": "0", "STRATA_HY4_GGUF_SHOW": "0"})
         patch.start()
         self.addCleanup(patch.stop)
+        # The hardware supplied to the catalog can differ from the host running it.
+        probe = mock.patch.object(hy4_gguf, "runs_here", return_value=False)
+        probe.start()
+        self.addCleanup(probe.stop)
         self.s = M.Strata(HERE)
 
     def rows(self, hw):
@@ -177,8 +181,13 @@ class Catalog(unittest.TestCase):
         self.assertEqual(self.rows({"ram_gb": 192.0, "gpus": []}), {})
         with mock.patch.object(self.s, "configs", return_value=[Path("strata-hy4-flash-iq2_ch.json")]):
             by = self.rows({"ram_gb": 192.0, "gpus": []})
-        self.assertEqual(list(by), ["IQ2_CH"])
-        self.assertTrue(by["IQ2_CH"]["installed"])
+            self.assertEqual(list(by), ["IQ2_CH"])
+            self.assertTrue(by["IQ2_CH"]["installed"])
+            # An installed config stays visible for management without enabling new CPU installs.
+            with mock.patch.object(self.s, "hy4_visible", return_value=False):
+                schema = next(t for t in M.Tools(self.s).defs() if t["name"] == "strata_install")
+                self.assertNotIn("hy4-flash", schema["inputSchema"]["properties"]["family"]["enum"])
+                self.assertNotIn("hy4-flash", self.s.install_tables({"gpus": []})[1])
 
 
 class Plan(unittest.TestCase):
@@ -186,7 +195,7 @@ class Plan(unittest.TestCase):
         s = M.Strata(HERE)
         tools = M.Tools(s)
         with tempfile.TemporaryDirectory() as d, mock.patch.object(s, "hardware", return_value=hw), mock.patch.object(s, "disk_free", return_value=900.0), \
-                mock.patch.object(s, "engine_gpus", return_value=[NV]):
+                mock.patch.object(s, "engine_gpus", return_value=[NV]), mock.patch.object(hy4_gguf, "runs_here", return_value=False):
             return tools.install_plan("hy4-flash", model, kw.pop("context", None), kw.pop("vision", None), kw.pop("kv", None), None, None, "cuda", None, None,
                                       data_dir=str(Path(d) / "Strata-data"), **kw)
 

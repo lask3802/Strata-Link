@@ -13,10 +13,8 @@ from strata_control import components, shape_engine
 ROOT = Path(__file__).resolve().parents[2]
 PACK = ROOT.parent / "tools" / "packaging"
 sys.path.insert(0, str(PACK))
-sys.path.insert(0, str(PACK / "ling32"))
 import package_engine  # noqa: E402
-import engine_version  # noqa: E402
-import verify_pkg  # noqa: E402
+from ling32 import engine_version, verify_pkg  # noqa: E402
 
 WINDOWS = os.name == "nt"
 V = engine_version.engine_version()                 # the ONE version (engine/CMakeLists.txt): packages here are built with it

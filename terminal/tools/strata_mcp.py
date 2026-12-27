@@ -639,6 +639,13 @@ class Strata:
             return s.MODELS, {**s.FAMILIES, **self.own_families()}, list(s.CONTEXTS), "setup.py"
         return FALLBACK_MODELS, FALLBACK_FAMILIES, FALLBACK_CONTEXTS, "built-in table (setup.py not importable)"
 
+    def install_tables(self, hw: dict | None = None):
+        """Keep the install schema and plan limited to families offered on the target computer."""
+        models, families, contexts, source = self.tables()
+        if "hy4-flash" in families and not (self.hy4_visible() or self.hy4_gguf_visible(hw)):
+            families = {f: d for f, d in families.items() if f != "hy4-flash"}
+        return models, families, contexts, source
+
     def own_families(self) -> dict:
         """setup.py's OWN_PATH_FAMILIES (Qwen3.6-35B-A3B): families with an engine path of their own.  They are not in FAMILIES
         (whose entries are Flash-Next files with packs), so the model list used to leave them out and the app's Qwen3.6 page
@@ -648,9 +655,9 @@ class Strata:
         for f, d in (getattr(s, "OWN_PATH_FAMILIES", None) or {}).items():
             out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"),
                       "vision": bool(d.get("vision", True)), "own_path": True, **({"feed": True} if d.get("feed") else {})}
-        if self.hy4_visible() or self.hy4_gguf_visible():   # Tencent Hy4-Flash (setup.py HY4_FAMILIES): the `.strata` builds (listed once there is a source or the files are here) and AngelSlim's GGUF builds (on an NVIDIA computer)
-            for f, d in (getattr(s, "HY4_FAMILIES", None) or {}).items():
-                out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"), "vision": True, "own_path": True, "hy4": True}
+        # Keep the metadata even on a CPU host. model_table filters each build using its supplied hardware and installed configs.
+        for f, d in (getattr(s, "HY4_FAMILIES", None) or {}).items():
+            out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"), "vision": True, "own_path": True, "hy4": True}
         if self.inkling_visible():                      # Thinking Machines Inkling-2-Mini (setup.py INKLING_FAMILIES): its own engine program (strata-inkling)
             for f, d in (getattr(s, "INKLING_FAMILIES", None) or {}).items():
                 out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"), "vision": True, "own_path": True, "inkling": True}
@@ -3566,7 +3573,7 @@ class Tools:
         self.s = strata
 
     def defs(self) -> list:
-        models, families, contexts = self.s.tables()[:3]
+        models, families, contexts = self.s.install_tables()[:3]
         return tool_defs({**{name: {} for name in self.s.own_size_names() if name not in models}, **models}, families, contexts)
 
     def call(self, name: str, args) -> dict:
@@ -3824,7 +3831,6 @@ class Tools:
 
     def install_plan(self, family, model, context, vision, kv, gpu, gpus, backend, low_ram, port, data_dir, gguf_dir=None, drafter=None, mtp=None, custom_label=None, tier=None, ple=None, effort=None, loop=None, gguf_files=None, prepared_beside=None):
         s = self.s
-        models, families, contexts, _src = s.tables()
         context_asked = context is not None
         if gpu is not None and gpus is not None:
             raise ToolError("give gpu (one card) or gpus (several), not both")
@@ -3832,6 +3838,7 @@ class Tools:
             raise ToolError("this Python is too old or 32-bit: Strata's setup needs 64-bit Python 3.10+; run "
                             + ("START-HERE.bat" if WIN else "./setup.sh") + " once instead (it installs Python)")
         hw = s.hardware()
+        models, families, contexts, _src = s.install_tables(hw)
         s.note_qwen4_backend(hw)
         rec = s.recommend(hw)
         if model is None and family is None:
@@ -4014,7 +4021,7 @@ class Tools:
         args += ["--vision", vision or "no"]
         if family in ("qwen", "coder"):
             args += ["--experimental-speed-projection", "off"]
-        own = bool(s.own_families().get(family))
+        own = bool(families[family].get("own_path"))
         for flag, v in (("--kv", kv), ("--gpu", gpu), ("--gpus", gpus), ("--low-ram", low_ram), ("--port", port),
                         ("--data-dir", str(target) if data_dir else None),
                         ("--models-dir", str(qwen4_base) if qwen4_base else None)):

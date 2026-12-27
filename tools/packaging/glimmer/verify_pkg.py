@@ -22,7 +22,7 @@ sys.path.insert(0, str(PACK.parents[1] / "terminal"))
 
 import binary_deps  # noqa: E402
 import elf_check  # noqa: E402
-import engine_version  # noqa: E402
+from glimmer import engine_version  # noqa: E402
 import lib_notices  # noqa: E402
 from strata_control import engine_component as ec, shape_engine  # noqa: E402
 
