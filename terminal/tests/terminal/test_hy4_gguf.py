@@ -258,6 +258,62 @@ class InstallEligibility(unittest.TestCase):
         self.assertIn("SQ-64", self.choices()[1])
         self.assertIn("SQ-64", self.tools.call("strata_install", {"family": "hy4-flash", "model": "SQ-64"})["plan"]["setup_command"])
 
+    def test_shared_names_require_family_even_when_a_source_disappears(self):
+        self.hw.update(gpus=[NV])
+        os.environ["STRATA_HY4_SOURCE"] = "https://example.invalid/legacy"
+        args = {"family": "hy4-flash", "model": "SQ-96"}
+        self.assertEqual(self.tools.call("strata_install", args)["plan"]["family"], "hy4-flash")
+        for source in (os.environ["STRATA_HY4_SOURCE"], ""):
+            os.environ["STRATA_HY4_SOURCE"] = source
+            for model in ("SQ-96", "Q4_K_M", "IQ3_S"):
+                for confirm in (False, True):
+                    with self.subTest(model=model, source=source, confirm=confirm):
+                        with self.assertRaisesRegex(M.ToolError, "specify family"):
+                            self.tools.call("strata_install", {"model": model, "confirm": confirm})
+        with self.assertRaisesRegex(M.ToolError, "source"):
+            self.tools.call("strata_install", {**args, "confirm": True})
+        self.launch.assert_not_called()
+        ling = self.tools.call("strata_install", {"family": "ling-3.2-air", "model": "SQ-96"})
+        self.assertEqual(ling["plan"]["family"], "ling-3.2-air")
+
+    def test_legacy_build_uses_the_requested_folder_and_rechecks_before_launch(self):
+        from strata_control import hy4_family as hy4
+        self.hw.update(gpus=[NV])
+        default = self.s.root / "Strata-default"
+        target = self.s.root / "Strata-other"
+        folder = target / "models" / hy4.FAMILY
+        folder.mkdir(parents=True)
+        os.environ.update(STRATA_DATA_DIR=str(default), STRATA_MODELS_DIR=str(default / "models"),
+                          STRATA_SETTINGS_FILE=str(self.s.root / "settings.json"))
+        with mock.patch.dict(hy4.FILES, {name: (16, digest) for name, (_, digest) in hy4.FILES.items()}):
+            for model in ("SQ-64", "SQ-96"):
+                for name in hy4.files_of(model, True):
+                    (folder / name).write_bytes(bytes(16))
+                args = {"family": hy4.FAMILY, "model": model, "data_dir": str(target)}
+                plan = self.tools.call("strata_install", args)["plan"]
+                self.assertEqual((plan["family"], plan["download_gb"], plan["files_complete"]), (hy4.FAMILY, 0, True))
+                self.assertEqual(plan["data_folder"], str(target))
+                if model == "SQ-64":
+                    self.assertEqual(self.tools.call("strata_install", {"model": model, "data_dir": str(target)})["plan"]["family"], hy4.FAMILY)
+                self.hw.update(gpus=[])
+                with self.assertRaisesRegex(M.ToolError, "GPU"):
+                    self.tools.call("strata_install", {**args, "confirm": True})
+                self.hw.update(gpus=[NV])
+            # A shared file can disappear too. Without a source the old plan is no longer valid.
+            (folder / hy4.ENGRAM_FILE).rename(target / hy4.ENGRAM_FILE)
+            with self.assertRaisesRegex(M.ToolError, "source"):
+                self.tools.call("strata_install", {**args, "confirm": True})
+            (target / hy4.ENGRAM_FILE).rename(folder / hy4.ENGRAM_FILE)
+            # The same build in the default folder must not silently replace the requested one.
+            other = default / "models" / hy4.FAMILY
+            other.mkdir(parents=True)
+            (folder / hy4.build_file("SQ-96")).rename(other / hy4.build_file("SQ-96"))
+            with self.assertRaisesRegex(M.ToolError, "source"):
+                self.tools.call("strata_install", {**args, "confirm": True})
+            with self.assertRaisesRegex(M.ToolError, "specify family"):
+                self.tools.call("strata_install", {"model": "SQ-96", "data_dir": str(target), "confirm": True})
+            self.launch.assert_not_called()
+
     def test_installed_configs_remain_visible_but_do_not_enable_installs(self):
         for build in ("iq2_ch", "sq-64"):
             (self.s.root / f"strata-hy4-flash-{build}.json").write_text("{}")
