@@ -21,17 +21,24 @@ logits of the old and the new build are byte-identical).
 
 ## Qwen4 GGUF on CUDA
 
-When serving a mapped GGUF file with an expert profile and the CPU pool, the CUDA Qwen4 engine
-uses the CPU for routed expert decode. Mapped weights lack the pinned transfer path. A cache hit
-would move an expert to the GPU, which rounds its result differently. Each stage has its own
-cache and can choose different hits. In this mode the engine skips the VRAM expert cache even
-if you set its size. This can slow down answers. The GPU still runs the rest of the model.
+When serving Qwen4 GGUF with an expert profile and the CPU pool, deterministic mode uses the
+CPU for routed expert decode. This applies to a single GPU and a remote stage. It covers both
+`--mmap-experts` and automatic placement. If the expert arena does not fit, one process may keep
+a copy in RAM while another reads the file. Both still use the CPU. A GPU cache hit or a PCIe
+transfer could otherwise move an expert to the GPU, which rounds its result differently.
+This mode overrides the expert cache size and PCIe fraction and can slow down answers.
+An explicit `--resident-cpu-experts` selects a separate placement policy.
 
-Use the same settings on all processes. In this mode a single process and a remote main both
-read each prompt from the start by default. They split it at the same turn and message boundaries.
-Long follow-ups can take longer. To skip the cuts too, use `--prompt-cache 0`. To reuse prefixes,
-set the same positive count on the single process and the remote main. The worker keeps its
-part of each remote checkpoint.
+By default, a single process and a remote main read ordinary prompts from the start, with the
+same cuts at turn and message boundaries. Long follow-ups can take longer. A single process
+can still save and restore a session, including on unload. Local split serving can still hand
+a prompt from the prefill engine to the decode engine. A restore lets the next request reuse
+the matching prefix. Later requests start cold again.
+
+Use `--prompt-cache 0` to skip the cuts and disable session files and handoff. To reuse prefixes
+automatically, set the same positive count on the single process and the remote main. The worker
+keeps its part of each remote checkpoint. Remote session files also require a positive count
+on the main and a [session directory on the worker](remote-stage/SESSIONS.md).
 
 With no expert cache to borrow from, `--prefill auto` starts with buffers for at most 2048
 tokens. A fixed `--prefill N` still requests N tokens. Use the same size on both ends.

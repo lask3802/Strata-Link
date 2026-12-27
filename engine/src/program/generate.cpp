@@ -6432,6 +6432,15 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata linear: requires a supported, greedy serving configuration with stop bounds\n");
         return 2;
     }
+    // Decide before the arena guard can select a resident copy on just one peer.
+    // An explicit --resident-cpu-experts still opts into its own placement policy.
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+    const bool deterministic_experts = g_deterministic && !g_repeatable && o.serve &&
+        !o.resident_cpu_experts && !o.expert_profile.empty() && !o.no_pool &&
+        !multi_gpu && !peer_on(o) && !remote_caches;
+#else
+    constexpr bool deterministic_experts = false;
+#endif
     if (o.lookup_max_t < 0) {
         const char* lme = ::strata::program::RuntimeConfig::value("STRATA_LOOKUP_MAX_T");
         const bool env_off = lme != nullptr && lme[0] == '0';
@@ -6446,7 +6455,8 @@ int main(int argc, char** argv) {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
         // The solo-only 12-row lookup default changes prompt window boundaries.
         // Keep the split default on both peers and the reference run, unless set explicitly.
-        if (g_deterministic && o.mmap_experts && !o.resident_cpu_experts) ld.env_off = true;
+        if (deterministic_experts || (g_deterministic && o.mmap_experts && !o.resident_cpu_experts))
+            ld.env_off = true;
 #endif
         o.lookup_max_t = strata::core::default_lookup_max_t(ld);
     }
@@ -8832,28 +8842,21 @@ int main(int argc, char** argv) {
     // `layer_ms`, so on four GPUs the free VRAM a placement leaves for expert caches - the whole point of
     // the search - never entered it.  It does now; see the ns == 4 branch below.
     // STRATA_SPLIT_MISS_MS tunes the miss cost (a slower CPU: higher).
-    auto fixed_file_decode = [&] {
-#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
-        // With mapped files, a stage-local cache hit can switch a row from CPU
-        // to GPU rounding. Use the zero-slot verifier for deterministic decode.
+    // Cache hits and pinned PCIe reads change which routed rows get GPU rounding.
+    // Size owned prefill buffers up front, independent of the eventual weight source.
+    const bool fixed_cpu_decode = deterministic_experts && native_pack && !profile.empty() && stages.empty()
 #if defined(STRATA_HAVE_Q4S)
-        if (strata::kernels::cpu::expert_layout().sk) return false;
+        && !strata::kernels::cpu::expert_layout().sk
 #endif
-        return g_deterministic && !g_repeatable && o.serve && native_pack &&
-            !o.resident_cpu_experts && !profile.empty() && !o.no_pool && !multi_gpu &&
-            !peer_on(o) && !remote_caches && stages.empty();
-#else
-        return false;
-#endif
-    };
-    auto use_owned_prefill = [&] {
+        ;
+    if (fixed_cpu_decode) {
         o.expert_cache = 0;
         o.adapt_swaps = 0;
         o.no_prefill_borrow = true;
         own_auto_prefill();
-    };
-    // Budget for owned buffers from the start, including the worker's I/O rings.
-    if (o.mmap_experts && fixed_file_decode()) use_owned_prefill();
+        o.pcie_frac = 0.0;
+        o.pcie_frac_auto = false;
+    }
     // THE PROMPT PATH'S BUFFERS ARE BORROWED FROM THE CACHE, NOT WITHHELD BESIDE IT.  With borrowing the cache
     // is sized first and at full size, and the prompt path is laid out in the tail of it (`Prefill::relayout`),
     // so it withholds no VRAM of its own and this reserve is zero.  Only without borrowing - no profile to fill
@@ -12429,18 +12432,16 @@ int main(int argc, char** argv) {
         o.expert_cache = 0;
     }
 #endif
-    // An arena allocation can fall back to a mapped file. Apply the same owned
-    // buffer limit then, before sizing the cache or allocating any prefill buffers.
-    const bool fixed_mapped_decode = srcp == &src && fixed_file_decode();
-    if (fixed_mapped_decode) {
-        use_owned_prefill();
-        pf_borrow = false;
-        // Only explicitly requested checkpoints may reuse a prefix. The remote
-        // protocol pairs each such checkpoint with the worker's layer state.
+    // Keep the original session file capacity for explicit SAVE/RESTORE (including
+    // prefill handoff). Only automatic prefix reuse defaults off. A user-specified
+    // zero or a remote role with no paired checkpoints still disables both.
+    const int session_slots = o.prompt_cache;
+    if (fixed_cpu_decode) {
         if (!o.prompt_cache_explicit) o.prompt_cache = 0;
-        std::fprintf(stderr, "strata serve: deterministic Qwen4: mapped experts use CPU decode "
-                             "(no pinned PCIe path, VRAM expert cache disabled)\n");
+        std::fprintf(stderr, "strata serve: deterministic Qwen4: routed experts use CPU decode "
+                             "(PCIe decode and VRAM expert cache disabled)\n");
     }
+    const bool session_only = session_slots > 0 && o.prompt_cache == 0;
     strata::core::ExpertCache xcache;
     // THE HEAD BEFORE THE CACHE: the native head and the logits are allocated above, before the expert arena (#620)
     const bool auto_cache = o.expert_cache < 0;
@@ -18625,7 +18626,7 @@ int main(int argc, char** argv) {
         // A physical hit can still be a CPU job for the reference cache.
         // Publish the activations even if every routed expert is resident.
         if (reference_slots) ver.set_always_publish(true);
-        if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
+        if (!fixed_cpu_decode && pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
         if (batch_direct_slot) ver.set_single_slot_graph_reuse(true);
 #if defined(STRATA_HAVE_DFLASH2)
@@ -19153,6 +19154,7 @@ int main(int argc, char** argv) {
         std::vector<int32_t> live;
         std::vector<ImgKey> live_imgs, req_imgs;
         bool live_ok = false;
+        bool restored_pending = false;
         // #879: a window met non-finite logits: the next request drops every cached state first and reads from token 0
         bool nan_flush = false;
         // #3465: the non-finite logits came in a window that reads the PROMPT's tail (the last few tokens, read through
@@ -29906,7 +29908,7 @@ int main(int argc, char** argv) {
                 if (path.empty()) { refuse("missing path"); continue; }
                 if (!stages.empty() || multi_gpu) { refuse("session files do not support --layer-split"); continue; }
                 if (o.batch > 0) { refuse("session files do not support --batch (parallel requests)"); continue; }
-                if (o.prompt_cache <= 0) { refuse("session files need --prompt-cache > 0"); continue; }
+                if (session_slots <= 0) { refuse("session files need --prompt-cache > 0"); continue; }
                 // (a file would hold only this process's layers: the worker's part of a checkpoint stays there) - unless
                 // the worker keeps its half on its own disk: its hello listed kStageCapSession (--stage-session-dir;
                 // docs/remote-stage/SESSIONS.md)
@@ -30150,7 +30152,7 @@ int main(int argc, char** argv) {
                         };
                         if (!strata::core::conversation_session_read_limits(
                                 limits, ss, g, session_draft, (uint64_t) o.max_context,
-                                (uint64_t) std::max(o.prompt_cache, 1), err)) {
+                                (uint64_t) std::max(session_slots, 1), err)) {
                             refuse(err, strata::core::SessionError::io);
                             continue;
                         }
@@ -30285,6 +30287,7 @@ int main(int argc, char** argv) {
                     loop_key_cached = image.loop_key;
 #endif
                     live_ok = true;
+                    restored_pending = session_only;
                     if (nan_flush) {   // #879: the file replaced the poisoned session; the parked ones go (no slots here)
                         nan_flush = false;
                         const size_t n_parked = conversations.clear() + spill_clear();   // (the SSD tier's and the writer's too)
@@ -30926,12 +30929,21 @@ int main(int argc, char** argv) {
                 live_ok = false;
                 checks.clear();
             }
+            // An explicit restore can supply the next prompt. Subsequent turns
+            // must start cold even though the last completed turn remains savable.
+            const bool can_resume = o.prompt_cache > 0 || restored_pending;
+            restored_pending = false;
+            if (session_only && !can_resume) {
+                live_ok = false;
+                checks.clear();
+                tail_ckpt_len = -1;
+            }
             int64_t resume = 0;
             bool from_live = false;
 #ifdef STRATA_WITH_LOOP
-            if (o.prompt_cache > 0 && want_cvec == cvec_cached && want_loop_key == loop_key_cached) {
+            if (can_resume && want_cvec == cvec_cached && want_loop_key == loop_key_cached) {
 #else
-            if (o.prompt_cache > 0 && want_cvec == cvec_cached) {
+            if (can_resume && want_cvec == cvec_cached) {
 #endif
                 if (live_ok && starts_with(live, live_imgs)) { resume = (int64_t) live.size(); from_live = true; }
                 for (const ConvCheckpoint& c : checks)
@@ -34490,7 +34502,7 @@ int main(int argc, char** argv) {
 #else
             constexpr bool req_loop_on = false;
 #endif
-            drive.d.pcie_num = (ver.device_hits_active() || (grow_tier && o.pcie_frac == 0.0)) ? 0
+            drive.d.pcie_num = (fixed_cpu_decode || ver.device_hits_active() || (grow_tier && o.pcie_frac == 0.0)) ? 0
                              : (ver.device_pcie_fill_active(/*batch_rec=*/false, /*tree_rec=*/false, req_loop_on) ||
                                 ver.device_pcie_fill_active(/*batch_rec=*/true, /*tree_rec=*/false, req_loop_on)) ? 256
                              : std::max(0, std::min(256, (int) (req_pcie_frac * 256.0 + 0.5)));
@@ -34833,7 +34845,7 @@ int main(int argc, char** argv) {
             // checkpoint_at is a no-op with zero slots. Explicit --prompt-cache 0
             // keeps the uncut prompt on both paths.
             const bool turn_cuts = o.prompt_cache > 0 ||
-                (fixed_mapped_decode && !o.prompt_cache_explicit);
+                (fixed_cpu_decode && !o.prompt_cache_explicit);
             int64_t turn_at = -1;
             if (turn_cuts && o.turn_token >= 0)
                 for (int64_t i = n - 1; i > resume; --i)
@@ -38560,7 +38572,7 @@ int main(int argc, char** argv) {
                 // (the checkpoints taken while reading it are still good)
                 live.swap(consumed);
                 live_imgs = imgs_below(req_imgs, (int64_t) live.size());
-                live_ok = o.prompt_cache > 0 && req_ckpt;   // ckpt=0: nothing to continue or park (#830)
+                live_ok = session_slots > 0 && req_ckpt;   // ckpt=0: nothing to continue or park (#830)
                 // remote-stage: a window the last pl_drain saw fail leaves the worker's state unconfirmed; the next
                 // request mounts a checkpoint instead (both sides restore it) or reads from 0
                 if (remote_main && !pl_drain_err.empty()) live_ok = false;
