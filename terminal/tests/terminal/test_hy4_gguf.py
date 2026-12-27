@@ -184,10 +184,110 @@ class Catalog(unittest.TestCase):
             self.assertEqual(list(by), ["IQ2_CH"])
             self.assertTrue(by["IQ2_CH"]["installed"])
             # An installed config stays visible for management without enabling new CPU installs.
-            with mock.patch.object(self.s, "hy4_visible", return_value=False):
+            with mock.patch.object(self.s, "hardware", return_value={"gpus": []}), mock.patch.object(self.s, "hy4_visible", return_value=False):
                 schema = next(t for t in M.Tools(self.s).defs() if t["name"] == "strata_install")
                 self.assertNotIn("hy4-flash", schema["inputSchema"]["properties"]["family"]["enum"])
                 self.assertNotIn("hy4-flash", self.s.install_tables({"gpus": []})[1])
+
+
+class InstallEligibility(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.s = M.Strata(Path(root.name), HERE)
+        self.tools = M.Tools(self.s)
+        self.hw = {"ram_gb": 192.0, "gpus": []}
+        for patch in (mock.patch.dict(os.environ, STRATA_HY4_SOURCE="", STRATA_HY4_SHOW="0", STRATA_HY4_GGUF_SHOW="0"),
+                      mock.patch.object(self.s, "hardware", return_value=self.hw),
+                      mock.patch.object(self.s, "disk_free", return_value=900.0)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        launch = mock.patch.object(self.tools, "launch_install", return_value={})
+        self.launch = launch.start()
+        self.addCleanup(launch.stop)
+
+    def catalog(self):
+        result = self.tools.call("strata_models", {})
+        return {r["model"]: r for f in result["families"] if f["family"] == "hy4-flash" for r in f["sizes"]}
+
+    def choices(self):
+        props = next(t for t in self.tools.defs() if t["name"] == "strata_install")["inputSchema"]["properties"]
+        return props["family"]["enum"], props["model"]["enum"]
+
+    def rejected(self, model):
+        for family in (None, "hy4-flash"):
+            args = {"model": model}
+            if family:
+                args["family"] = family
+            with self.subTest(args=args):
+                with self.assertRaisesRegex(M.ToolError, "GPU"):
+                    self.tools.call("strata_install", {**args, "confirm": True})
+                with self.assertRaisesRegex(M.ToolError, "GPU"):
+                    self.tools.install_plan(family, model, None, None, None, None, None, None, None, None, None)
+        self.launch.assert_not_called()
+
+    def test_no_usable_card_cannot_start_a_download(self):
+        vega = dict(AMD, name="Vega", arch="gfx900")
+        vega["usable"] = setup.amd_problem(vega) is None
+        self.assertFalse(vega["usable"])
+        for cards, vendor in (([], None), ([], "nvidia"), ([vega], "amd"), ([vega, dict(NV, usable=False)], None),
+                              ([AMD], "nvidia"), ([dict(NV, vram_gb=0)], None)):
+            with self.subTest(cards=cards, vendor=vendor):
+                self.hw.update(gpus=cards, engine_vendor=vendor)
+                self.assertEqual(self.catalog(), {})
+                families, models = self.choices()
+                self.assertNotIn("hy4-flash", families)
+                self.assertFalse({"IQ2_CH", "IQ2_AH"} & set(models))
+                self.assertIn("Q4_K_M", models)  # Ornith also uses this name
+                self.assertIn("SQ-96", models)   # Ling also uses this name
+                self.rejected("IQ2_AH")
+        with self.assertRaises(M.ToolError):
+            self.tools.install_plan(None, "not-a-build", None, None, None, None, None, None, None, None, None)
+        self.assertIn("ornith", self.tools.call("strata_install", {"family": "ornith", "model": "Q4_K_M"})["plan"]["setup_command"])
+
+    def test_legacy_source_cannot_enable_gguf_or_a_default_download_without_a_gpu(self):
+        os.environ["STRATA_HY4_SOURCE"] = "https://example.invalid/legacy"
+        self.assertFalse(set(hy4_gguf.ORDER) & set(self.catalog()))
+        self.assertNotIn("IQ2_AH", self.choices()[1])
+        for name in hy4_gguf.ORDER:
+            self.rejected(name)
+        with self.assertRaisesRegex(M.ToolError, "GPU"):
+            self.tools.call("strata_install", {"family": "hy4-flash", "confirm": True})
+        self.launch.assert_not_called()
+        self.hw.update(gpus=[NV])
+        self.assertIn("SQ-64", self.choices()[1])
+        self.assertIn("SQ-64", self.tools.call("strata_install", {"family": "hy4-flash", "model": "SQ-64"})["plan"]["setup_command"])
+
+    def test_installed_configs_remain_visible_but_do_not_enable_installs(self):
+        for build in ("iq2_ch", "sq-64"):
+            (self.s.root / f"strata-hy4-flash-{build}.json").write_text("{}")
+        for mac in (False, True):
+            with self.subTest(mac=mac):
+                if mac:
+                    self.hw.update(mac={"unified_gb": 128.0}, gpus=[dict(MAC, usable=False)])
+                rows = self.catalog()
+                self.assertEqual(set(rows), {"IQ2_CH", "SQ-64"})
+                for row in rows.values():
+                    self.assertTrue(row["installed"])
+                    self.assertFalse(row["offered"])
+                    self.assertIsNone(row["on_this_pc"])
+                self.rejected("IQ2_CH")
+                self.rejected("SQ-64")
+
+    def test_apple_unified_memory_and_mixed_cards_with_one_usable_card(self):
+        for cards, mac in (([dict(AMD, usable=False), NV], None), ([dict(MAC, vram_gb=0)], {"unified_gb": 128.0})):
+            with self.subTest(cards=cards):
+                self.hw.update(gpus=cards, mac=mac)
+                self.assertEqual(list(self.catalog()), list(hy4_gguf.ORDER))
+                families, models = self.choices()
+                self.assertIn("hy4-flash", families)
+                self.assertIn("IQ2_AH", models)
+                self.assertNotIn("SQ-64", models)
+                for args in ({"model": "IQ2_AH"}, {"family": "hy4-flash", "model": "IQ2_AH"}):
+                    self.assertIn("--family hy4-flash --model IQ2_AH", self.tools.call("strata_install", args)["plan"]["setup_command"])
+                with self.assertRaises(M.ToolError):
+                    self.tools.call("strata_install", {"family": "hy4-flash", "model": "SQ-64", "confirm": True})
+                self.launch.assert_not_called()
 
 
 class Plan(unittest.TestCase):

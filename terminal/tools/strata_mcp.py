@@ -642,8 +642,12 @@ class Strata:
     def install_tables(self, hw: dict | None = None):
         """Keep the install schema and plan limited to families offered on the target computer."""
         models, families, contexts, source = self.tables()
-        if "hy4-flash" in families and not (self.hy4_visible() or self.hy4_gguf_visible(hw)):
-            families = {f: d for f, d in families.items() if f != "hy4-flash"}
+        if "hy4-flash" in families:
+            sizes = self.hy4_install_sizes(hw)
+            if sizes:
+                families["hy4-flash"]["install_sizes"] = sizes
+            else:
+                del families["hy4-flash"]
         return models, families, contexts, source
 
     def own_families(self) -> dict:
@@ -735,22 +739,28 @@ class Strata:
             return False
 
     def hy4_gguf_visible(self, hw: dict | None = None) -> bool:
-        """Are AngelSlim's Hy4.1-Flash GGUF builds offered on this computer: supported across ALL 4 GPU vendors
-        (NVIDIA CUDA, AMD HIP, Apple Metal, Intel SYCL)."""
-        try:
-            if os.environ.get("STRATA_HY4_GGUF_SHOW") == "1":
-                return True
-            from strata_control import hy4_gguf
-            if hw is not None:
-                if hw.get("mac"):
-                    return True
-                ev = str(hw.get("engine_vendor") or "").lower()
-                if ev:
-                    return ev in hy4_gguf.SUPPORTED_VENDORS
-                return any(str(g.get("vendor") or "").lower() in hy4_gguf.SUPPORTED_VENDORS for g in (hw.get("gpus") or []))
-            return hy4_gguf.runs_here()
-        except Exception:                               # noqa: BLE001 - the list never fails on this
-            return False
+        """Use the same usable cards as setup, including unified memory with zero dedicated VRAM."""
+        from strata_control import hy4_gguf
+        if hw is None:
+            hw = self.hardware()
+        return any(str(g.get("vendor") or hw.get("engine_vendor") or "").lower() in hy4_gguf.SUPPORTED_VENDORS
+                   and (g.get("uma") or g.get("unified_gb") or float(g.get("vram_gb") or 0) > 0)
+                   for g in self.engine_gpus(hw))
+
+    def hy4_install_sizes(self, hw: dict | None) -> list[str]:
+        """An installed config keeps its row, but cannot enable a download or supply a missing GPU."""
+        family = (getattr(self.setup_module(), "HY4_FAMILIES", None) or {}).get("hy4-flash")
+        if not family or not self.hy4_gguf_visible(hw):
+            return []
+        from strata_control import hy4_family
+        sizes = list(family["models"])
+        legacy = family.get("legacy_models", {})
+        if os.environ.get("STRATA_HY4_SHOW") == "1" or hy4_family.sources():
+            sizes.extend(legacy)
+        else:
+            local = {name for base in self._candidate_models_dirs() for name in hy4_family.local_files(base / hy4_family.FAMILY)}
+            sizes.extend(m for m in legacy if hy4_family.build_file(m) in local)
+        return sizes
 
     def inkling_visible(self) -> bool:
         try:
@@ -761,13 +771,15 @@ class Strata:
         except Exception:                               # noqa: BLE001
             return False
 
-    def own_size_names(self) -> list:
+    def own_size_names(self, hy4_sizes=None) -> list:
         """The size names of the families that have an engine path of their own (Qwen3.6, Hy4.1-Flash, Inkling-2-Mini, Muse-Glimmer): the install tool accepts them as `model`."""
         s = self.setup_module()
         names = []
         for table in ("OWN_PATH_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "NEMOCHONK_FAMILIES", "QWEN4_FAMILIES", "GLIMMER_FAMILIES", "DSV41_FAMILIES"):
             for fam in (getattr(s, table, None) or {}).values():
-                for n in s.sizes_of_family(fam):
+                # Shared names (Q4_K_M, SQ-96) can still be valid for a different family.
+                sizes = hy4_sizes if table == "HY4_FAMILIES" and hy4_sizes is not None else s.sizes_of_family(fam)
+                for n in sizes:
                     if n not in names:
                         names.append(n)
         return names
@@ -2254,8 +2266,8 @@ class Strata:
             if sizes:
                 out.append({"family": family, "title": fd["title"], "about": fd.get("about"), "experimental": False,
                             "images": any(x["images"] for x in sizes), "sizes": sizes})
-        strata_builds, gguf_builds = self.hy4_visible(), self.hy4_gguf_visible(hw)
-        if strata_builds or gguf_builds:
+        hy4_sizes = self.hy4_install_sizes(hw)
+        if hy4_sizes or any(tag.startswith("hy4-flash-") for tag in have):
             usable = self.engine_gpus(hw) or ([{"unified_gb": ram}] if ram else [])
             for f, fd in (getattr(S, "HY4_FAMILIES", None) or {}).items():
                 sizes = []
@@ -2263,19 +2275,19 @@ class Strata:
                     from strata_control import hy4_gguf
                     is_gguf = hy4_gguf.is_build(m)
                     tag = (fd.get("tag", "") + m).lower()
-                    if (is_gguf and not gguf_builds and tag not in have) or (not is_gguf and not strata_builds):
-                        continue                        # the GGUF builds: only on an NVIDIA computer (or while installed); the `.strata` builds: only with a source or files here
+                    if m not in hy4_sizes and tag not in have:
+                        continue
                     d = self.hy4_size(f, m)
                     if not d:
                         continue
-                    hy4 = self.hy4_fit_row(m, ram if ram else None, usable)
+                    hy4 = self.hy4_fit_row(m, ram if ram else None, usable) if self.hy4_gguf_visible(hw) else None
                     verdict = None if hy4 is None else ("may run slower" if hy4["mode"] in ("cross_tier_ssd", "near_resident_ssd") and is_gguf else "may run slower" if hy4["mode"] == "cross_tier_ssd" else "fits")
                     on_disk, rem_gb = (False, None) if tag in have else self._local_build_status(S, f, m, d, fd)
                     sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"],
                                   **({"hy4": hy4} if hy4 else {}),
                                   **({"format": d["format"]} if d.get("format") else {}),
                                   **({"label": hy4_gguf.BUILDS[m]["label"]} if is_gguf else {}),
-                                  **({"offered": False} if d.get("offered") is False else {}),
+                                  **({"offered": False} if m not in hy4_sizes or d.get("offered") is False else {}),
                                   **({"files_on_disk": True, "remaining_download_gb": rem_gb} if on_disk else {}),
                                   "experimental": False, "images": True,
                                   "ram_needed_gb": d["ram_gb"], "experts_gb": d.get("arena_gb"), "mem_total": False,
@@ -2547,6 +2559,7 @@ class Strata:
         from strata_control import fit_label
         card_room = fit_label.card_room_gb(usable)
         have = {c.stem[len("strata-"):] for c in self.configs()}
+        hy4_sizes = self.hy4_install_sizes(hw)
         q4_offered = None                                # Qwen4: the builds this PC's engine package can run (the .strata tiers where it holds their program: `strata` on cuda / sycl / metal, `strata-q4-lite` on hip); None = all
         if ram is not None and usable:
             try:
@@ -2566,9 +2579,10 @@ class Strata:
                 own = self.own_size(f, m)
                 d = own or models[m]
                 tag = (fd.get("tag", "") + m).lower()
-                if own and own.get("hy4"):              # Hy4.1-Flash GGUF runs on all 4 GPU vendors; legacy Hy4.0 .strata stays visible read-only when installed or on disk
-                    if (own.get("gguf") and not self.hy4_gguf_visible(hw) and tag not in have) or (not own.get("gguf") and not self.hy4_visible() and tag not in have):
+                if d.get("hy4") and m not in hy4_sizes:
+                    if tag not in have and (d.get("gguf") or os.environ.get("STRATA_HY4_SHOW") != "1"):
                         continue
+                    d = {**d, "offered": False}
                 # the model's files without the lookup table's file (download size minus the table) against the card's memory plus the RAM: "fits" or "may run slower"
                 # (strata_control/fit_label.py, the owner's one rule)
                 memory_gb = round(float(d["ram_gb"]) if d.get("mem_total") else float(d.get("arena_gb") or d["ram_gb"]) + 1.0, 1)      # the placement estimate (experts + dense)
@@ -2604,7 +2618,7 @@ class Strata:
                     verdict = None if ling is None else ("may run slower" if ling["mode"] == "cross_tier_ssd" else "fits")
                 elif d.get("hy4"):                              # Tencent Hy4-Flash: the author's rank-cut rule (strata_control/hy4_fit.py), not the weights-against-RAM rule; the Engram shard is read from the SSD
                     memory_gb, fit_gb = d["footprint_gb"], d["footprint_gb"]
-                    hy4 = self.hy4_fit_row(m, ram, usable)
+                    hy4 = self.hy4_fit_row(m, ram, usable) if self.hy4_gguf_visible(hw) else None
                     verdict = None if hy4 is None else ("may run slower" if hy4["mode"] == "cross_tier_ssd" or (hy4.get("gguf") and hy4["fit"]["level"] == "tight") else "fits")
                 elif d.get("inkling"):                        # Thinking Machines Inkling-2-Mini (strata_control/inkling_fit.py)
                     memory_gb, fit_gb = d["footprint_gb"], d["footprint_gb"]
@@ -3572,12 +3586,16 @@ class Tools:
     def __init__(self, strata: Strata):
         self.s = strata
 
-    def defs(self) -> list:
-        models, families, contexts = self.s.install_tables()[:3]
-        return tool_defs({**{name: {} for name in self.s.own_size_names() if name not in models}, **models}, families, contexts)
+    def defs(self, *, for_call=False) -> list:
+        # Advertise installable builds. Validate incoming names against known builds, then let
+        # install_plan check the pair on current hardware and explain a missing GPU or source.
+        models, families, contexts, _ = self.s.tables() if for_call else self.s.install_tables()
+        hy4_sizes = None if for_call else families.get("hy4-flash", {}).get("install_sizes", [])
+        names = self.s.own_size_names(hy4_sizes)
+        return tool_defs({**{name: {} for name in names if name not in models}, **models}, families, contexts)
 
     def call(self, name: str, args) -> dict:
-        defs = {d["name"]: d for d in self.defs()}
+        defs = {d["name"]: d for d in self.defs(for_call=True)}
         if name not in defs:
             raise KeyError(name)
         args = check_schema(defs[name]["inputSchema"], args)
@@ -3839,6 +3857,14 @@ class Tools:
                             + ("START-HERE.bat" if WIN else "./setup.sh") + " once instead (it installs Python)")
         hw = s.hardware()
         models, families, contexts, _src = s.install_tables(hw)
+        hy4_sizes = families.get("hy4-flash", {}).get("install_sizes", [])
+        if family == "hy4-flash" or (family is None and model and s.hy4_size("hy4-flash", model)):
+            if not hy4_sizes:
+                raise ToolError("Hy4-Flash requires a usable GPU. For a different family with the same size, specify family.")
+
+        def install_sizes(f):
+            return hy4_sizes if f == "hy4-flash" else s.sizes_of(models, f)
+
         s.note_qwen4_backend(hw)
         rec = s.recommend(hw)
         if model is None and family is None:
@@ -3847,15 +3873,21 @@ class Tools:
             family, model = rec["family"], rec["model"]
             context = context or rec["context"]
         elif model is None:
-            sizes = s.sizes_of(models, family)
+            sizes = install_sizes(family)
+            if not sizes:
+                raise ToolError(f"no installable sizes for family {family}")
             model = rec["model"] if rec.get("family") == family else ("IQ3_XXS" if "IQ3_XXS" in sizes and
                                                                      hw.get("ram_gb", 0) >= 60 else sizes[0])
         elif family is None:
-            fams = [f for f in families if model in s.sizes_of(models, f)]
+            fams = [f for f in families if model in install_sizes(f)]
+            if not fams:
+                raise ToolError(f"no family offers {model} for installation on this computer")
             family = "qwen" if "qwen" in fams else fams[0]
         if family not in families:
             raise ToolError(f"unknown family {family}; the families: {', '.join(families)}")
-        sizes = s.sizes_of(models, family)
+        sizes = install_sizes(family)
+        if family == "hy4-flash" and model not in sizes and s.hy4_size(family, model):
+            raise ToolError(f"Hy4-Flash {model} needs a legacy source or matching local files")
         if model not in sizes and s.own_size(family, model) is None:
             raise ToolError(f"{families[family]['title']} has no {model}; its sizes: {', '.join(sizes)}")
         md = s.own_size(family, model) or models[model]   # Qwen3.6-35B-A3B: its sizes are not in setup's MODELS
