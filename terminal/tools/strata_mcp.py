@@ -729,7 +729,6 @@ class Strata:
 
     def hy4_local_files(self, target: Path | None = None) -> dict:
         """Keep the files in each folder together. An explicit data_dir limits the search to that folder."""
-        from strata_control import hy4_family
         data = target or self.data_dir()
         bases = [data / "models", data / "Models"]
         if target is None:
@@ -739,7 +738,32 @@ class Strata:
             library = (os.environ.get("STRATA_MODELS_DIR") or "").strip()
             if library and norm(target) == norm(library):
                 bases.append(target)
-        return {base: files for base in dict.fromkeys(bases) if (files := hy4_family.local_files(base / hy4_family.FAMILY))}
+        return self._hy4_files_by_base(bases)
+
+    def _hy4_files_by_base(self, bases) -> dict:
+        from strata_control import hy4_family
+        local = {}
+        for base in dict.fromkeys(bases):
+            files = hy4_family.local_files(base / hy4_family.FAMILY)
+            # A pinned size alone is not enough for a partial download. A setup finish mark wins.
+            ready = {name: p for name, p in files.items()
+                     if not p.with_name(p.name + ".part").exists() or self.setup_module().done(p)}
+            if ready:
+                local[base] = ready
+        return local
+
+    @staticmethod
+    def hy4_build_base(local, model, vision, preferred=None):
+        """Choose one complete legacy set. If none is complete, resume from the first primary as before."""
+        from strata_control import hy4_family
+        required = set(hy4_family.files_of(model, vision))
+        if preferred in local and required.issubset(local[preferred]):
+            return preferred
+        for base, files in local.items():
+            if required.issubset(files):
+                return base
+        primary = hy4_family.build_file(model)
+        return next((base for base, files in local.items() if primary in files), None)
 
     def hy4_visible(self) -> bool:
         """Is Hy4-Flash in the model list: a download source is configured (strata_control/hy4_family.py), or its files are already in the data folder's models folder
@@ -1506,15 +1530,12 @@ class Strata:
             return None, None
         if d.get("hy4"):
             from strata_control import hy4_family
-            for base in (bases if bases is not None else self._candidate_models_dirs()):
-                folder = base / hy4_family.FAMILY
-                if not folder.is_dir():
-                    continue
-                have = hy4_family.local_files(folder)
-                if hy4_family.build_file(model) in have:
-                    rem = sum((hy4_family.size_of(n) or 0) for n in hy4_family.files_of(model, True) if n not in have)
-                    return base, round(rem / 1e9, 1)
-            return None, None
+            local = self._hy4_files_by_base(bases if bases is not None else self._candidate_models_dirs())
+            base = self.hy4_build_base(local, model, True)
+            if base is None:
+                return None, None
+            rem = sum((hy4_family.size_of(n) or 0) for n in hy4_family.files_of(model, True) if n not in local[base])
+            return base, round(rem / 1e9, 1)
         for base in (bases if bases is not None else self._candidate_models_dirs()):
             if not base.is_dir():
                 continue
@@ -4003,6 +4024,7 @@ class Tools:
                 if not gguf_dir and not intel_app.model_files_in(have_dir, family, families[family]) and not intel_app.can_download(family, model, families[family]):
                     raise ToolError(intel_app.NO_DOWNLOAD)
         legacy_base = None
+        here = None
         if md.get("hy4") and md.get("gguf"):                    # AngelSlim Hy4.1-Flash GGUF: deduplicated Shard 2 + Shard 1 + companions in <models>/hy4-flash
             from strata_control import hy4_gguf
             hy4_dir = next((d / hy4_gguf.FAMILY for d in (target / "models", target / "Models") if (d / hy4_gguf.FAMILY).is_dir()), target / "models" / hy4_gguf.FAMILY)
@@ -4012,14 +4034,16 @@ class Tools:
         elif md.get("hy4"):                                     # Hy4-Flash: the files are in <models>/hy4-flash (the build, the shared Engram shard); the disk need is what is not there yet
             from strata_control import hy4_family
             local = hy4_local if hy4_local is not None else s.hy4_local_files(target if data_dir else None)
-            primary = hy4_family.build_file(model)
-            legacy_base = next((base for base, files in local.items() if primary in files), target / "models")
+            # An explicit target is itself a candidate only for the desktop's selected library.
+            legacy_base = s.hy4_build_base(local, model, vision != "no", preferred=target) or target / "models"
             have_dir = legacy_base / hy4_family.FAMILY
             have_files = local.get(legacy_base, {})
             missing = [n for n in hy4_family.files_of(model, vision != "no") if n not in have_files]
             if missing and not md["offered"] and not gguf_dir:
                 raise ToolError(f"Hy4-Flash {model} needs a legacy source or local files: {', '.join(missing)}")
             md = {**md, "download_gb": round(sum(hy4_family.size_of(n) / 1e9 for n in missing), 1)}
+            if not gguf_dir and not arc:
+                here = {"complete": not missing, "left_gb": md["download_gb"]}
         elif md.get("glimmer"):
             from strata_control import glimmer_family
             if gguf_dir:
@@ -4184,10 +4208,9 @@ class Tools:
                 row = s.inkling_fit_row(model, ram, s.engine_gpus(hw))
                 fit = None if row is None else ("may run slower" if row["mode"] == "cross_tier_ssd" else "fits")
         installed = (s.root / f"strata-{(run_id or tag).lower()}.json").exists()      # a custom build has its own run config
-        here = None                                   # the page's "already on this computer": the files whole, by the pinned sizes (a local folder: not asked)
-        if not gguf_dir and not arc and s.setup_module() is not None:
+        if here is None and not gguf_dir and not arc and s.setup_module() is not None:
             try:
-                here = files_here(s.setup_module(), family, model, legacy_base or target / "models", vision in ("yes", "gpu", "cpu"), backend=s.qwen4_backend(s.engine_gpus(hw)) if md.get("qwen4") else None)
+                here = files_here(s.setup_module(), family, model, target / "models", vision in ("yes", "gpu", "cpu"), backend=s.qwen4_backend(s.engine_gpus(hw)) if md.get("qwen4") else None)
             except Exception:                           # noqa: BLE001 - a hint for the page: never break the plan
                 here = None
         download_gb = 0.0 if gguf_dir and family == "qwen36" else md["download_gb"]

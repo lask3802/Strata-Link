@@ -16,7 +16,7 @@ sys.path.insert(0, str(HERE / "tools"))
 
 import setup  # noqa: E402
 import strata_mcp as M  # noqa: E402
-from strata_control import hy4_flash, hy4_gguf  # noqa: E402
+from strata_control import hy4_family as hy4, hy4_flash, hy4_gguf  # noqa: E402
 
 NV = {"index": 0, "name": "NVIDIA GeForce RTX 5090", "vram_gb": 32.0, "usable": True, "vendor": "nvidia"}
 AMD = {"index": 0, "name": "AMD Radeon RX 9070", "vram_gb": 16.0, "usable": True, "vendor": "amd"}
@@ -190,6 +190,10 @@ class Catalog(unittest.TestCase):
                 self.assertNotIn("hy4-flash", self.s.install_tables({"gpus": []})[1])
 
 
+def small_legacy_files():
+    return mock.patch.dict(hy4.FILES, {name: (16, digest) for name, (_, digest) in hy4.FILES.items()})
+
+
 class InstallEligibility(unittest.TestCase):
     def setUp(self):
         root = tempfile.TemporaryDirectory()
@@ -276,8 +280,80 @@ class InstallEligibility(unittest.TestCase):
         ling = self.tools.call("strata_install", {"family": "ling-3.2-air", "model": "SQ-96"})
         self.assertEqual(ling["plan"]["family"], "ling-3.2-air")
 
+    @small_legacy_files()
+    def test_legacy_library_prefers_one_complete_copy_for_the_requested_vision_setting(self):
+        self.hw.update(gpus=[NV])
+        for main, child, vision, winner in (("full", "primary", "yes", "root"),
+                                            ("primary", "full", "yes", "models"),
+                                            ("full", "full", "yes", "root"),
+                                            ("text", "full", "yes", "models"),
+                                            ("text", "full", "no", "root"),
+                                            ("text", "images", "yes", None)):
+            library = self.s.root / f"Strata-{main}-{child}-{vision}"
+            os.environ["STRATA_MODELS_DIR"] = str(library)
+            for base, contents in ((library, main), (library / "models", child)):
+                folder = base / hy4.FAMILY
+                folder.mkdir(parents=True)
+                for model in ("SQ-64", "SQ-96"):
+                    (folder / hy4.build_file(model)).write_bytes(bytes(16))
+                if contents in ("full", "text"):
+                    (folder / hy4.ENGRAM_FILE).write_bytes(bytes(16))
+                if contents in ("full", "images"):
+                    (folder / hy4.VISION_FILE).write_bytes(bytes(16))
+            for source in ("", "https://example.invalid/legacy"):
+                os.environ["STRATA_HY4_SOURCE"] = source
+                for model in ("SQ-64", "SQ-96"):
+                    with self.subTest(main=main, child=child, vision=vision, model=model, source=source):
+                        args = dict(family=hy4.FAMILY, model=model, data_dir=str(library), vision=vision)
+                        self.launch.reset_mock()
+                        if winner is None and not source:
+                            with self.assertRaisesRegex(M.ToolError, "source"):
+                                self.tools.call("strata_install", dict(args, confirm=True))
+                            self.launch.assert_not_called()
+                            continue
+                        preview = self.tools.call("strata_install", args)["plan"]
+                        self.tools.call("strata_install", dict(args, confirm=True))
+                        self.launch.assert_called_once()
+                        plan, argv = self.launch.call_args.args
+                        expected = library if winner == "root" else library / "models"
+                        for result in (preview, plan):
+                            self.assertEqual(result["model_folder"], str(expected / hy4.FAMILY))
+                            self.assertEqual(result["files_complete"], winner is not None)
+                            if winner:
+                                self.assertEqual((result["download_gb"], result["download_left_gb"]), (0, 0))
+                        if winner == "root":
+                            self.assertIn("--models-dir", argv)
+                            self.assertEqual(argv[argv.index("--models-dir") + 1], str(library))
+                        else:
+                            self.assertNotIn("--models-dir", argv)
+
+    @small_legacy_files()
+    def test_legacy_partial_engram_requires_a_source_unless_setup_marked_it_done(self):
+        self.hw.update(gpus=[NV])
+        library = self.s.root / "Strata-library"
+        os.environ["STRATA_MODELS_DIR"] = str(library)
+        folder = library / hy4.FAMILY
+        folder.mkdir(parents=True)
+        for name in hy4.files_of("SQ-64", True):
+            (folder / name).write_bytes(bytes(16))
+        (folder / (hy4.ENGRAM_FILE + ".part")).write_bytes(b"x")
+        args = dict(family=hy4.FAMILY, model="SQ-64", data_dir=str(library))
+        with self.assertRaisesRegex(M.ToolError, "source"):
+            self.tools.call("strata_install", dict(args, confirm=True))
+        self.launch.assert_not_called()
+        os.environ["STRATA_HY4_SOURCE"] = "https://example.invalid/legacy"
+        # Model a nonzero download while keeping the files on disk small.
+        with mock.patch.object(hy4, "size_of", return_value=67_584_905_216):
+            plan = self.tools.call("strata_install", args)["plan"]
+            self.assertFalse(plan["files_complete"])
+            self.assertEqual((plan["download_gb"], plan["download_left_gb"]), (67.6, 67.6))
+            self.assertEqual(self.catalog()["SQ-64"]["remaining_download_gb"], 67.6)
+        (folder / (hy4.ENGRAM_FILE + ".done")).write_text("done")
+        plan = self.tools.call("strata_install", args)["plan"]
+        self.assertTrue(plan["files_complete"])
+        self.assertEqual((plan["download_gb"], plan["download_left_gb"]), (0, 0))
+
     def test_desktop_legacy_library_is_used_only_when_it_is_the_requested_data_dir(self):
-        from strata_control import hy4_family as hy4
         self.hw.update(gpus=[NV])
         library = self.s.root / "Strata-library"
         other = self.s.root / "Strata-other"
@@ -286,7 +362,7 @@ class InstallEligibility(unittest.TestCase):
         # A different data root is not itself a library, even if it has a loose copy of this build.
         (other / hy4.FAMILY).mkdir(parents=True)
         os.environ.update(STRATA_MODELS_DIR=str(library), STRATA_SETTINGS_FILE=str(self.s.root / "settings.json"))
-        with mock.patch.dict(hy4.FILES, {name: (16, digest) for name, (_, digest) in hy4.FILES.items()}):
+        with small_legacy_files():
             for model in ("SQ-64", "SQ-96"):
                 for name in hy4.files_of(model, True):
                     (folder / name).write_bytes(bytes(16))
@@ -322,7 +398,6 @@ class InstallEligibility(unittest.TestCase):
                             self.assertNotIn("--models-dir", argv)
 
     def test_legacy_build_uses_the_requested_folder_and_rechecks_before_launch(self):
-        from strata_control import hy4_family as hy4
         self.hw.update(gpus=[NV])
         default = self.s.root / "Strata-default"
         target = self.s.root / "Strata-other"
@@ -330,7 +405,7 @@ class InstallEligibility(unittest.TestCase):
         folder.mkdir(parents=True)
         os.environ.update(STRATA_DATA_DIR=str(default), STRATA_MODELS_DIR=str(default / "models"),
                           STRATA_SETTINGS_FILE=str(self.s.root / "settings.json"))
-        with mock.patch.dict(hy4.FILES, {name: (16, digest) for name, (_, digest) in hy4.FILES.items()}):
+        with small_legacy_files():
             for model in ("SQ-64", "SQ-96"):
                 for name in hy4.files_of(model, True):
                     (folder / name).write_bytes(bytes(16))
