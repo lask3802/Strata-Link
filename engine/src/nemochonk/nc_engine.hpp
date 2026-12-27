@@ -23,6 +23,9 @@
 namespace strata::nemochonk {
 
 struct NcEngineOpts {
+#ifdef NEMOCHONK_LINK
+    std::shared_ptr<struct NanoLink> nano;
+#endif
     std::string model_dir;
     std::vector<int> gpu_ids = {0};     // e.g. {0} for 1x3090, {0, 1} for 2x3090
     int peer_device = -1;               // >=0: asymmetric Peer Experts GPU (all dense/KV on gpu_ids[0], cold MoE tier on peer_device)

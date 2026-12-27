@@ -175,6 +175,18 @@ if(MSVC)
   set_target_properties(nemochonk_core PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
 endif()
 
+option(NEMOCHONK_LINK "Enable Nano safetensors Link (Linux CUDA, TLS 1.3)" OFF)
+if(NEMOCHONK_LINK)
+  if(NEMOCHONK_HIP OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "NEMOCHONK_LINK requires Linux CUDA")
+  endif()
+  find_package(OpenSSL 1.1.1 REQUIRED)
+  target_sources(nemochonk_core PRIVATE nc_link.cpp
+    ${_engine_root}/src/net/stage_link.cpp ${_engine_root}/src/net/stage_tls.cpp)
+  target_compile_definitions(nemochonk_core PUBLIC NEMOCHONK_LINK=1 PRIVATE STRATA_HAVE_OPENSSL=1)
+  target_link_libraries(nemochonk_core PRIVATE OpenSSL::SSL OpenSSL::Crypto)
+endif()
+
 add_executable(strata-nemochonk nc_main.cpp)
 target_compile_definitions(strata-nemochonk PRIVATE NEMOCHONK_VERSION="${NEMOCHONK_VERSION}")
 target_link_libraries(strata-nemochonk PRIVATE nemochonk_core)

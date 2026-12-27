@@ -20,6 +20,23 @@ from strata_control import shape_engine, strata_manifest
 
 
 class Pins(unittest.TestCase):
+    def test_nano_safetensors_in_unnamed_snapshot(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d) / "snapshot"
+            folder.mkdir()
+            (folder / "tekken.json").touch()
+            params = folder / "params.json"
+            arch = dict(dim=3072, n_layers=72, vocab_size=262144, gdp={}, dsa={},
+                        moe=dict(num_experts=512, num_experts_per_tok=10),
+                        converted=dict(PackMxfp4RoutedExperts=True))
+            params.write_text(json.dumps(arch))
+            self.assertTrue(F.is_nemochonk_path(folder))
+            for wrong in (dict(arch, dim=4096), dict(arch, moe=None), {}, []):
+                params.write_text(json.dumps(wrong))
+                self.assertFalse(F.is_nemochonk_path(folder))
+            params.write_text("{")
+            self.assertFalse(F.is_nemochonk_path(folder))
+
     def test_the_four_packs_and_the_tokenizer_files_are_pinned(self):
         self.assertEqual(
             set(F.FILES),

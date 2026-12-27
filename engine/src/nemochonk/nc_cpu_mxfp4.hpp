@@ -79,6 +79,9 @@ public:
     CpuMxfp4Pool(const CpuMxfp4Pool&) = delete;
     CpuMxfp4Pool& operator=(const CpuMxfp4Pool&) = delete;
 
+#ifdef NEMOCHONK_LINK
+    void deterministic_tiles() { fixed_tiles_ = true; }
+#endif
     int num_threads() const { return num_threads_; }
 
     // Fast grouped execution (1..8 tokens per expert read): supports MXFP4 + K-quants + S4_K + S3_K + S2_K!
@@ -102,6 +105,9 @@ private:
     void async_loop();
     void run_single_range(int tid);
 
+#ifdef NEMOCHONK_LINK
+    bool fixed_tiles_ = false;
+#endif
     int num_threads_ = 1;
     bool use_avx2_ = false;
     std::vector<std::thread> workers_;
