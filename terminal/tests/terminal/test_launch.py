@@ -150,7 +150,11 @@ class CatalogRules(unittest.TestCase):
             kq = set(qwen4_family.KQ_BUILDS) if qwen4_family.KQ_PUBLIC else set()          # ISTA-DASLab's kquants, once their repo is public (they run on a Mac too)
             self.assertEqual(set(rows) - kq, {"Q2_0", "IQ3_XXS", "IQ3_S", "Gyro-S", "Gyro-M", "UD-IQ1_M",
                                 "UD-Q2_0", "UD-IQ2_XS", "UD-Q2_K_XL", "UD-IQ3_XXS", "UD-Q3_K_XL", "UD-IQ4_XS-v31", "UD-Q4_K_XL", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL",
-                                "SQ-64", "SQ-96", "SQ-128",
+                                "SQ-96", "IQ2_AH", "IQ2_CH", "Q4_K_M", "INT4-Q4_K", "BF16", "Q8_0", "NVFP4",
+                                "CHiPS-Ultra", "CHiPS-Compact", "CHiPS-Q8_0", "CHiPS-BF16", "CHiPS-NVFP4",
+                                "CHiPS-UD-IQ4_XS", "CHiPS-UD-Q4_K_XL", "CHiPS-UD-Q5_K_XL", "CHiPS-UD-Q6_K_XL",
+                                "GSQ-RCO-IQ1_M", "GSQ-RCO-IQ1_S", "GSQ-RCO-IQ2_XXS", "GSQ-RCO-IQ2_S", "GSQ-RCO-IQ2_XS",
+                                "GSQ-RCO-CHiPS-IQ2_S", "GSQ-RCO-CHiPS-IQ2_XS", "GSQ-RCO-CHiPS-IQ3_S", "GSQ-RCO-CHiPS-IQ3_XXS",
                                 "SQ-20", "SQ-15", "SQ-10", "GSQ-RCO-IQ3_S", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_XXS-abliterated",
                                 "GSQ-RCO-Q4_K_S-abliterated", "UkisAI-GSQ-RCO-IQ3_XXS", "UkisAI-GSQ-RCO-IQ3_S",
                                 "Compact", "Balanced", "Ultra", "UD-IQ4_XS", "UD-Q4_K_M"})   # 0.2.26: Qwen4-35B-A3B's tiers and its UD-IQ4_XS (released); UD-Q4_K_M (#7902) as UD-Q4_K_XL; Unsloth's sets + Hy4-Flash + Inkling-2-Mini's offered builds on Mac (UD-Q4_K_XL is both Qwen's Unsloth size and Inkling's); the other Inkling quants are not offered
@@ -296,6 +300,23 @@ class Advanced(unittest.TestCase):
             self.assertNotIn("typing mistake", r.description)
         self.assertFalse(rows["--prefil"].known)
         self.assertIn("not in this engine's list", rows["--prefil"].description)
+
+    def test_vram_reserve_flags_recognized_for_main_engine_help_11256(self):
+        """#11256: shipped main engines omit --vram-reserve-mib / --vram-reserve-later-mib from --help despite parsing them."""
+        help_text = self.HELP + "  --vram-elastic       --serve (#533, opt-in, NVIDIA): segmented expert cache\n"
+        rows = {r.name: r for r in params.build_rows(
+            help_text,
+            ["--vram-reserve-mib", "1536", "--vram-reserve-later-mib", "512"],
+            None, {}, {},
+            {"--vram-reserve-mib": "1536", "--vram-resrve-mib": "512"},
+        )}
+        self.assertTrue(rows["--vram-reserve-mib"].known)
+        self.assertNotIn("typing mistake", rows["--vram-reserve-mib"].description)
+        self.assertTrue(rows["--vram-reserve-later-mib"].known)
+        self.assertNotIn("typing mistake", rows["--vram-reserve-later-mib"].description)
+        # Genuine typos are still flagged.
+        self.assertFalse(rows["--vram-resrve-mib"].known)
+        self.assertIn("not in this engine's list", rows["--vram-resrve-mib"].description)
 
     def test_extra_becomes_argv_and_env(self):
         a, e = S.as_argv_changes({"--prefill": "65536", "--kv-grow": "", "--spec": "off", "STRATA_PIN_BY_NEED": "1"}, frozenset({"--kv-grow"}))
@@ -1109,6 +1130,8 @@ class FlagsCommand(unittest.TestCase):
         """ioq-sweep 2026-12-01 (owner decision): --deterministic is the opt-in repeatable-answers mode, STRATA_DETERMINISTIC=1; never the default."""
         code, out, err = run_cli(["launch", "--help"])
         self.assertIn("--deterministic", out)
+        self.assertIn("mapped Qwen4 GGUF", " ".join(out.split()))
+        self.assertIn("CPU for expert decode", " ".join(out.split()))
         self.assertEqual(self.plan("--model", "q2_0")["settings"]["extra"], {})              # off by default
         p = self.plan("--model", "q2_0", "--deterministic")
         self.assertEqual(p["settings"]["extra"], {"STRATA_DETERMINISTIC": "1"})

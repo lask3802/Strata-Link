@@ -12,12 +12,25 @@ follow timing:
 
 `--deterministic` (engine), `STRATA_DETERMINISTIC=1` (any launcher) or `strata launch --deterministic` takes both out:
 
-- every expert that is not already on the graphics card is computed on the graphics card (`--pcie-frac 1`, unless you give your own `--pcie-frac`);
+- experts in pinned memory that miss the cache run on the graphics card (`--pcie-frac 1`, unless you give your own `--pcie-frac`);
 - the prompt does not use CPU experts (`STRATA_PREFILL_CPU_SHARE=0`, unless you set it yourself);
 - the window sizes follow a fixed cost table, not the round times (`STRATA_SPEC_FIXED=1`, unless you set it yourself).
 
 The engine prints one line at the start when it is on. **It is off unless you ask for it**, and with it off nothing changes (checked: the
 logits of the old and the new build are byte-identical).
+
+## Qwen4 GGUF on CUDA
+
+When serving a mapped GGUF file with an expert profile and the CPU pool, the CUDA Qwen4 engine
+uses the CPU for routed expert decode. Mapped weights lack the pinned transfer path. A cache hit
+would move an expert to the GPU, which rounds its result differently. Each stage has its own
+cache and can choose different hits. In this mode the engine skips the VRAM expert cache even
+if you set its size. This can slow down answers. The GPU still runs the rest of the model.
+
+For a single GPU and a remote stage, use the same settings on all processes. The default lookup
+window follows the split path. The main process reads the prompt in the same parts as a single
+process even when it stores no remote checkpoints. To turn off the cuts as well, give both runs
+`--prompt-cache 0`. To keep remote checkpoints, set the same positive count on both runs.
 
 ## What was measured
 

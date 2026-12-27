@@ -3692,5 +3692,10 @@
   "s9215": "¿Quitar \"{0}\" de tu biblioteca?",
   "s9216": "Compartir en la red local",
   "s9217": "Cambia entre versiones instaladas del motor o elimina las que no uses.",
-  "s9218": "Hay un modelo en ejecución. Descárgalo primero en Modelos y vuelve a intentarlo."
+  "s9218": "Hay un modelo en ejecución. Descárgalo primero en Modelos y vuelve a intentarlo.",
+  "s9219": "Recomendado · 99,9 % de la calidad original",
+  "s9220": "Casi sin pérdidas · 99,8 % de la calidad original",
+  "s9221": "Equilibrado · 98,7 % de calidad (aprox. 95 % con 32 GB de VRAM)",
+  "s9222": "Compacto · cabe en 32 GB de VRAM",
+  "s9223": "Recomendado · 26,2 GiB, cabe de sobra en 32 GB de VRAM"
 }

@@ -19,8 +19,8 @@ export const WEB = path.resolve(here, "..", "..", "serve", "web");
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
   ".svg": "image/svg+xml", ".json": "application/json; charset=utf-8", ".woff2": "font/woff2" };
 
-// the one header the real server puts on the page (serve/server.py, PAGE_CSP): read from the source so the two cannot drift
-const PAGE_CSP = (/^PAGE_CSP = "(.*)"$/m.exec(fs.readFileSync(path.join(here, "..", "..", "serve", "server.py"), "utf8")) || [])[1] || "";
+// the one header the real server puts on the page (serve/server_parts/engines.py, PAGE_CSP): read from the source so the two cannot drift
+const PAGE_CSP = (/^PAGE_CSP = "(.*)"$/m.exec(fs.readFileSync(path.join(here, "..", "..", "serve", "server_parts", "engines.py"), "utf8"))).at(1);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const lastUser = (messages) => {
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -50,6 +50,7 @@ export async function startMock({ port = 0, root = WEB, loaded = true, csp = tru
       if (p.startsWith("/web/")) return file(res, path.join(root, p.slice(5)), root);
       if (p.startsWith("/fonts/")) return file(res, path.join(root, "fonts", p.slice(7)), root);
       if (p === "/health") return json(200, { status: "ok", max_context: 32768, model: "Mock-Model", images: true, image_generation: false, loaded: state.loaded, service: "strata" });
+      if (p === "/model-control" && state.modelControl) return json(200, state.modelControl);
       if (p === "/metrics") return json(200, metrics(state));
       if (p === "/mcp") return json(200, { servers: [], tools: 0 });
       if (p === "/settings") return json(200, { shared: false, defaults: null });

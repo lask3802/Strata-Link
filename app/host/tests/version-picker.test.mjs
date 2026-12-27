@@ -109,5 +109,5 @@ test("the list is for one base model: the page passes only the chosen model's ve
 test('the picker has no maker groups, and the technical lines sit behind Show details', () => {
   assert.ok(!/VERSION_GROUPS|groupOpen|version-group/.test(source), 'no Swift / GSQ-RCO / Unsloth group headings');
   assert.ok(!/\(GSQ-RCO\)/.test(source), 'the maker is not part of the main name');
-  assert.match(source, /details \? <span className="version-row__tech">/, 'maker, RAM + VRAM and the SSD figure are shown only with details on');
+  assert.match(source, /details \? <span className="version-row__tech" title=\{v\.credit \? tr\(v\.credit\) : undefined\}>/, 'maker, RAM + VRAM and the SSD figure are shown only with details on');
 });

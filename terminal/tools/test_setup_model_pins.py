@@ -260,6 +260,13 @@ class InstalledModelsNeedNoNetwork(unittest.TestCase):
                     # inkling_family._own_url: the address of OUR planned DFlash 2 copy (strata-engine/Inkling-2-Mini-DFlash2 at a pinned commit; empty until the upload and the
                     # owner's choice). Like DFLASH2_URL above it is only read by setup's and `strata drafting fetch`'s download, behind acquisition.require.
                     'return f"https://huggingface.co/{DFLASH2_REPO}/resolve/{DFLASH2_OWN_COMMIT}/{file}" if (DFLASH2_OWN_COMMIT and DFLASH2_OWN_COPY == kind) else ""')
+        # Exact read-only cache URL parser lines. No network access.
+        cache_parser = (
+            'Accepts huggingface.co, hf.co, hf-mirror.com and any configured HF_ENDPOINT host; rejects path traversal."""',
+            'ep = (env.get("HF_ENDPOINT") or "").strip()',
+            'is_hf = (host == "huggingface.co" or host.endswith(".huggingface.co")',
+            'or host == "hf-mirror.com" or host.endswith(".hf-mirror.com")',
+        )
         found = []
         for folder in ("strata_cli", "serve", "strata_control"):
             for p in (ROOT / folder).rglob("*.py"):
@@ -268,6 +275,8 @@ class InstalledModelsNeedNoNetwork(unittest.TestCase):
                 text = p.read_text(encoding="utf-8", errors="replace")
                 for line in harmless:
                     text = text.replace(line, "")
+                if p == ROOT / "strata_control" / "discovery.py":
+                    text = "\n".join(line for line in text.splitlines() if line.strip() not in cache_parser)
                 if hosts.search(text):
                     found.append(str(p.relative_to(ROOT)))
         self.assertEqual(found, [])

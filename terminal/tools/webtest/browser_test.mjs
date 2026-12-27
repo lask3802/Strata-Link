@@ -144,7 +144,7 @@ test("preview: follows the theme and shows the code again", async ({ browser, mo
   await page.click("[data-preview-toggle]");
   const doc = () => page.$eval("iframe", (f) => f.srcdoc);
   assert.match(await doc(), /color-scheme:light/);
-  await page.click("#theme-btn");
+  await page.select("#appearance", "dark");
   assert.match(await doc(), /color-scheme:dark/, "the frame is built again when the theme changes");
   assert.equal(await page.$eval("pre", (p) => getComputedStyle(p).display), "none");
   await page.click("[data-preview-toggle]");
@@ -184,6 +184,26 @@ test("math: off by default, drawn when switched on, source kept", async ({ brows
 const btnText = (page) => page.$eval("#unload-btn", (b) => b.textContent);
 const waitBtn = (page, text) => page.waitForFunction((t) => document.getElementById("unload-btn").textContent === t, { timeout: 8000 }, text);
 const posts = (mock, what) => mock.state.calls.filter((c) => c === "POST " + what).length;
+
+test("Monitor model card: unload and reload on the Monitor tab", async ({ browser, mock }) => {
+  mock.state.loaded = true;
+  mock.state.calls.length = 0;
+  mock.state.modelControl = { enabled: true, this: "qwen4", models: [{ id: "qwen4", label: "Qwen4" }] };
+  const page = await openPage(browser, mock, { hash: "#monitor" });
+  try {
+    await page.waitForSelector("#mc-unload:not(:disabled)", { visible: true, timeout: 8000 });
+    await page.click("#mc-unload");
+    await page.waitForSelector("#mc-load:not(:disabled)", { visible: true, timeout: 8000 });
+    assert.equal(posts(mock, "/unload"), 1);
+    await page.click("#mc-load");
+    await page.waitForSelector("#mc-unload:not(:disabled)", { visible: true, timeout: 8000 });
+    assert.equal(posts(mock, "/load"), 1);
+    assert.equal(new URL(page.url()).hash, "#monitor");
+  } finally {
+    delete mock.state.modelControl;
+    await page.close();
+  }
+});
 
 test("load/unload: the header button unloads after a confirmation and loads again", async ({ browser, mock }) => {
   mock.state.loaded = true; mock.state.calls.length = 0;
@@ -282,13 +302,18 @@ htest("history: an unreadable picture goes back to the composer and can be remov
     return request.respond({status: 400, contentType: "application/json",
       body: JSON.stringify({error: {type: "invalid_request_error", message: "the image could not be read (invalid picture)"}})});
   });
-  await page.evaluate(() => addFiles([new File(["unreadable"], "broken.png", {type: "image/png"})]));
+  // Use a browser-readable PNG so the server rejection path is reached.
+  await page.evaluate(async () => {
+    const blob = await new Promise(resolve => document.createElement("canvas").toBlob(resolve));
+    addFiles([new File([blob], "broken.png", {type: "image/png"})]);
+  });
+  await page.waitForFunction(() => attachments.length && !readingFiles());
   await page.waitForSelector("#attachments .chip");
   await ask(page, "keep this question");
   assert.equal(rejected, 1);
   assert.deepEqual(await texts(page), before, "the rejected turn is outside the chat history");
   assert.equal(await page.$eval("#input", (e) => e.value), "keep this question");
-  await page.click("#attachments .chip button");
+  await page.click('#attachments .chip button[aria-label^="Remove"]');
   await page.focus("#input");
   await page.keyboard.press("Enter");
   await idle(page);
@@ -355,7 +380,8 @@ htest("list: chats are kept, found, renamed, deleted with an Undo, and survive a
   await (await row("Garden plan")).hover();
   await (await (await row("Garden plan")).$("[data-delete]")).click();
   assert.deepEqual(await sidebarTitles(page), ["beta question"]);
-  await page.evaluate(() => { const b = document.querySelectorAll(".st-toast .st-btn"); b[b.length - 1].click(); });
+  await page.evaluate(() => { const toast = [...document.querySelectorAll(".st-toast")].find(t => t.querySelector(".st-toast__title").textContent === "Chat deleted");
+    [...toast.querySelectorAll("button")].find(b => b.textContent === "Undo").click(); });
   await sleep(100);
   assert.deepEqual((await sidebarTitles(page)).sort(), ["Garden plan", "beta question"], "the chat is back");
   // a reload: both chats, the open one is the same, the answers are there
@@ -450,6 +476,7 @@ htest("branch: a new chat from here; the original stays; the title stays; a link
   assert.deepEqual((await sidebarTitles(page)).sort(), ["Branch of q1", "q1"]);
   await ask(page, "a new second question");
   assert.deepEqual((await sidebarTitles(page)).sort(), ["Branch of q1", "q1"], "sending does not rename the branch");
+  await page.waitForSelector(".st-toast", {hidden: true});
   await page.click("#chat-parent .st-btn");
   assert.deepEqual(await texts(page), ["u:q1", "a:Mock answer 1.", "u:q2", "a:Mock answer 2."], "the original is untouched");
   assert.equal(await page.$("#chat-parent:not([hidden])"), null);
@@ -532,9 +559,11 @@ htest("while answering - send after: the message waits and goes when the answer 
   const page = await openPage(browser, mock, { seed: on({ whileBusy: "queue" }) });
   await say(page, "#long first");
   await page.waitForFunction(() => busy !== null);
+  assert.equal(await page.$eval("#send-btn", (b) => b.disabled), true, "empty composer");
+  await page.type("#input", "second");
   assert.equal(await page.$eval("#send-btn", (b) => b.disabled), false);
   assert.match(await page.$eval("#composer-hint", (e) => e.textContent), /sends when the answer is done/);
-  await say(page, "second");
+  await page.click("#send-btn");
   assert.match(await page.$eval("#pending .pending__text", (e) => e.textContent), /Sends when this answer is done: “second”/);
   assert.equal(await page.$eval("#input", (e) => e.value), "", "the box is empty: the message is parked");
   await page.waitForFunction(() => messages.length === 4 && busy === null, { timeout: 20000 });
@@ -625,6 +654,9 @@ htest("history: another chat or New chat does not lose a waiting message", async
   await page.click("#stop-btn");
   await idle(page);
   await page.click("#sidebar-new");
+  assert.equal(await page.$eval("#input", (e) => e.value), "", "draft stays in its own chat");
+  assert.equal(await page.$("#pending"), null);
+  await page.evaluate(() => [...document.querySelectorAll(".chat-item__title")].find(t => t.textContent === "first chat").click());
   assert.equal(await page.$eval("#input", (e) => e.value), "parked", "back in the box");
   assert.equal(await page.$("#pending"), null);
   await page.close();

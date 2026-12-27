@@ -51,6 +51,7 @@ NETWORK_ALLOWED = {
 }
 #: Modules that import the installer on purpose, with the explicit command that reaches them.
 INSTALLER_IMPORT_ALLOWED = {
+    "strata_control/updater.py": "`strata update`: refresh untouched configs after an explicit update",
     "strata_control/calibration.py": "`strata engine calibrate`: an explicit tuning command, imports setup lazily",
 }
 

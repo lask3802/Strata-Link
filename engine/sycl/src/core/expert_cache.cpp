@@ -1028,6 +1028,7 @@ const uint8_t* ExpertCache::device_slot(int32_t slot) const {
     return base_ + (size_t) slot * (size_t) blob_;
 }
 
+// Every build: the prompt-loan refill in generate.cpp (refill_issue) calls it outside the STRATA_HAVE_Q4S guard.
 size_t ExpertCache::slot_capacity(int32_t slot) const {
     if (slot < 0 || slot >= slots_) return 0;
     return (size_t) slot_room(slot);
