@@ -73,14 +73,16 @@ def step_once(state: WatchdogState, cfg: WatchdogConfig, now: float, *,
     Returns: 'none' | 'yielded' | 'yield_pending' | 'restored' | 'defer_busy' | 'error'."""
     # Sync with server's real topology mode every tick so external auto-failovers (RemoteStageLost -> single)
     # are detected and later promoted back to dual once co-tenant is idle (Opus #3 / RF-5).
+    srv_reachable = get_topology is None
     if get_topology is not None:
         tcode, tv = get_topology()
-        if tcode != 200 or not isinstance(tv, dict) or tv.get("loaded") is False:
+        srv_reachable = tcode == 200 and isinstance(tv, dict)
+        if srv_reachable and tv.get("loaded") is False:
             # Neither yielding nor restoring may wake an intentionally unloaded server.
             state.pending_yield = False
             state.idle_since = None
             return "none"
-        if tv.get("mode"):
+        if srv_reachable and tv.get("mode"):
             srv_mode = str(tv["mode"])
             if srv_mode != state.mode:
                 state.mode = srv_mode
@@ -142,6 +144,8 @@ def step_once(state: WatchdogState, cfg: WatchdogConfig, now: float, *,
     if now < state.restore_backoff_until:
         return "none"
     if now - state.idle_since < cfg.cooldown_s:
+        return "none"
+    if not srv_reachable:
         return "none"
     if server_busy is not None and server_busy():
         return "defer_busy"

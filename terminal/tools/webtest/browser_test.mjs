@@ -228,26 +228,37 @@ for (const scenario of ["metrics first", "target after grace period", "external 
   });
 }
 
-
-test("Monitor model card: retry an unconfirmed worker stop without loading main", async ({ browser, mock }) => {
-  mock.state.loaded = false;
-  mock.state.calls.length = 0;
-  mock.state.modelControl = { enabled: true, this: "dual", models: [{ id: "dual", label: "Dual" }], link_worker: "unconfirmed" };
-  const page = await openPage(browser, mock, { hash: "#monitor" });
-  try {
-    await page.waitForSelector("#mc-unload:not(:disabled)", { visible: true, timeout: 8000 });
-    assert.match(await page.$eval("#mc-note", el => el.textContent), /unconfirmed/);
-    mock.state.modelControl.link_worker = "stopped";
-    await page.click("#mc-unload");
-    await page.waitForFunction(() => document.querySelector("#mc-note").textContent.includes("released"));
-    assert.equal(posts(mock, "/unload"), 1);
-    assert.equal(posts(mock, "/load"), 0);
-    assert.equal(await page.$eval("#mc-unload", el => el.disabled), true);
-  } finally {
-    delete mock.state.modelControl;
-    await page.close();
-  }
-});
+for (const about of [false, true]) {
+  const area = about ? "load/unload: About" : "Monitor model card";
+  test(area + ": retry a 503 worker stop without loading main", async ({ browser, mock }) => {
+    mock.state.loaded = true; mock.state.calls.length = 0;
+    if (!about) mock.state.modelControl = { enabled: true, this: "dual", models: [{ id: "dual", label: "Dual" }] };
+    const page = await openPage(browser, mock, { hash: about ? "#about" : "#monitor" });
+    const btn = about ? "#unload-btn" : "#mc-unload";
+    try {
+      await page.waitForSelector(btn + ":not(:disabled)", { visible: true, timeout: 8000 });
+      mock.state.failStop = true;
+      const response = page.waitForResponse(r => r.url().endsWith("/unload"));
+      await page.click(btn);
+      assert.equal((await response).status(), 503);
+      await page.waitForFunction(b => document.querySelector(b).textContent === "Retry worker unload", { timeout: 8000 }, btn);
+      if (about) { await page.reload(); await waitBtn(page, "Retry worker unload"); }
+      else assert.match(await page.$eval("#mc-note", el => el.textContent), /unconfirmed/);
+      mock.state.failStop = false;
+      await page.click(btn);
+      if (about) await waitBtn(page, "Load");
+      else await page.waitForFunction(() => document.querySelector("#mc-note").textContent.includes("released")
+        && document.querySelector("#mc-unload").disabled, { timeout: 8000 });
+      assert.equal(posts(mock, "/unload"), 2);
+      assert.equal(posts(mock, "/load"), 0);
+    } finally {
+      delete mock.state.modelControl;
+      delete mock.state.failStop;
+      delete mock.state.linkWorker;
+      await page.close();
+    }
+  });
+}
 
 test("Monitor model card: unload and reload on the Monitor tab", async ({ browser, mock }) => {
   mock.state.loaded = true;

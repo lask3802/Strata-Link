@@ -831,13 +831,13 @@ Use the main PC's pinned TLS folder. Here is an example with a session folder al
 }
 ```
 
-The optional limit checks the agent's NVIDIA `/gpu` report before starting. Other processes must be at or
-below that many MiB and report zero SM use. Only the active profile pointing to this worker sends commands.
-A single-GPU fallback never starts or stops it through Load or Unload.
+Use the optional limit only for agent-managed workers. Before starting, the agent's NVIDIA `/gpu` report
+must show other processes at or below that many MiB and zero SM use. Only the active profile pointing to
+this worker sends commands. A single-GPU fallback never starts or stops it through Load or Unload.
 
 For a NemoChonk Link worker started separately, give its existing launch command a persistent systemd unit
-that runs the worker in the foreground. Configure the node agent's `services` with blocking commands like these.
-The agent must have permission to manage the unit. Its status command must print only MainPID (zero when stopped).
+that runs the worker in the foreground (use `exec` in a wrapper so MainPID owns the listener). Configure
+the Linux node agent to manage the unit. Its status command must print only MainPID (zero when stopped).
 
 ```json
 "services": {
@@ -845,12 +845,16 @@ The agent must have permission to manage the unit. Its status command must print
     "start": ["systemctl", "start", "nano-worker.service"],
     "stop": ["systemctl", "stop", "nano-worker.service"],
     "status": ["systemctl", "show", "--property=MainPID", "--value", "nano-worker.service"],
-    "timeout_s": 210
+    "listen_port": 19741, "timeout_s": 210
   }
 }
 ```
 
-Then use the service name in place of the Qwen4 start body on the main PC.
+With `Type=simple`, a successful start can mean the worker is still loading. Set `listen_port` to the
+worker's TCP port. The agent needs `ss` (iproute2) and permission to see the worker's PID in
+`ss -H -ltnp 'sport = :19741'`. The main polls status for up to 210 seconds after start. It requires
+the unit's MainPID to be listening on that port before starting the main engine. An old agent or missing
+port cannot confirm readiness. Use the service name in place of the Qwen4 start body on the main PC.
 
 ```json
 "link_worker": {

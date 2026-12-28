@@ -468,18 +468,25 @@ class LinkWorker:
 
     def command(self, action):
         if self.service:
-            def run(verb):
-                reply = self.call("/service", {"name": self.service, "action": verb}, timeout=240)
+            def run(verb, timeout=330):
+                reply = self.call("/service", {"name": self.service, "action": verb}, timeout=timeout)
                 if reply.get("name") != self.service or reply.get("action") != verb or reply.get("rc") != 0:
                     raise AgentSaid(f"service {verb} failed")
-                return reply.get("output")
+                return reply
             run(action)
-            # node.json status prints systemd's MainPID. Do not trust a stop that only queued the job.
-            lines = run("status")
-            if (not isinstance(lines, list) or len(lines) != 1 or not re.fullmatch(r"[0-9]{1,10}", str(lines[0]))
-                    or (int(lines[0]) > 0) != (action == "start")):
-                raise AgentSaid(f"service {action} not confirmed by MainPID")
-            return
+            # Type=simple reports MainPID before loading weights. Wait for that service's listener too.
+            deadline = time.monotonic() + 210
+            while True:
+                status = run("status", max(1, deadline - time.monotonic()))
+                lines = status.get("output")
+                if (not isinstance(lines, list) or len(lines) != 1 or not re.fullmatch(r"[0-9]{1,10}", str(lines[0]))
+                        or (int(lines[0]) > 0) != (action == "start")):
+                    raise AgentSaid(f"service {action} not confirmed by MainPID")
+                if action == "stop" or status.get("listening") == self.port:
+                    return
+                if status.get("listening") != 0 or time.monotonic() >= deadline:
+                    raise AgentSaid(f"service listener on port {self.port} not confirmed; check agent and listen_port")
+                time.sleep(1)
         if action == "stop":
             stopped = self.call("/stop", {"port": self.port}, timeout=225).get("stopped")
             if stopped not in ([], [self.port]):

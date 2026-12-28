@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import socket
 import sys
 import tempfile
 import threading
@@ -201,6 +202,7 @@ class LinkLifecycle(control.Base):
                 self.assertIn("unconfirmed", body["error"]["message"])
                 self.assertFalse(self.engine.alive())
                 self.assertEqual(self.req("/model-control")[2]["link_worker"], "unconfirmed")
+                self.assertEqual(self.req("/metrics")[2]["live"]["link_worker"], "unconfirmed")
         with mock.patch.object(self.worker, "call", side_effect=[
             {"stopped": []}, {"workers": [7899], "ports": {}},
             {"stopped": []}, {"workers": [], "ports": {"7899": {"running": False, "supervised": True}}},
@@ -210,18 +212,35 @@ class LinkLifecycle(control.Base):
             self.assertEqual(self.req("/unload", {})[0], 503)
             self.assertEqual(self.req("/unload", {})[2]["link_worker"], "stopped")
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "systemd workers run on Linux")
     def test_nano_service_over_https(self):
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        addr = f"127.0.0.1:{port}"
+        self.engine.spawn = ("strata", ["--remote-stage", addr, "--layer-split", "18"])
         script = f"from pathlib import Path; pid = Path({str(self.tmp / 'pid')!r}); "
         cfg = sn.check_services({"nano": {
-            "start": [sys.executable, "-c", script + "pid.write_text('123')"],
+            "listen_port": port, "start": [sys.executable, "-c", script + f"pid.write_text('{os.getpid()}')"],
             "stop": [sys.executable, "-c", script + "pid.write_text('0')"],
             "status": [sys.executable, "-c", script + "print(pid.read_text())"]}})
         with mock.patch.object(sn, "Services", return_value=sn.Services({"_services": cfg})):
             agent = FakeAgent(None)
         self.addCleanup(agent.close)
-        self.svc.link_worker = stages.LinkWorker({**self.cfg, "agent": agent.url, "start": None, "service": "nano"})
+        self.svc.link_worker = stages.LinkWorker({**self.cfg, "address": addr, "agent": agent.url,
+                                                   "start": None, "service": "nano"})
         self.assertEqual(self.req("/unload", {})[2]["link_worker"], "stopped")
+        # Type=simple: start has returned and MainPID is positive before the first listen.
+        def listen_later():
+            if control.wait_for(lambda: (self.tmp / "pid").read_text() == str(os.getpid())):
+                time.sleep(0.5)
+                listener.listen()
+        thread = threading.Thread(target=listen_later)
+        thread.start()
+        self.addCleanup(thread.join)
         self.assertEqual(self.req("/load", {})[2]["link_worker"], "running")
+        self.assertTrue(listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
 
     def test_watchdog_cannot_race_unload_and_restart_main(self):
         self.svc.topology_profiles = {"profiles": {"single": {}, "dual": {}}}
@@ -234,7 +253,7 @@ class LinkLifecycle(control.Base):
     def test_named_nano_service_needs_main_pid_confirmation(self):
         worker = self.svc.link_worker = stages.LinkWorker({**self.cfg, "start": None, "service": "nano"})
         with mock.patch.object(worker, "call", side_effect=lambda path, body, timeout: {
-                **body, "rc": 0, "output": [next(pids)] if body["action"] == "status" else []}) as call:
+                **body, "rc": 0, "listening": 7899, "output": [next(pids)] if body["action"] == "status" else []}) as call:
             pids = iter(["12", "0", "25"])
             self.assertEqual(self.req("/unload", {})[0], 503)
             self.assertEqual(self.req("/unload", {})[2]["link_worker"], "stopped")

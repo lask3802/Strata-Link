@@ -59,7 +59,13 @@ export async function startMock({ port = 0, root = WEB, loaded = true, csp = tru
     }
     let body = "";
     for await (const part of req) body += part;
-    if (p === "/unload") { await sleep(150); state.loaded = false; return json(200, { status: "unloaded" }); }
+    if (p === "/unload") {
+      await sleep(150);
+      state.loaded = false;
+      if (state.failStop != null) state.linkWorker = state.failStop ? "unconfirmed" : "stopped";
+      if (state.failStop) return json(503, { error: { message: "Main unloaded. Retry Unload." } });
+      return json(200, { status: "unloaded", link_worker: state.linkWorker });
+    }
     if (p === "/load") { await sleep(300); state.loaded = true; return json(200, { status: "loaded" }); }
     if (p === "/settings") return json(200, { shared: false });
     if (p !== "/v1/chat/completions") return json(404, { error: { message: "not found" } });
@@ -116,7 +122,7 @@ function file(res, f, root, extra = {}) {
 function metrics(state) {
   const spark = Array.from({ length: 30 }, (_, i) => 20 + 10 * Math.sin(i / 3));
   return {
-    live: { state: state.loaded ? "idle" : "unloaded", queued: 0 },
+    live: { state: state.loaded ? "idle" : "unloaded", queued: 0, link_worker: state.linkWorker },
     engine: { model: state.model || "Mock-Model", version: "0.0", max_context: 32768, expert_slots: 1200, expert_cache_mib: 9000 },
     hardware: { gpu_util: 35, gpu_mem_used: 9e9, gpu_mem_total: 12e9, gpu_temp: 61, gpu_power: 140, cpu: 22, ram_total: 64e9, ram_used: 30e9, disk_read_mb: 5 },
     hardware_static: { gpu_name: "Mock GPU", cpu_name: "Mock CPU", threads: 16, cores: 8, psutil: true },
