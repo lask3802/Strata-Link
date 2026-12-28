@@ -4345,8 +4345,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 
     impl_->cpu_pool = std::make_unique<CpuMxfp4Pool>(opts.cpu_threads);
 #ifdef NEMOCHONK_LINK
-    if (opts.nano && (opts.nano->low_vram || opts.vram_experts_cap_gib == 0.0))
-        impl_->cpu_pool->deterministic_tiles();
+    if (opts.nano) {
+        impl_->cpu_pool->exact_multi_tok();
+        if (opts.nano->low_vram || opts.vram_experts_cap_gib == 0.0)
+            impl_->cpu_pool->deterministic_tiles();
+    }
 #endif
     if (opts.lookup_min_match > 0) {
         const int min_m = std::max(3, opts.lookup_min_match);

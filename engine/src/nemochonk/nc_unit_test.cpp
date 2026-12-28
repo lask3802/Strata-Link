@@ -7,6 +7,17 @@
 #include "nc_mmproj.hpp"
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
+#ifdef NEMOCHONK_LINK
+#include "nc_link.hpp"
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <thread>
+#include <unistd.h>
+#endif
 #include "ncx/ncx_gdp_halo_plan.hpp"
 #include "ncx/ncx_iq_codec.cuh"
 #include "ncx/ncx_prefill_clamp.hpp"
@@ -3154,6 +3165,167 @@ static bool test_iq1s_codec_parity() {
     return ok;
 }
 
+#ifdef NEMOCHONK_LINK
+static bool test_cpu_mxfp4_verify_suffix_invariance() {
+    std::mt19937 rng(424242);
+    const int L = 768, I = 4096;
+    std::vector<uint8_t> w1p((size_t)I * (L / 2)), w1s((size_t)I * (L / 32));
+    std::vector<uint8_t> w2p((size_t)L * (I / 2)), w2s((size_t)L * (I / 32));
+    for (auto& b : w1p) b = (uint8_t)(rng() & 0xFF);
+    for (auto& b : w1s) b = (uint8_t)(122 + (rng() % 6));
+    for (auto& b : w2p) b = (uint8_t)(rng() & 0xFF);
+    for (auto& b : w2s) b = (uint8_t)(122 + (rng() % 6));
+    std::normal_distribution<float> nd(0.0f, 0.35f);
+    std::vector<float> lat(6 * L), lat_mut(6 * L);
+    for (int i = 0; i < 6 * L; ++i) lat[(size_t)i] = lat_mut[(size_t)i] = nd(rng);
+    for (int i = 2 * L; i < 6 * L; ++i) lat_mut[(size_t)i] = nd(rng) * 2.0f;
+
+    auto run_k = [&](CpuMxfp4Pool& p, const std::vector<float>& x, int T) {
+        std::vector<float> out((size_t)T * L, 0.0f);
+        CpuExpertGroup g{};
+        g.fmt = ExpertFmt::MXFP4; g.count = T;
+        g.w1_packed = w1p.data(); g.w1_scale = w1s.data();
+        g.w2_packed = w2p.data(); g.w2_scale = w2s.data();
+        for (int t = 0; t < T; ++t) { g.token_idx[t] = t; g.weight[t] = 0.25f + 0.1f * (float)t; }
+        p.run_groups(&g, 1, x.data(), out.data(), T, L, I, 16.0f);
+        return out;
+    };
+
+    CpuMxfp4Pool pool(4);
+    pool.deterministic_tiles();
+    const auto out_t1 = run_k(pool, lat, 1);
+    bool ok = true;
+    int bit_diffs = 0;
+    float max_abs = 0.0f;
+    for (int T = 2; T <= 6; ++T) {
+        const auto out_tk = run_k(pool, lat, T);
+        for (int i = 0; i < L; ++i) {
+            if (std::memcmp(&out_t1[(size_t)i], &out_tk[(size_t)i], 4) != 0) {
+                ++bit_diffs; max_abs = std::max(max_abs, std::fabs(out_t1[(size_t)i] - out_tk[(size_t)i])); ok = false;
+            }
+        }
+    }
+    const auto out_t2 = run_k(pool, lat, 2), out_t6a = run_k(pool, lat, 6), out_t6b = run_k(pool, lat_mut, 6);
+    ok &= (std::memcmp(out_t2.data(), out_t6a.data(), (size_t)2 * L * 4) == 0 &&
+           std::memcmp(out_t6a.data(), out_t6b.data(), (size_t)2 * L * 4) == 0);
+    // Live VRAM-cached Nano Link path (exact_multi_tok without deterministic_tiles).
+    CpuMxfp4Pool pool_live(1);
+    pool_live.exact_multi_tok();
+    const auto l1 = run_k(pool_live, lat, 1), l6 = run_k(pool_live, lat_mut, 6);
+    ok &= (std::memcmp(l1.data(), l6.data(), (size_t)L * 4) == 0);
+    std::printf("[%s] CPU MXFP4 verify suffix invariance (T=1..6 bit-exact): bit_diffs=%d max_abs=%.3g\n",
+                ok ? "PASS/CHECK" : "FAIL", bit_diffs, max_abs);
+    return ok;
+}
+
+static bool test_nano_link_mixed_handshake() {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / ("nc_link_hs_" + std::to_string((long)getpid()));
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "main-tls", ec);
+    fs::create_directories(root / "worker-tls", ec);
+    fs::create_directories(root / "model", ec);
+
+    std::string fp_m, fp_w, err;
+    bool ok = strata::net::stage_keygen((root / "main-tls").string(), "unit-main", fp_m, err) &&
+              strata::net::stage_keygen((root / "worker-tls").string(), "unit-worker", fp_w, err);
+    if (ok) {
+        fs::copy_file(root / "main-tls/cert.pem", root / "worker-tls/peers/main.pem", fs::copy_options::overwrite_existing, ec);
+        fs::copy_file(root / "worker-tls/cert.pem", root / "main-tls/peers/worker.pem", fs::copy_options::overwrite_existing, ec);
+        ok &= !ec;
+    }
+    {
+        std::ofstream(root / "model/params.json")
+            << R"({"dim":3072,"n_layers":72,"head_dim":256,"hidden_dim":12288,"n_heads":16,"n_kv_heads":1,)"
+            << R"("vocab_size":262144,"max_position_embeddings":1048576,)"
+            << R"("hybrid_layer_pattern":"M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",)"
+            << R"("moe":{"num_experts":512,"num_experts_per_tok":10,"expert_hidden_dim":4096,"expert_latent_dim":768},)"
+            << R"("residual":{"wide_residual":{"num_residuals":3}}})";
+        std::ofstream(root / "model/tekken.json") << "{}";
+    }
+    NcConfig cfg;
+    ok &= parse_nc_config((root / "model/params.json").string(), cfg, err);
+
+    auto pick_port = []() -> int {
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return -1;
+        sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t len = sizeof(a);
+        int port = (::bind(fd, reinterpret_cast<sockaddr*>(&a), len) == 0 &&
+                    ::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len) == 0) ? ntohs(a.sin_port) : -1;
+        ::close(fd);
+        return port;
+    };
+
+    const char* old_tls = std::getenv("STRATA_STAGE_TLS");
+    std::string saved_tls = old_tls ? old_tls : "";
+    bool had_tls = (old_tls != nullptr);
+
+    struct Case { const char* name; bool w_low, m_low, m_mtp, m_lk, expect_ok; };
+    const Case cases[] = {
+        {"normal_base->low_worker",     true,  false, false, false, true},
+        {"normal_mtp->low_worker",      true,  false, true,  false, false},
+        {"normal_lookup->low_worker",   true,  false, false, true,  false},
+        {"normal_base->normal_worker",  false, false, false, false, true},
+        {"normal_mtp->normal_worker",   false, false, true,  false, true},
+        {"normal_lookup->normal_worker",false, false, false, true,  true},
+        {"low_base->normal_worker",     false, true,  false, false, true},
+        {"low_base->low_worker",        true,  true,  false, false, true},
+    };
+
+    int passed = 0;
+    for (const auto& tc : cases) {
+        const int port = pick_port();
+        if (port <= 0) { ok = false; break; }
+        SafetensorsDir st; st.dir = (root / "model").string();
+
+        auto wlink = std::make_shared<NanoLink>();
+        wlink->port = port; wlink->begin = 18; wlink->low_vram = tc.w_low;
+        NcEngineOpts wopts; wopts.nano = wlink; wopts.max_ctx = 12; wopts.max_chunk = 8;
+        setenv("STRATA_STAGE_TLS", (root / "worker-tls").c_str(), 1);
+        std::string werr, merr;
+        if (!wlink->configure(wopts, werr) || !wlink->open(st, cfg, werr)) { ok = false; break; }
+
+        std::atomic<bool> stop{false};
+        NcEngine dummy_eng;
+        std::thread wt([&]() { wlink->serve(dummy_eng, &stop); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+
+        auto mlink = std::make_shared<NanoLink>();
+        mlink->remote = "127.0.0.1:" + std::to_string(port); mlink->split = 18; mlink->low_vram = tc.m_low;
+        NcEngineOpts mopts; mopts.nano = mlink; mopts.max_ctx = 12; mopts.max_chunk = 8;
+        mopts.load_mtp = tc.m_mtp; mopts.lookup_min_match = tc.m_lk ? 3 : 0;
+        setenv("STRATA_STAGE_TLS", (root / "main-tls").c_str(), 1);
+        bool connected = false;
+        if (mlink->configure(mopts, merr) && mlink->open(st, cfg, merr)) {
+            for (int attempt = 0; attempt < 20; ++attempt) {
+                merr.clear();
+                connected = mlink->connect(merr);
+                if (connected || merr.find("mismatch") != std::string::npos || merr.find("compatible") != std::string::npos ||
+                    merr.find("refused") != std::string::npos || merr.find("closed") != std::string::npos) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+        }
+        stop.store(true);
+        mlink.reset();
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd >= 0) {
+            sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons((uint16_t)port);
+            (void)::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a));
+            ::close(fd);
+        }
+        wt.join();
+        if (connected == tc.expect_ok) ++passed;
+        else { std::printf("  [MISMATCH] %s: got=%d expect=%d err=%s\n", tc.name, int(connected), int(tc.expect_ok), merr.c_str()); ok = false; }
+    }
+    if (had_tls) setenv("STRATA_STAGE_TLS", saved_tls.c_str(), 1); else unsetenv("STRATA_STAGE_TLS");
+    fs::remove_all(root, ec);
+    std::printf("[%s] Nano Link mixed low-vram TLS handshake (%d/8 cases): %s\n", ok ? "PASS/CHECK" : "FAIL", passed, ok ? "OK" : "FAIL");
+    return ok;
+}
+#endif
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -3204,6 +3376,10 @@ int main() {
     ok &= test_random_default_seed();
     ok &= test_ncx_tmax_clamp_11238();
     ok &= test_iq1s_codec_parity();
+#ifdef NEMOCHONK_LINK
+    ok &= test_cpu_mxfp4_verify_suffix_invariance();
+    ok &= test_nano_link_mixed_handshake();
+#endif
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

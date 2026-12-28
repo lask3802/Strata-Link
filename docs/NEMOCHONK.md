@@ -137,7 +137,8 @@ speculative decoding (`--mtp 1 --mtp-depth 2` and/or `--lookup 3`) runs on the m
 tokens across the worker via `StageMsg::Run` + one-way `StageMsg::Commit` with on-device GDP rollback; do not pass
 `--mtp` or `--lookup` to `--stage-worker`. `--link-low-vram` is the 8 GiB compatibility path: it places large
 BF16 matrices including the output head in pinned system memory, disables VRAM experts, CUDA graphs, and
-speculation, and fixes CPU reduction order. Elastic KV, prefix reuse, and images remain unsupported here. The
+speculation, and fixes CPU reduction order. A normal main process without `--mtp`/`--lookup` can connect to a
+`--link-low-vram` worker as long as `--ctx`, `--chunk`, and `--kv` match on both sides. Elastic KV, prefix reuse, and images remain unsupported here. The
 standalone CLI and the `--serve` token protocol use the same engine. The packed NCX runner is separate.
 
 To compare real generated IDs and check that mismatched vectors are refused, choose a new scratch path

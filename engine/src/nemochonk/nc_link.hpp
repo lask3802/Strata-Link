@@ -21,7 +21,7 @@ struct NanoLink {
     bool configure(NcEngineOpts& opts, std::string& err);
     bool open(const SafetensorsDir& st, const NcConfig& cfg, std::string& err);
     bool connect(std::string& err);
-    int serve(NcEngine& engine);
+    int serve(NcEngine& engine, const std::atomic<bool>* stop = nullptr);
     bool exchange(const int* ids, int count, int pos, std::string& err);
     bool verify(const int* ids, int count, int pos, std::string& err);
     bool commit(int n_keep, std::string& err);

@@ -116,7 +116,7 @@ bool NanoLink::configure(NcEngineOpts& opts, std::string& err) {
     hello.max_context = opts.max_ctx;
     hello.chunk = opts.max_chunk;
     hello.kv_type = static_cast<int>(opts.kv_type);
-    hello.max_t = spec_capable() ? 6 : 1;
+    hello.max_t = (spec_capable() && (worker() || opts.load_mtp || opts.lookup_min_match > 0)) ? 6 : 1;
     if (staged()) {
         credentials = net::TlsCredentials::load(net::stage_tls_dir(), err);
         if (!credentials) return false;
@@ -145,7 +145,7 @@ bool NanoLink::open(const SafetensorsDir& st, const NcConfig& cfg, std::string& 
         maps.emplace_back(p, [n](uint8_t* addr) { munmap(addr, n); });
     }
     std::fprintf(stderr, "[nc] Nano Link: mapped CPU experts, NCV1=%s, low-vram=%d, spec-max-t=%d\n",
-                 cvec.empty() ? "off" : cvec.c_str(), int(low_vram), int(spec_capable() ? 6 : 1));
+                 cvec.empty() ? "off" : cvec.c_str(), int(low_vram), int(hello.max_t));
     if (!staged()) return true;
     hello.n_embd = cfg.dim;
     hello.hc = cfg.num_residuals;
@@ -153,7 +153,6 @@ bool NanoLink::open(const SafetensorsDir& st, const NcConfig& cfg, std::string& 
     hello.n_expert = cfg.num_experts;
     hello.layer_begin = worker() ? begin : split;
     hello.handoff_floats = hello.n_embd * hello.hc;
-    hello.max_t = spec_capable() ? 6 : 1;
     uint64_t hash;
     if (!fingerprint(st, projection, hash)) { err = "cannot fingerprint Nano pack"; return false; }
     hello.pack_hash = hash;
@@ -210,7 +209,7 @@ bool NanoLink::commit(int n_keep, std::string& err) {
     return client.commit(n_keep, err);
 }
 
-int NanoLink::serve(NcEngine& engine) {
+int NanoLink::serve(NcEngine& engine, const std::atomic<bool>* stop) {
     net::StageBuffers buf;
     buf.handoff_floats = buf.pf_row_floats = hello.handoff_floats;
     buf.pf_floats = size_t(hello.chunk) * size_t(hello.handoff_floats);
@@ -306,7 +305,7 @@ int NanoLink::serve(NcEngine& engine) {
         return ready;
     };
     net::StageStats stats;
-    return net::serve_stage(bind, port, credentials, h, buf, stats, nullptr);
+    return net::serve_stage(bind, port, credentials, h, buf, stats, stop);
 }
 
 } // namespace strata::nemochonk
