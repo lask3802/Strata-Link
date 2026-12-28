@@ -903,8 +903,26 @@ void CpuMxfp4Pool::run_single_range(int tid) {
         std::vector<float> sk_tile_out;
         int cached_sk_grp = -1;
 
+#ifdef NEMOCHONK_LINK
+        // One owner per output tile across *all* expert groups. Each token's
+        // contributions then add in group order, independent of scheduling.
+        int tile = tid;
+#endif
         while (true) {
-            int w = next_work_.fetch_add(1, std::memory_order_relaxed);
+            int w;
+#ifdef NEMOCHONK_LINK
+            if (fixed_tiles_) {
+                if (tid >= tiles_per_grp) break;
+                w = tile;
+                tile += num_threads_;
+                if (tile / tiles_per_grp != w / tiles_per_grp)
+                    tile = (w / tiles_per_grp + 1) * tiles_per_grp + tid;
+            } else
+#endif
+            {
+                // Dynamic scheduling on the regular engine path.
+                w = next_work_.fetch_add(1, std::memory_order_relaxed);
+            }
             if (w >= total_work) break;
             int g_i = w / tiles_per_grp;
             int r0  = (w % tiles_per_grp) * TILE;

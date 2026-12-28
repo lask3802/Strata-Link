@@ -790,7 +790,25 @@ def is_nemochonk_path(path) -> bool:
         if p.is_file() and name.endswith(".gguf"):
             return "nemochonk" in name and not name.startswith(("mtp-", "mmproj-"))
         if p.is_dir() and (p / "params.json").is_file() and (p / "tekken.json").is_file():
-            return "nemochonk" in name or "mistral" in name
+            if "nemochonk" in name or "mistral" in name:
+                return True
+            # A Hub snapshot or --local-dir may have no model name. Tekken alone
+            # is shared by several families. Check the native Nano configuration.
+            with (p / "params.json").open("rb") as f:
+                raw = f.read(65537)
+            if len(raw) > 65536:
+                return False
+            try:
+                cfg = json.loads(raw)
+            except (ValueError, RecursionError):
+                return False
+            if not isinstance(cfg, dict):
+                return False
+            moe, converted = cfg.get("moe"), cfg.get("converted")
+            return (cfg.get("dim") == 3072 and cfg.get("n_layers") == 72 and cfg.get("vocab_size") == 262144
+                    and isinstance(cfg.get("gdp"), dict) and isinstance(cfg.get("dsa"), dict)
+                    and isinstance(moe, dict) and moe.get("num_experts") == 512 and moe.get("num_experts_per_tok") == 10
+                    and isinstance(converted, dict) and converted.get("PackMxfp4RoutedExperts") is True)
     except OSError:
         return False
     return False

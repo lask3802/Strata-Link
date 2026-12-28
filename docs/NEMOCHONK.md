@@ -1,6 +1,6 @@
 # Mistral 5 NemoChonk (`strata-nemochonk`)
 
-Native Strata multi-SM CUDA + cross-ISA CPU inference engine for the Mistral 5 NemoChonk architecture, loading both Hugging Face sharded safetensors (`params.json`, `tekken.json`, `consolidated-*.safetensors`) and multi-shard native GGUF across all 19 quant formats (`Q4_K`, `Q6_K`, `Q5_K`, `Q3_K`, `Q2_K`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, plus `MXFP4`, `F16`, `BF16`, `F32`) directly with zero external runtime dependencies.
+Native Strata multi-SM CUDA + cross-ISA CPU inference engine for the Mistral 5 NemoChonk architecture, loading both Hugging Face sharded safetensors (`params.json`, `tekken.json`, `consolidated-*.safetensors`) and multi-shard native GGUF across all 19 quant formats (`Q4_K`, `Q6_K`, `Q5_K`, `Q3_K`, `Q2_K`, `Q8_0`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, plus `MXFP4`, `F16`, `BF16`, `F32`) directly. The optional Nano Link build requires OpenSSL 1.1.1 or newer.
 
 Supports both preview scales natively from `params.json` or GGUF metadata:
 - **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (95.2B total, 6.7B active: 63.33 GB native BF16 + MXFP4 safetensors, 49.72 GiB Unsloth `UD-Q4_K_XL` native MXFP4 + dynamic K-quant GGUF + standalone `mtp-Q8_0.gguf` + `mmproj-BF16.gguf`, or 55.00 GiB `Q4_K_M` GGUF)
@@ -74,6 +74,74 @@ cmake --build build-nemochonk -j
 Or integrated into the main Strata engine build (`-DSTRATA_BUILD_NEMOCHONK=ON`).
 
 ---
+
+## Nano Link (Linux CUDA, opt-in)
+
+Use the [Mistral 5 Nano 95B-A7B safetensors and NCV1 pack](https://huggingface.co/alesha-pro/Mistral-5-Nano-95B-A7B-Uncensored-Strata/tree/e51154639be1c0f213b02a58cb4536027360fc1b).
+Read its [license](https://huggingface.co/alesha-pro/Mistral-5-Nano-95B-A7B-Uncensored-Strata/blob/e51154639be1c0f213b02a58cb4536027360fc1b/LICENSE.md)
+and verify the files on each machine. The four original shards contain BF16 dense weights and MXFP4 routed experts.
+The 1,032,704-byte NCV1 file is separate. Passing `--cvec` applies its rank-three projection to each of the three
+residual streams after each mixer and FFN write in blocks 8 through 35. Omitting it leaves the weights and residuals
+unmodified by the vector. Both modes use the model's own Tekken v15 vocabulary.
+
+Build the native safetensors runner with OpenSSL 1.1.1 or newer. Set the architecture for your card (86 here).
+The model directory needs about 63.33 GB. Keep its files unchanged while the engine is running.
+
+```bash
+cmake -S engine/src/nemochonk -B build-link -GNinja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=86 -DNEMOCHONK_LINK=ON
+cmake --build build-link --target strata-nemochonk nc_unit_test -j4
+bin=$PWD/build-link/strata-nemochonk
+model=/path/to/Mistral-5-Nano
+hf download alesha-pro/Mistral-5-Nano-95B-A7B-Uncensored-Strata \
+  --revision e51154639be1c0f213b02a58cb4536027360fc1b --local-dir "$model" \
+  --include 'consolidated*' params.json tekken.json '*.ncb' SHA256SUMS LICENSE.md
+(cd "$model" && sha256sum -c SHA256SUMS)
+common=(--model "$model" --nano-link --link-low-vram --ctx 256 --chunk 8 --cpu-threads 8
+        --cvec "$model/mistral5-nano-cvec-uncensored.ncb:0.7")
+"$bin" "${common[@]}" --chat 'Count from 1 to 12.' --reasoning none --gen 32 --temp 0
+```
+
+For two processes, create one credentials directory per side once. Copy only the public certificates
+into the other side's `peers/` directory. Keep the key on its own machine. This loopback example uses two terminals
+with the same `bin`, `model` and `common` variables as above.
+
+```bash
+"$bin" --stage-keygen "$PWD/main-tls"
+"$bin" --stage-keygen "$PWD/worker-tls"
+cp main-tls/cert.pem worker-tls/peers/main.pem
+cp worker-tls/cert.pem main-tls/peers/worker.pem
+
+# First terminal. Wait for the listening message.
+STRATA_STAGE_TLS="$PWD/worker-tls" "$bin" "${common[@]}" --stage-worker 19741 --stage-begin 20
+# Second terminal.
+STRATA_STAGE_TLS="$PWD/main-tls" "$bin" "${common[@]}" --remote-stage 127.0.0.1:19741 --layer-split 20 \
+  --chat 'Count from 1 to 12.' --reasoning none --gen 32 --temp 0
+```
+
+Use a decimal port from 1 through 65535. Only the worker accepts `--stage-bind`.
+On separate hosts, set `--stage-bind` to the worker's private interface and use that address on the main side.
+If the worker disconnects, wait until it is listening again, then restart the main process and resend the request.
+The main process does not reconnect automatically.
+Choose the same K from 1 through 39 on each side. K counts fused engine blocks, with 40 blocks for 72 logical
+sublayers. The main process owns [0,K), embedding, readout and sampling. The worker owns [K,40).
+Each keeps its own GDP and DSA state. A row carries 9,216 fp32 values each way over mutually authenticated
+TLS 1.3. Both prompt chunks and single-token steps use the committed Prefill message. Startup reads all
+shards to compare a fingerprint of the actual model, tokenizer, parameters and effective vector. Match
+`--chunk`, `--ctx` and `--kv` too.
+
+This mode uses one GPU per process and memory-maps CPU experts with a fixed accumulation order.
+It disables expert promotion, CUDA graphs and prefix reuse. MTP, lookup drafting, elastic KV and images
+are unsupported here. `--link-low-vram` places large BF16 matrices including the output head in pinned
+system memory, trading PCIe bandwidth for VRAM. Omit it if the dense weights fit. The standalone CLI
+and the `--serve` token protocol use the same engine. The packed NCX runner is separate.
+
+To compare real generated IDs and check that mismatched vectors are refused, choose a new scratch path
+on a Linux CUDA machine. The test runs two processes on the same GPU.
+
+```bash
+python engine/tests/nemochonk/nano_link_parity.py "$bin" "$model" /path/to/new-scratch
+```
 
 ## Quick Usage
 

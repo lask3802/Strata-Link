@@ -2,6 +2,9 @@
 // Supports Mistral 5 NemoChonk-Nano-95B AND NemoChonk-Flash-422B (BF16 + FP8-E4M3 block-32 dense,
 // MXFP4 + Strata S4_K/S3_K/S2_K routed experts, GDP, DSA MQA, Wide Residual, MTP).
 #include "nc_engine.hpp"
+#ifdef NEMOCHONK_LINK
+#include "nc_link.hpp"
+#endif
 #include "nc_elastic.hpp"
 #define NC_MMPROJ_STB_IMPL
 #include "nc_mmproj.hpp"
@@ -184,10 +187,34 @@ struct MoeLayerWeights {
     int  promo_slots[MAX_PROMO_BATCH] = {};
     cudaEvent_t promo_ev = nullptr;
 
-    const uint8_t* host_w1_p(int e) const { return host_arena.get() + slices[(size_t)e].w1_off; }
-    const uint8_t* host_w1_s(int e) const { return slices[(size_t)e].fmt == ExpertFmt::MXFP4 ? (host_arena.get() + slices[(size_t)e].s1_off) : nullptr; }
-    const uint8_t* host_w2_p(int e) const { return host_arena.get() + slices[(size_t)e].w2_off; }
-    const uint8_t* host_w2_s(int e) const { return slices[(size_t)e].fmt == ExpertFmt::MXFP4 ? (host_arena.get() + slices[(size_t)e].s2_off) : nullptr; }
+#ifdef NEMOCHONK_LINK
+    struct Views { const uint8_t *w1, *s1, *w2, *s2; };
+    std::vector<Views> mapped;
+#endif
+    const uint8_t* host_w1_p(int e) const {
+#ifdef NEMOCHONK_LINK
+        if (!mapped.empty()) return mapped[e].w1;
+#endif
+        return host_arena.get() + slices[(size_t)e].w1_off;
+    }
+    const uint8_t* host_w1_s(int e) const {
+#ifdef NEMOCHONK_LINK
+        if (!mapped.empty()) return mapped[e].s1;
+#endif
+        return slices[(size_t)e].fmt == ExpertFmt::MXFP4 ? (host_arena.get() + slices[(size_t)e].s1_off) : nullptr;
+    }
+    const uint8_t* host_w2_p(int e) const {
+#ifdef NEMOCHONK_LINK
+        if (!mapped.empty()) return mapped[e].w2;
+#endif
+        return host_arena.get() + slices[(size_t)e].w2_off;
+    }
+    const uint8_t* host_w2_s(int e) const {
+#ifdef NEMOCHONK_LINK
+        if (!mapped.empty()) return mapped[e].s2;
+#endif
+        return slices[(size_t)e].fmt == ExpertFmt::MXFP4 ? (host_arena.get() + slices[(size_t)e].s2_off) : nullptr;
+    }
 
     uint8_t* gpu_slot_base(int slot, const ExpertBytes& eb) const { return d_expert_pool + (size_t)slot * eb.total(); }
     const uint8_t* gpu_w1_p(int slot, const ExpertBytes& eb) const { return gpu_slot_base(slot, eb); }
@@ -202,7 +229,38 @@ struct MoeLayerWeights {
     const uint8_t* peer_w2_s(int slot, const ExpertBytes& eb) const { return peer_w2_p(slot, eb) + eb.w2_packed; }
 };
 
+#ifdef NEMOCHONK_LINK
+// Each CTA owns one complete residual stream. Compute all three dot products
+// on the original x before subtracting their weighted sum.
+__global__ void nc_project(float* rows, const float* basis) {
+    constexpr int H = 3072;
+    float* x = rows + blockIdx.x * H;
+    __shared__ float sums[3][256];
+    int t = threadIdx.x;
+    for (int k = 0; k < 3; ++k) {
+        float dot = 0;
+        for (int j = t; j < H; j += 256) dot += x[j] * basis[3 + k * H + j];
+        sums[k][t] = dot;
+    }
+    __syncthreads();
+    for (int stride = 128; stride; stride >>= 1) {
+        if (t < stride) {
+            for (int k = 0; k < 3; ++k) sums[k][t] += sums[k][t + stride];
+        }
+        __syncthreads();
+    }
+    for (int j = t; j < H; j += 256) {
+        float delta = 0;
+        for (int k = 0; k < 3; ++k) delta += basis[k] * sums[k][0] * basis[3 + k * H + j];
+        x[j] -= delta;
+    }
+}
+#endif
+
 struct BlockWeights {
+#ifdef NEMOCHONK_LINK
+    float* projection = nullptr;
+#endif
     int gpu_slot = 0;
     BlockSpec spec;
 
@@ -287,6 +345,9 @@ struct GpuCtx {
     cublasHandle_t cublas = nullptr;
     void* d_cublas_ws = nullptr;
     std::vector<void*> allocs;
+#ifdef NEMOCHONK_LINK
+    std::vector<void*> mapped_weights;
+#endif
 
     // Reusable scratch for FP8/K-quant prefill dequant (sm_80+) OR Turing sm_75 FP16 TC prefill fallback
     __nv_bfloat16* d_fp8_deq = nullptr;
@@ -475,6 +536,10 @@ struct GpuCtx {
             d_cold_tok[i] = nullptr; d_cold_wt[i] = nullptr;
         }
         cold_stage_slots = 0;
+#ifdef NEMOCHONK_LINK
+        for (void* p : mapped_weights) cudaFreeHost(p);
+        mapped_weights.clear();
+#endif
         for (void* p : allocs) cudaFree(p);
         allocs.clear();
         elastic_exp_vmm.release();
@@ -631,6 +696,9 @@ struct PeerCtx {
 
 struct NcEngine::Impl {
     SafetensorsDir st;
+#ifdef NEMOCHONK_LINK
+    std::shared_ptr<NanoLink> nano;
+#endif
     NcGgufDir gguf;
     NcGgufDir mtp_gguf;
     NcMmprojEncoder mmproj;
@@ -1109,6 +1177,23 @@ struct NcEngine::Impl {
         if (loc->dtype == "BF16") {
             out.qtype = NcQuantType::BF16;
             out.is_fp8 = false;
+#ifdef NEMOCHONK_LINK
+            // Keep the large shared/dense FFNs and output head in mapped host
+            // memory on small GPUs. Same BF16 bytes and the same CUDA kernels.
+            const size_t count = size_t(N) * K;
+            if (nano && nano->low_vram && count >= (12u << 20)) {
+                void* host = nullptr;
+                NC_CUDA_CHECK(cudaHostAlloc(&host, count * 2, cudaHostAllocMapped));
+                g.mapped_weights.push_back(host);
+                auto* data = static_cast<uint16_t*>(host);
+                if (!st.read_bf16(weight_name, data, count, err) ||
+                    !apply_qscale_if_present(weight_name, N, K, data, err)) return false;
+                void* device = nullptr;
+                NC_CUDA_CHECK(cudaHostGetDevicePointer(&device, host, 0));
+                out.bf16 = static_cast<__nv_bfloat16*>(device);
+                return true;
+            }
+#endif
             if (find_qscale_tensor(weight_name)) {
                 const size_t elems = (size_t)N * (size_t)K;
                 std::vector<uint16_t> buf(elems);
@@ -1405,6 +1490,22 @@ struct NcEngine::Impl {
             if (!m.d_peer_expert_pool) return false;
         }
 
+#ifdef NEMOCHONK_LINK
+        if (nano) {
+            if (m.vram_slots || m.peer_vram_slots) { err = "Nano Link requires CPU experts"; return false; }
+            for (int e = 0; e < E; ++e) {
+                const auto ep = m.ckpt_prefix + ".experts." + std::to_string(e);
+                MoeLayerWeights::Views v{
+                    nano->view(st, ep + ".w1.weight", eb.w1_packed, err),
+                    nano->view(st, ep + ".w1.weight_scale", eb.w1_scale, err),
+                    nano->view(st, ep + ".w2.weight", eb.w2_packed, err),
+                    nano->view(st, ep + ".w2.weight_scale", eb.w2_scale, err)};
+                if (!v.w1 || !v.s1 || !v.w2 || !v.s2) return false;
+                m.mapped.push_back(v);
+            }
+            return true;
+        }
+#endif
         // Size host RAM arena ONLY for experts that need a host copy!
         size_t cur_off = 0;
         for (int e = 0; e < E; ++e) {
@@ -3215,6 +3316,10 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!parse_nc_config(opts.model_dir + "/params.json", cfg_, err)) return false;
         if (!impl_->st.open(opts.model_dir, err)) return false;
     }
+#ifdef NEMOCHONK_LINK
+    impl_->nano = opts.nano;
+    if (opts.nano && !opts.nano->open(impl_->st, cfg_, err)) return false;
+#endif
     if (opts.kv_type != NcKvType::BF16 && (cfg_.head_dim % 32) != 0) {
         err = "Quantized KV cache (--kv q8_0/q4_0) requires head_dim % 32 == 0 (got " + std::to_string(cfg_.head_dim) + ")";
         return false;
@@ -3372,6 +3477,12 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     if (n_gpus == 1) {
         placement_.block_start[0] = 0;
         placement_.block_end[0]   = n_blocks;
+#ifdef NEMOCHONK_LINK
+        if (opts.nano) {
+            placement_.block_start[0] = opts.nano->begin;
+            if (opts.nano->split) placement_.block_end[0] = opts.nano->split;
+        }
+#endif
     } else if (n_gpus == 2 && opts.split_block > 0 && opts.split_block < n_blocks) {
         placement_.block_start[0] = 0;
         placement_.block_end[0]   = opts.split_block;
@@ -3416,6 +3527,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                      n_blocks, cfg_.num_gdp_layers, cfg_.num_dsa_layers, cfg_.num_moe_layers, cfg_.num_dense_layers, cfg_.dim, n_gpus);
     }
 
+#ifdef NEMOCHONK_LINK
+    if (opts.nano && opts.nano->worker()) {
+        // A worker starts directly with the received wide streams.
+    } else
+#endif
     if (impl_->is_gguf) {
         const GgufTensorInfo* te = impl_->gguf.find("token_embd.weight");
         if (!te) { err = "missing GGUF token_embd.weight"; return false; }
@@ -3598,6 +3714,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     size_t total_ram_bytes = 0;
 
     for (int b = 0; b < n_blocks; ++b) {
+#ifdef NEMOCHONK_LINK
+        if (opts.nano && (b < placement_.block_start[0] || b >= placement_.block_end[0])) continue;
+#endif
         const auto& spec = cfg_.blocks[(size_t)b];
         int gi = gpu_of_block(b);
         auto& g = impl_->gpus[(size_t)gi];
@@ -3608,6 +3727,14 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         auto& bw = impl_->blocks[(size_t)b];
         bw.gpu_slot = gi;
         bw.spec = spec;
+#ifdef NEMOCHONK_LINK
+        if (opts.nano && !opts.nano->projection[b].empty()) {
+            const auto& data = opts.nano->projection[b];
+            bw.projection = g.dev_alloc<float>(data.size(), err);
+            if (!bw.projection) return false;
+            NC_CUDA_CHECK(cudaMemcpy(bw.projection, data.data(), data.size() * sizeof(float), cudaMemcpyHostToDevice));
+        }
+#endif
         if (impl_->is_gguf) {
             std::string bpref = "blk." + std::to_string(b);
             if (!impl_->gguf_upload_bf16(g, bpref + ".attn_norm.weight", H, bw.attn_norm, err)) return false;
@@ -3716,6 +3843,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         placement_.dense_gib[(size_t)gi] += (double)used_b / (1024.0 * 1024.0 * 1024.0);
     }
 
+#ifdef NEMOCHONK_LINK
+    if (!opts.nano || !opts.nano->worker())
+#endif
     {
         auto& gl = impl_->gpus[(size_t)(n_gpus - 1)];
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
@@ -3844,6 +3974,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         const int pcie_cold_mode = pcie_cold_env ? std::atoi(pcie_cold_env) : -1; // -1=auto, 0=off, 1=force
         bool enable_cold_stage = false;
         int cold_min_t = 32;
+#ifdef NEMOCHONK_LINK
+        if (!opts.nano) // mapped expert tensors need not be contiguous
+#endif
         if (Tmax >= 32 && nc_tc_ok(g.sm_version) && impl_->max_eb_total > 0 && !impl_->blocks.empty()) {
             if (pcie_cold_mode > 0) {
                 enable_cold_stage = true;
@@ -4109,6 +4242,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     }
     placement_.total_vram_experts = total_vram_exp;
     placement_.total_peer_experts = total_peer_exp;
+#ifdef NEMOCHONK_LINK
+    if (opts.nano) {
+        total_moe_exp = 0;
+        for (const auto& block : impl_->blocks)
+            if (block.spec.ffn == FfnKind::MOE) total_moe_exp += cfg_.num_experts;
+    }
+#endif
     placement_.total_moe_experts = total_moe_exp;
     placement_.expert_ram_gib = (double)total_ram_bytes / (1024.0 * 1024.0 * 1024.0);
 
@@ -4116,6 +4256,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     // Eliminates repeated per-chunk dequantization of quantized dense weights during long prefill.
     for (int gi = 0; gi < n_gpus; ++gi) {
         auto& g = impl_->gpus[(size_t)gi];
+#ifdef NEMOCHONK_LINK
+        if (opts.nano) continue; // both ends use the same dense path regardless of free VRAM
+#endif
         if (!g.has_bf16_tc) continue;
         NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
         size_t fb = 0, tb = 0;
@@ -4168,6 +4311,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     }
 
     impl_->cpu_pool = std::make_unique<CpuMxfp4Pool>(opts.cpu_threads);
+#ifdef NEMOCHONK_LINK
+    if (opts.nano) impl_->cpu_pool->deterministic_tiles();
+#endif
     if (opts.lookup_min_match > 0) {
         const int min_m = std::max(3, opts.lookup_min_match);
         impl_->suffix_drafter = std::make_unique<strata::spec::SuffixDrafter>(
@@ -4213,7 +4359,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         }
         std::fprintf(stderr, "[nc]   Total VRAM experts: %d/%d (%.1f%%, peer=%d) | Host RAM experts: %.2f GiB\n",
                      total_vram_exp + total_peer_exp, total_moe_exp,
-                     100.0 * (total_vram_exp + total_peer_exp) / total_moe_exp,
+                     100.0 * (total_vram_exp + total_peer_exp) / std::max(1, total_moe_exp),
                      total_peer_exp, placement_.expert_ram_gib);
     }
     return true;
@@ -4230,6 +4376,9 @@ void NcEngine::reset_state() {
     impl_->mtp_eff_depth = opts_.mtp_depth;
     impl_->mtp_cooldown = 0;
     for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
+#ifdef NEMOCHONK_LINK
+        if (opts_.nano && (b < placement_.block_start[0] || b >= placement_.block_end[0])) continue;
+#endif
         const auto& bw = impl_->blocks[(size_t)b];
         auto& g = impl_->gpus[(size_t)bw.gpu_slot];
         cudaSetDevice(g.dev_id);
@@ -4250,6 +4399,9 @@ void NcEngine::reset_state() {
 }
 
 bool NcEngine::save_prefix_checkpoint() {
+#ifdef NEMOCHONK_LINK
+    if (opts_.nano) return false;
+#endif
     std::string err;
     if (cur_pos_ <= 0 || (int)active_tokens_.size() != cur_pos_) return false;
     if ((int)impl_->prefix_kv.kv_tokens.size() < cur_pos_) return false;
@@ -4318,6 +4470,10 @@ bool NcEngine::save_prefix_checkpoint() {
 }
 
 int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& err) {
+#ifdef NEMOCHONK_LINK
+    // Restoring only the front stage would desynchronise the worker's GDP/KV.
+    if (opts_.nano) { reset_state(); return 0; }
+#endif
     (void)err;
     if (!token_ids || prompt_len <= 1) {
         reset_state();
@@ -4545,33 +4701,44 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
         impl_->prefix_kv.on_trunk_write(cur_pos_, token_ids ? (token_ids + done) : nullptr,
                                         chunk, impl_->checkpoints);
 
-        if (token_ids) {
-            impl_->stage_token_embeddings(token_ids + done, chunk, H, cfg_.vocab_size, impl_->h_emb_stage);
-        } else {
-            std::memcpy(impl_->h_emb_stage, emb_bf16 + (size_t)done * H, (size_t)chunk * H * sizeof(uint16_t));
-        }
         auto& g0 = impl_->gpus[0];
         NC_CUDA_CHECK(cudaSetDevice(g0.dev_id));
-        NC_CUDA_CHECK(cudaMemcpyAsync(g0.d_emb_in, impl_->h_emb_stage,
-                                      (size_t)chunk * H * 2, cudaMemcpyHostToDevice, g0.stream));
+#ifdef NEMOCHONK_LINK
+        auto* link = opts_.nano.get();
+        const size_t bytes = size_t(chunk) * H * R * sizeof(float);
+        if (link && !token_ids) { err = "Nano Link accepts text only"; return false; }
+        if (link && link->worker()) {
+            if (!link->input || !link->output || chunk != T) { err = "missing worker rows"; return false; }
+            NC_CUDA_CHECK(cudaMemcpyAsync(g0.d_streams, link->input, bytes, cudaMemcpyHostToDevice, g0.stream));
+        } else
+#endif
         {
-            // An earlier unchecked runtime call (HIP: e.g. a probe the platform does not support) can leave a sticky last error; report and clear it
-            // here so the launch check below only sees this launch.
-            const cudaError_t stale = cudaGetLastError();
-            if (stale != cudaSuccess && std::getenv("NC_STALE_ERR_TRACE") != nullptr)
-                std::fprintf(stderr, "[nc] stale runtime error before first launch: %s\n", cudaGetErrorString(stale));
-        }
-        nc_embed_to_wide_streams(g0.d_emb_in, g0.d_streams, chunk, H, R, g0.stream);
-        {
-            cudaError_t ke = cudaGetLastError();
-            if (ke == cudaErrorNoKernelImageForDevice) {
-                err = "No CUDA kernel image compiled for GPU " + std::to_string(g0.dev_id) + " (" + g0.dev_name +
-                      ", sm_" + std::to_string(g0.sm_version) + "). Rebuild with -DCMAKE_CUDA_ARCHITECTURES=" +
-                      std::to_string(g0.sm_version);
-                return false;
-            } else if (ke != cudaSuccess) {
-                err = std::string("CUDA launch error: ") + cudaGetErrorString(ke);
-                return false;
+            if (token_ids) {
+                impl_->stage_token_embeddings(token_ids + done, chunk, H, cfg_.vocab_size, impl_->h_emb_stage);
+            } else {
+                std::memcpy(impl_->h_emb_stage, emb_bf16 + (size_t)done * H, (size_t)chunk * H * sizeof(uint16_t));
+            }
+            NC_CUDA_CHECK(cudaMemcpyAsync(g0.d_emb_in, impl_->h_emb_stage,
+                                          (size_t)chunk * H * 2, cudaMemcpyHostToDevice, g0.stream));
+            {
+                // An earlier unchecked runtime call (HIP: e.g. a probe the platform does not support) can leave a sticky last error; report and clear it
+                // here so the launch check below only sees this launch.
+                const cudaError_t stale = cudaGetLastError();
+                if (stale != cudaSuccess && std::getenv("NC_STALE_ERR_TRACE") != nullptr)
+                    std::fprintf(stderr, "[nc] stale runtime error before first launch: %s\n", cudaGetErrorString(stale));
+            }
+            nc_embed_to_wide_streams(g0.d_emb_in, g0.d_streams, chunk, H, R, g0.stream);
+            {
+                cudaError_t ke = cudaGetLastError();
+                if (ke == cudaErrorNoKernelImageForDevice) {
+                    err = "No CUDA kernel image compiled for GPU " + std::to_string(g0.dev_id) + " (" + g0.dev_name +
+                          ", sm_" + std::to_string(g0.sm_version) + "). Rebuild with -DCMAKE_CUDA_ARCHITECTURES=" +
+                          std::to_string(g0.sm_version);
+                    return false;
+                } else if (ke != cudaSuccess) {
+                    err = std::string("CUDA launch error: ") + cudaGetErrorString(ke);
+                    return false;
+                }
             }
         }
 
@@ -4636,6 +4803,9 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                     nc_wide_write(g.d_streams, g.d_mixer_out, nullptr,
                                   bw.attn_conn.d_write_logit, bw.attn_conn.d_ret_logit,
                                   cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
+#ifdef NEMOCHONK_LINK
+                    if (bw.projection) nc_project<<<chunk * R, 256, 0, g.stream>>>(g.d_streams, bw.projection);
+#endif
 
                     if (spec.ffn == FfnKind::DENSE) {
                         uint8_t* ffn_q8 = (dec_q8 && nc_qtype_is_kquant(bw.dense.w1.qtype)) ? g.d_act_q8 : nullptr;
@@ -4649,6 +4819,9 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                         nc_wide_write(g.d_streams, g.d_ffn_out, nullptr,
                                       bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
                                       cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
+#ifdef NEMOCHONK_LINK
+                        if (bw.projection) nc_project<<<chunk * R, 256, 0, g.stream>>>(g.d_streams, bw.projection);
+#endif
                     } else if (spec.ffn == FfnKind::MOE) {
                         uint8_t* ffn_q8 = (dec_q8 && nc_qtype_is_kquant(bw.moe.shared_w1.qtype)) ? g.d_act_q8 : nullptr;
                         nc_wide_read_rmsnorm(g.d_streams, bw.ffn_conn.d_read_logit,
@@ -4676,6 +4849,9 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
                     nc_wide_write(g.d_streams, g.d_routed_out, g.d_shared_out,
                                   bw.ffn_conn.d_write_logit, bw.ffn_conn.d_ret_logit,
                                   cfg_.wide_max_forget, chunk, H, R, g.stream, pb);
+#ifdef NEMOCHONK_LINK
+                    if (bw.projection) nc_project<<<chunk * R, 256, 0, g.stream>>>(g.d_streams, bw.projection);
+#endif
                 }
 
                 if (do_dump && done == 0 && (b <= 5 || b == cfg_.num_blocks() - 1)) {
@@ -4686,6 +4862,19 @@ bool NcEngine::forward_input_impl(const int* token_ids, const uint16_t* emb_bf16
             }
         }
 
+#ifdef NEMOCHONK_LINK
+        if (link && link->staged()) {
+            float* dst = link->worker() ? link->output : link->rows.data();
+            NC_CUDA_CHECK(cudaMemcpyAsync(dst, g0.d_streams, bytes, cudaMemcpyDeviceToHost, g0.stream));
+            NC_CUDA_CHECK(cudaStreamSynchronize(g0.stream));
+            if (link->worker()) {
+                cur_pos_ += chunk;
+                return true; // only the main process normalizes, projects and samples
+            }
+            if (!link->exchange(token_ids + done, chunk, cur_pos_, err)) return false;
+            NC_CUDA_CHECK(cudaMemcpyAsync(g0.d_streams, dst, bytes, cudaMemcpyHostToDevice, g0.stream));
+        }
+#endif
         const bool had_prev = (cur_pos_ > 0);
         cur_pos_ += chunk;
         auto& gl = impl_->gpus[(size_t)(n_gpus - 1)];

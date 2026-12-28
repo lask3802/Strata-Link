@@ -1,4 +1,7 @@
 // engine/src/nemochonk/nc_main.cpp - `strata-nemochonk` native Strata CLI, benchmark runner, and --serve protocol.
+#ifdef NEMOCHONK_LINK
+#include "nc_link.hpp"
+#endif
 #include "nc_config.hpp"
 #include "nc_engine.hpp"
 #include "nc_tekken.hpp"
@@ -104,6 +107,14 @@ void print_usage() {
         "  strata-nemochonk --model DIR --serve [options]\n"
         "  strata-nemochonk --model DIR --port 8080 [--host 127.0.0.1] [options]\n\n"
         "Options:\n"
+#ifdef NEMOCHONK_LINK
+        "  --nano-link            Nano text, mapped MXFP4 experts and fixed reduction order\n"
+        "  --cvec FILE[:SCALE]    NCV1 control vector (default 0.7, implies --nano-link)\n"
+        "  --link-low-vram        Map large BF16 matrices in host RAM (implies --nano-link)\n"
+        "  --remote-stage HOST:PORT --layer-split K   Send blocks K..39 via TLS fp32\n"
+        "  --stage-worker PORT --stage-begin K [--stage-bind IP]   Default 127.0.0.1\n"
+        "  --stage-keygen DIR     Create local TLS credentials for STRATA_STAGE_TLS\n"
+#endif
         "  --model PATH           HF safetensors directory OR GGUF file/directory (auto-detected, native Strata)\n"
         "  --chat TEXT            User message formatted with Mistral v15 chat + reasoning template\n"
         "  --system TEXT          Optional system prompt for --chat\n"
@@ -361,6 +372,15 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                 std::fflush(stdout);
                 continue;
             }
+#ifdef NEMOCHONK_LINK
+            if (opts.nano && std::any_of(ids.begin(), ids.end(), [&](int id) {
+                    return id < 0 || id >= cfg.vocab_size;
+                })) {
+                std::printf("ERR token_out_of_range\n");
+                std::fflush(stdout);
+                continue;
+            }
+#endif
             if ((int)ids.size() > opts.max_ctx) {
                 std::printf("ERR prompt_exceeds_ctx\n");
                 std::fflush(stdout);
@@ -766,6 +786,9 @@ int main(int argc, char** argv) {
     bool do_info = false, do_bench = false, do_serve = false;
     NcHttpServerConfig http_cfg;
     int http_port = 0;
+#ifdef NEMOCHONK_LINK
+    bool stage_bind_given = false;
+#endif
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -781,6 +804,48 @@ int main(int argc, char** argv) {
         else if (a == "--port") http_port = std::atoi(nx().c_str());
         else if (a == "--host") http_cfg.host = nx();
         else if (a == "--served-model-name") http_cfg.served_model_name = nx();
+#ifdef NEMOCHONK_LINK
+        else if (a == "--stage-keygen" && argc == 3) {
+            std::string fp, err;
+            if (!strata::net::stage_keygen(nx(), strata::net::stage_host_name(), fp, err)) {
+                std::fprintf(stderr, "%s\n", err.c_str());
+                return 1;
+            }
+            std::puts(fp.c_str());
+            return 0;
+        } else if (a == "--nano-link" || a == "--link-low-vram" || a == "--cvec" ||
+                   a == "--remote-stage" || a == "--stage-worker" || a == "--stage-bind" ||
+                   a == "--layer-split" || a == "--stage-begin") {
+            if (!opts.nano) opts.nano = std::make_shared<NanoLink>();
+            auto& link = *opts.nano;
+            if (a == "--nano-link") continue;
+            if (a == "--link-low-vram") { link.low_vram = true; continue; }
+            auto value = nx();
+            if (value.empty()) { std::fprintf(stderr, "Empty %s\n", a.c_str()); return 2; }
+            if (a == "--remote-stage") {
+                const auto sep = value.rfind(':');
+                const auto service = sep == std::string::npos ? std::string{} : value.substr(sep + 1);
+                int port = 0;
+                if (!sep || service.empty() ||
+                    service.find_first_not_of("0123456789") != std::string::npos ||
+                    !parse_i32_safe(service, port) || port < 1 || port > 65535) {
+                    std::fprintf(stderr, "Expected --remote-stage HOST:PORT (1..65535)\n");
+                    return 2;
+                }
+                link.remote = value;
+            } else if (a == "--stage-bind") {
+                stage_bind_given = true;
+                link.bind = value;
+            } else if (a == "--cvec") link.cvec = value;
+            else {
+                int& field = a == "--layer-split" ? link.split : a == "--stage-begin" ? link.begin : link.port;
+                if (!parse_i32_safe(value, field) || field <= 0) {
+                    std::fprintf(stderr, "Invalid %s\n", a.c_str());
+                    return 2;
+                }
+            }
+        }
+#endif
         else if (a == "--model") opts.model_dir = nx();
         else if (a == "--chat") chat_msg = nx();
         else if (a == "--system") system_msg = nx();
@@ -845,6 +910,12 @@ int main(int argc, char** argv) {
         print_usage();
         return 2;
     }
+#ifdef NEMOCHONK_LINK
+    if (stage_bind_given && !opts.nano->worker()) {
+        std::fprintf(stderr, "--stage-bind requires --stage-worker\n");
+        return 2;
+    }
+#endif
     if (do_info) return run_info(opts.model_dir);
 
     if (num_gpus_flag > 0 && !explicit_gpu_ids) {
@@ -852,6 +923,17 @@ int main(int argc, char** argv) {
         for (int g = 0; g < num_gpus_flag; ++g) opts.gpu_ids.push_back(g);
     }
 
+#ifdef NEMOCHONK_LINK
+    if (opts.nano) {
+        std::string reason;
+        if (!image_path.empty() || (opts.nano->worker() && (http_port || do_bench)) ||
+            !opts.nano->configure(opts, reason)) {
+            std::fprintf(stderr, "Invalid Nano Link options: %s\n", reason.c_str());
+            return 2;
+        }
+        if (opts.nano->worker()) do_serve = true; // no tokenizer or sampling on the worker
+    }
+#endif
     // --peer-auto (opt-in): Peer-Direct puts every dense layer, the KV cache, the LRU promotions and the per-layer
     // routing reads on the primary card, while the peer only holds a static expert tier, so the primary should be the
     // card on the faster host link (docs/NEMOCHONK.md, "Choosing the primary GPU"). Measure both links; swap the
@@ -908,6 +990,13 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+#ifdef NEMOCHONK_LINK
+    if (opts.nano && opts.nano->worker()) return opts.nano->serve(eng);
+    if (opts.nano && opts.nano->staged() && !opts.nano->connect(err)) {
+        std::fprintf(stderr, "Nano Link connect: %s\n", err.c_str());
+        return 1;
+    }
+#endif
     if (do_serve) return run_serve(eng, opts);
     if (http_port > 0) {
         http_cfg.port = http_port;
@@ -1161,6 +1250,13 @@ int main(int argc, char** argv) {
     }
     auto t_tg1 = std::chrono::steady_clock::now();
     double tg_s = std::chrono::duration<double>(t_tg1 - t_tg0).count();
+#ifdef NEMOCHONK_LINK
+    if (opts.nano) {
+        std::fprintf(stderr, "[nc] Generated IDs:");
+        for (int id : gen_ids) std::fprintf(stderr, " %d", id);
+        std::fprintf(stderr, "\n");
+    }
+#endif
 
     const auto& st = eng.stats();
     double hit_pct = st.total_expert_lookups > 0
