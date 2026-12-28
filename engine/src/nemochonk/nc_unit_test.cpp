@@ -3259,29 +3259,31 @@ static bool test_cpu_mxfp4_verify_suffix_invariance() {
             cudaMalloc(&d_s2p, (size_t)NE * sizeof(void*)) == cudaSuccess &&
             cudaMalloc(&d_grps, (size_t)NE * sizeof(GpuExpertGroup)) == cudaSuccess;
         if (alloc_ok) {
+            bool cuda_ok = true;
+            auto chk = [&](cudaError_t e) { if (e != cudaSuccess) cuda_ok = false; };
             std::vector<const uint8_t*> hw1(NE), hs1(NE), hw2(NE), hs2(NE);
             for (int e = 0; e < NE; ++e) {
                 uint8_t* base = d_exp + (size_t)e * exp_b;
                 hw1[e] = base; hs1[e] = base + w1p_b; hw2[e] = hs1[e] + w1s_b; hs2[e] = hw2[e] + w2p_b;
-                cudaMemcpy(base, w1p[e].data(), w1p_b, cudaMemcpyHostToDevice);
-                cudaMemcpy(base + w1p_b, w1s[e].data(), w1s_b, cudaMemcpyHostToDevice);
-                cudaMemcpy(base + w1p_b + w1s_b, w2p[e].data(), w2p_b, cudaMemcpyHostToDevice);
-                cudaMemcpy(base + w1p_b + w1s_b + w2p_b, w2s[e].data(), w2s_b, cudaMemcpyHostToDevice);
+                chk(cudaMemcpy(base, w1p[e].data(), w1p_b, cudaMemcpyHostToDevice));
+                chk(cudaMemcpy(base + w1p_b, w1s[e].data(), w1s_b, cudaMemcpyHostToDevice));
+                chk(cudaMemcpy(base + w1p_b + w1s_b, w2p[e].data(), w2p_b, cudaMemcpyHostToDevice));
+                chk(cudaMemcpy(base + w1p_b + w1s_b + w2p_b, w2s[e].data(), w2s_b, cudaMemcpyHostToDevice));
             }
-            cudaMemcpy(d_w1p, hw1.data(), (size_t)NE * sizeof(void*), cudaMemcpyHostToDevice);
-            cudaMemcpy(d_s1p, hs1.data(), (size_t)NE * sizeof(void*), cudaMemcpyHostToDevice);
-            cudaMemcpy(d_w2p, hw2.data(), (size_t)NE * sizeof(void*), cudaMemcpyHostToDevice);
-            cudaMemcpy(d_s2p, hs2.data(), (size_t)NE * sizeof(void*), cudaMemcpyHostToDevice);
+            chk(cudaMemcpy(d_w1p, hw1.data(), (size_t)NE * sizeof(void*), cudaMemcpyHostToDevice));
+            chk(cudaMemcpy(d_s1p, hs1.data(), (size_t)NE * sizeof(void*), cudaMemcpyHostToDevice));
+            chk(cudaMemcpy(d_w2p, hw2.data(), (size_t)NE * sizeof(void*), cudaMemcpyHostToDevice));
+            chk(cudaMemcpy(d_s2p, hs2.data(), (size_t)NE * sizeof(void*), cudaMemcpyHostToDevice));
 
             auto run_gpu = [&](const std::vector<__nv_bfloat16>& x, int T) {
-                cudaMemcpy(d_lat, x.data(), (size_t)T * L * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
-                cudaMemset(d_acc, 0, (size_t)T * L * sizeof(float));
+                chk(cudaMemcpy(d_lat, x.data(), (size_t)T * L * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+                chk(cudaMemset(d_acc, 0, (size_t)T * L * sizeof(float)));
                 std::vector<int32_t> htok((size_t)T * NE);
                 std::vector<float> hwt((size_t)T * NE);
                 if (T == 1) {
                     for (int e = 0; e < NE; ++e) { htok[e] = 0; hwt[e] = 0.055f + 0.01f * (float)e; }
-                    cudaMemcpy(d_tok, htok.data(), (size_t)NE * sizeof(int32_t), cudaMemcpyHostToDevice);
-                    cudaMemcpy(d_wt, hwt.data(), (size_t)NE * sizeof(float), cudaMemcpyHostToDevice);
+                    chk(cudaMemcpy(d_tok, htok.data(), (size_t)NE * sizeof(int32_t), cudaMemcpyHostToDevice));
+                    chk(cudaMemcpy(d_wt, hwt.data(), (size_t)NE * sizeof(float), cudaMemcpyHostToDevice));
                     nc_mxfp4_experts_gpu_batched_exact(d_lat, d_w1p, d_s1p, d_w2p, d_s2p, d_tok, d_wt,
                                                        d_inter, d_w2tmp, d_acc, NE, 1, L, I, 16.0f, st);
                 } else {
@@ -3292,35 +3294,38 @@ static bool test_cpu_mxfp4_verify_suffix_invariance() {
                         for (int t = 0; t < T; ++t) { htok[off + t] = t; hwt[off + t] = 0.055f + 0.01f * (float)e + 0.002f * (float)t; }
                         off += T;
                     }
-                    cudaMemcpy(d_grps, hg.data(), (size_t)NE * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
-                    cudaMemcpy(d_tok, htok.data(), (size_t)off * sizeof(int32_t), cudaMemcpyHostToDevice);
-                    cudaMemcpy(d_wt, hwt.data(), (size_t)off * sizeof(float), cudaMemcpyHostToDevice);
+                    chk(cudaMemcpy(d_grps, hg.data(), (size_t)NE * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice));
+                    chk(cudaMemcpy(d_tok, htok.data(), (size_t)off * sizeof(int32_t), cudaMemcpyHostToDevice));
+                    chk(cudaMemcpy(d_wt, hwt.data(), (size_t)off * sizeof(float), cudaMemcpyHostToDevice));
                     nc_mxfp4_experts_gpu_grouped_exact(d_lat, d_grps, NE, off, d_tok, d_wt,
                                                        d_inter, d_w2tmp, d_acc, T, L, I, 16.0f, st);
                 }
                 std::vector<float> out((size_t)T * L);
-                cudaStreamSynchronize(st);
-                cudaMemcpy(out.data(), d_acc, (size_t)T * L * sizeof(float), cudaMemcpyDeviceToHost);
+                chk(cudaGetLastError());
+                chk(cudaStreamSynchronize(st));
+                chk(cudaMemcpy(out.data(), d_acc, (size_t)T * L * sizeof(float), cudaMemcpyDeviceToHost));
                 return out;
             };
-            const auto g1 = run_gpu(h_lat, 1);
-            const auto g2 = run_gpu(h_lat, 2);
-            const auto g6a = run_gpu(h_lat, 6);
+            std::vector<std::vector<float>> g(7);
+            for (int T = 1; T <= 6; ++T) g[(size_t)T] = run_gpu(h_lat, T);
             const auto g6b = run_gpu(h_lat_mut, 6);
             const auto g6c = run_gpu(h_lat, 6);
-            for (int i = 0; i < L; ++i) {
-                if (std::memcmp(&g1[i], &g2[i], 4) != 0) ++gpu_diffs;
-                if (std::memcmp(&g1[i], &g6a[i], 4) != 0) ++gpu_diffs;
-                if (std::memcmp(&g2[i], &g6b[i], 4) != 0) ++gpu_diffs;
+            for (int T = 2; T <= 6; ++T) {
+                for (int i = 0; i < L; ++i) {
+                    if (std::memcmp(&g[1][(size_t)i], &g[(size_t)T][(size_t)i], 4) != 0) ++gpu_diffs;
+                }
+                for (int i = 0; i < T * L; ++i) {
+                    if (std::memcmp(&g[(size_t)T][(size_t)i], &g[6][(size_t)i], 4) != 0) ++gpu_diffs;
+                }
             }
             for (int i = 0; i < 2 * L; ++i) {
-                if (std::memcmp(&g2[i], &g6a[i], 4) != 0) ++gpu_diffs;
-                if (std::memcmp(&g6a[i], &g6b[i], 4) != 0) ++gpu_diffs;
+                if (std::memcmp(&g[2][(size_t)i], &g6b[(size_t)i], 4) != 0) ++gpu_diffs;
+                if (std::memcmp(&g[6][(size_t)i], &g6b[(size_t)i], 4) != 0) ++gpu_diffs;
             }
             for (int i = 0; i < 6 * L; ++i) {
-                if (std::memcmp(&g6a[i], &g6c[i], 4) != 0) ++gpu_diffs;
+                if (std::memcmp(&g[6][(size_t)i], &g6c[(size_t)i], 4) != 0) ++gpu_diffs;
             }
-            if (gpu_diffs > 0) ok = false;
+            if (!cuda_ok || gpu_diffs > 0) ok = false;
         } else {
             ok = false;
         }
@@ -3426,7 +3431,7 @@ static bool test_nano_link_mixed_handshake() {
         NcEngineOpts wopts; wopts.nano = wlink; wopts.max_ctx = 12; wopts.max_chunk = 8;
         setenv("STRATA_STAGE_TLS", (root / "worker-tls").c_str(), 1);
         std::string werr, merr;
-        if (!wlink->configure(wopts, werr) || !wlink->open(st, cfg, werr)) { ok = false; break; }
+        if (!wlink->configure(wopts, werr) || wopts.promote_thresh != 0 || !wlink->open(st, cfg, werr)) { ok = false; break; }
 
         std::atomic<bool> stop{false};
         NcEngine dummy_eng;
@@ -3439,7 +3444,7 @@ static bool test_nano_link_mixed_handshake() {
         mopts.load_mtp = tc.m_mtp; mopts.lookup_min_match = tc.m_lk ? 3 : 0;
         setenv("STRATA_STAGE_TLS", (root / "main-tls").c_str(), 1);
         bool connected = false;
-        if (listening && mlink->configure(mopts, merr) && mlink->open(st, cfg, merr)) {
+        if (listening && mlink->configure(mopts, merr) && mopts.promote_thresh == 0 && mlink->open(st, cfg, merr)) {
             for (int attempt = 0; attempt < 40; ++attempt) {
                 merr.clear();
                 connected = mlink->connect(merr);

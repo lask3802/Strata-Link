@@ -104,10 +104,12 @@ bool NanoLink::configure(NcEngineOpts& opts, std::string& err) {
         err = "Nano Link --link-low-vram does not support speculation";
         return false;
     }
+    // Rejected drafts must not change which experts run on the GPU.
+    // Workers cannot tell at load time whether their main will speculate.
+    opts.promote_thresh = 0;
     if (low_vram) {
         if (!opts.max_chunk) opts.max_chunk = 64;
         opts.vram_experts_cap_gib = 0;
-        opts.promote_thresh = 0;
         opts.expert_profile = "off";
         opts.cuda_graph = 0;
     } else {
