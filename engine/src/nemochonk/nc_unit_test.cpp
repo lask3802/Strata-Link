@@ -7,6 +7,17 @@
 #include "nc_mmproj.hpp"
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
+#ifdef NEMOCHONK_LINK
+#include "nc_link.hpp"
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <thread>
+#include <unistd.h>
+#endif
 #include "ncx/ncx_gdp_halo_plan.hpp"
 #include "ncx/ncx_iq_codec.cuh"
 #include "ncx/ncx_prefill_clamp.hpp"
@@ -3154,6 +3165,315 @@ static bool test_iq1s_codec_parity() {
     return ok;
 }
 
+#ifdef NEMOCHONK_LINK
+static bool test_cpu_mxfp4_verify_suffix_invariance() {
+    std::mt19937 rng(424242);
+    const int L = 768, I = 4096, NE = 10;
+    std::vector<std::vector<uint8_t>> w1p(NE), w1s(NE), w2p(NE), w2s(NE);
+    for (int e = 0; e < NE; ++e) {
+        w1p[e].resize((size_t)I * (L / 2)); w1s[e].resize((size_t)I * (L / 32));
+        w2p[e].resize((size_t)L * (I / 2)); w2s[e].resize((size_t)L * (I / 32));
+        for (auto& b : w1p[e]) b = (uint8_t)(rng() & 0xFF);
+        for (auto& b : w1s[e]) b = (uint8_t)(122 + (rng() % 6));
+        for (auto& b : w2p[e]) b = (uint8_t)(rng() & 0xFF);
+        for (auto& b : w2s[e]) b = (uint8_t)(122 + (rng() % 6));
+    }
+    std::normal_distribution<float> nd(0.0f, 0.35f);
+    std::vector<float> lat(6 * L), lat_mut(6 * L);
+    for (int i = 0; i < 6 * L; ++i) lat[(size_t)i] = lat_mut[(size_t)i] = nd(rng);
+    for (int i = 2 * L; i < 6 * L; ++i) lat_mut[(size_t)i] = nd(rng) * 2.0f;
+
+    auto run_k = [&](CpuMxfp4Pool& p, const std::vector<float>& x, int T) {
+        std::vector<float> out((size_t)T * L, 0.0f);
+        std::vector<CpuExpertGroup> gs(NE);
+        for (int e = 0; e < NE; ++e) {
+            auto& g = gs[e];
+            g.fmt = ExpertFmt::MXFP4; g.count = T;
+            g.w1_packed = w1p[e].data(); g.w1_scale = w1s[e].data();
+            g.w2_packed = w2p[e].data(); g.w2_scale = w2s[e].data();
+            for (int t = 0; t < T; ++t) { g.token_idx[t] = t; g.weight[t] = 0.055f + 0.01f * (float)e + 0.002f * (float)t; }
+        }
+        p.run_groups(gs.data(), NE, x.data(), out.data(), T, L, I, 16.0f);
+        return out;
+    };
+
+    bool ok = true;
+    int bit_diffs = 0;
+    float max_abs = 0.0f;
+    auto check_pool = [&](CpuMxfp4Pool& pool) {
+        const auto out_t1 = run_k(pool, lat, 1);
+        for (int T = 2; T <= 6; ++T) {
+            const auto out_tk = run_k(pool, lat, T);
+            for (int i = 0; i < L; ++i) {
+                if (std::memcmp(&out_t1[(size_t)i], &out_tk[(size_t)i], 4) != 0) {
+                    ++bit_diffs; max_abs = std::max(max_abs, std::fabs(out_t1[(size_t)i] - out_tk[(size_t)i])); ok = false;
+                }
+            }
+        }
+        const auto out_t2 = run_k(pool, lat, 2), out_t6a = run_k(pool, lat, 6), out_t6b = run_k(pool, lat_mut, 6);
+        const auto out_t6c = run_k(pool, lat, 6);
+        ok &= (std::memcmp(out_t2.data(), out_t6a.data(), (size_t)2 * L * 4) == 0 &&
+               std::memcmp(out_t6a.data(), out_t6b.data(), (size_t)2 * L * 4) == 0 &&
+               std::memcmp(out_t6a.data(), out_t6c.data(), (size_t)6 * L * 4) == 0);
+    };
+
+    CpuMxfp4Pool pool_det(8);
+    pool_det.deterministic_tiles();
+    check_pool(pool_det);
+
+    // Live VRAM-cached Nano Link path (exact_multi_tok across 8 threads, 10 experts).
+    CpuMxfp4Pool pool_live(8);
+    pool_live.exact_multi_tok();
+    check_pool(pool_live);
+
+    // GPU MXFP4 exact T=1 batched vs T=2..6 grouped (10 experts, ordered non-atomic W2 reduce).
+    int gpu_diffs = 0;
+    {
+        std::vector<__nv_bfloat16> h_lat(6 * L), h_lat_mut(6 * L);
+        for (int i = 0; i < 6 * L; ++i) {
+            h_lat[(size_t)i] = __float2bfloat16(lat[(size_t)i]);
+            h_lat_mut[(size_t)i] = __float2bfloat16(lat_mut[(size_t)i]);
+        }
+        const size_t w1p_b = (size_t)I * (L / 2), w1s_b = (size_t)I * (L / 32);
+        const size_t w2p_b = (size_t)L * (I / 2), w2s_b = (size_t)L * (I / 32);
+        const size_t exp_b = w1p_b + w1s_b + w2p_b + w2s_b;
+        uint8_t* d_exp = nullptr;
+        __nv_bfloat16 *d_lat = nullptr, *d_inter = nullptr;
+        float *d_w2tmp = nullptr, *d_acc = nullptr, *d_wt = nullptr;
+        int32_t* d_tok = nullptr;
+        const uint8_t **d_w1p = nullptr, **d_s1p = nullptr, **d_w2p = nullptr, **d_s2p = nullptr;
+        GpuExpertGroup* d_grps = nullptr;
+        cudaStream_t st = nullptr;
+        bool alloc_ok =
+            cudaStreamCreate(&st) == cudaSuccess &&
+            cudaMalloc(&d_exp, (size_t)NE * exp_b) == cudaSuccess &&
+            cudaMalloc(&d_lat, (size_t)6 * L * sizeof(__nv_bfloat16)) == cudaSuccess &&
+            cudaMalloc(&d_inter, (size_t)6 * NE * I * sizeof(__nv_bfloat16)) == cudaSuccess &&
+            cudaMalloc(&d_w2tmp, (size_t)6 * NE * L * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_acc, (size_t)6 * L * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_wt, (size_t)6 * NE * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_tok, (size_t)6 * NE * sizeof(int32_t)) == cudaSuccess &&
+            cudaMalloc(&d_w1p, (size_t)NE * sizeof(void*)) == cudaSuccess &&
+            cudaMalloc(&d_s1p, (size_t)NE * sizeof(void*)) == cudaSuccess &&
+            cudaMalloc(&d_w2p, (size_t)NE * sizeof(void*)) == cudaSuccess &&
+            cudaMalloc(&d_s2p, (size_t)NE * sizeof(void*)) == cudaSuccess &&
+            cudaMalloc(&d_grps, (size_t)NE * sizeof(GpuExpertGroup)) == cudaSuccess;
+        if (alloc_ok) {
+            bool cuda_ok = true;
+            auto chk = [&](cudaError_t e) { if (e != cudaSuccess) cuda_ok = false; };
+            std::vector<const uint8_t*> hw1(NE), hs1(NE), hw2(NE), hs2(NE);
+            for (int e = 0; e < NE; ++e) {
+                uint8_t* base = d_exp + (size_t)e * exp_b;
+                hw1[e] = base; hs1[e] = base + w1p_b; hw2[e] = hs1[e] + w1s_b; hs2[e] = hw2[e] + w2p_b;
+                chk(cudaMemcpy(base, w1p[e].data(), w1p_b, cudaMemcpyHostToDevice));
+                chk(cudaMemcpy(base + w1p_b, w1s[e].data(), w1s_b, cudaMemcpyHostToDevice));
+                chk(cudaMemcpy(base + w1p_b + w1s_b, w2p[e].data(), w2p_b, cudaMemcpyHostToDevice));
+                chk(cudaMemcpy(base + w1p_b + w1s_b + w2p_b, w2s[e].data(), w2s_b, cudaMemcpyHostToDevice));
+            }
+            chk(cudaMemcpy(d_w1p, hw1.data(), (size_t)NE * sizeof(void*), cudaMemcpyHostToDevice));
+            chk(cudaMemcpy(d_s1p, hs1.data(), (size_t)NE * sizeof(void*), cudaMemcpyHostToDevice));
+            chk(cudaMemcpy(d_w2p, hw2.data(), (size_t)NE * sizeof(void*), cudaMemcpyHostToDevice));
+            chk(cudaMemcpy(d_s2p, hs2.data(), (size_t)NE * sizeof(void*), cudaMemcpyHostToDevice));
+
+            auto run_gpu = [&](const std::vector<__nv_bfloat16>& x, int T) {
+                chk(cudaMemcpy(d_lat, x.data(), (size_t)T * L * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+                chk(cudaMemset(d_acc, 0, (size_t)T * L * sizeof(float)));
+                std::vector<int32_t> htok((size_t)T * NE);
+                std::vector<float> hwt((size_t)T * NE);
+                if (T == 1) {
+                    for (int e = 0; e < NE; ++e) { htok[e] = 0; hwt[e] = 0.055f + 0.01f * (float)e; }
+                    chk(cudaMemcpy(d_tok, htok.data(), (size_t)NE * sizeof(int32_t), cudaMemcpyHostToDevice));
+                    chk(cudaMemcpy(d_wt, hwt.data(), (size_t)NE * sizeof(float), cudaMemcpyHostToDevice));
+                    nc_mxfp4_experts_gpu_batched_exact(d_lat, d_w1p, d_s1p, d_w2p, d_s2p, d_tok, d_wt,
+                                                       d_inter, d_w2tmp, d_acc, NE, 1, L, I, 16.0f, st);
+                } else {
+                    std::vector<GpuExpertGroup> hg(NE);
+                    int off = 0;
+                    for (int e = 0; e < NE; ++e) {
+                        hg[e] = {hw1[e], hs1[e], hw2[e], hs2[e], off, T};
+                        for (int t = 0; t < T; ++t) { htok[off + t] = t; hwt[off + t] = 0.055f + 0.01f * (float)e + 0.002f * (float)t; }
+                        off += T;
+                    }
+                    chk(cudaMemcpy(d_grps, hg.data(), (size_t)NE * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice));
+                    chk(cudaMemcpy(d_tok, htok.data(), (size_t)off * sizeof(int32_t), cudaMemcpyHostToDevice));
+                    chk(cudaMemcpy(d_wt, hwt.data(), (size_t)off * sizeof(float), cudaMemcpyHostToDevice));
+                    nc_mxfp4_experts_gpu_grouped_exact(d_lat, d_grps, NE, off, d_tok, d_wt,
+                                                       d_inter, d_w2tmp, d_acc, T, L, I, 16.0f, st);
+                }
+                std::vector<float> out((size_t)T * L);
+                chk(cudaGetLastError());
+                chk(cudaStreamSynchronize(st));
+                chk(cudaMemcpy(out.data(), d_acc, (size_t)T * L * sizeof(float), cudaMemcpyDeviceToHost));
+                return out;
+            };
+            std::vector<std::vector<float>> g(7);
+            for (int T = 1; T <= 6; ++T) g[(size_t)T] = run_gpu(h_lat, T);
+            const auto g6b = run_gpu(h_lat_mut, 6);
+            const auto g6c = run_gpu(h_lat, 6);
+            for (int T = 2; T <= 6; ++T) {
+                for (int i = 0; i < L; ++i) {
+                    if (std::memcmp(&g[1][(size_t)i], &g[(size_t)T][(size_t)i], 4) != 0) ++gpu_diffs;
+                }
+                for (int i = 0; i < T * L; ++i) {
+                    if (std::memcmp(&g[(size_t)T][(size_t)i], &g[6][(size_t)i], 4) != 0) ++gpu_diffs;
+                }
+            }
+            for (int i = 0; i < 2 * L; ++i) {
+                if (std::memcmp(&g[2][(size_t)i], &g6b[(size_t)i], 4) != 0) ++gpu_diffs;
+                if (std::memcmp(&g[6][(size_t)i], &g6b[(size_t)i], 4) != 0) ++gpu_diffs;
+            }
+            for (int i = 0; i < 6 * L; ++i) {
+                if (std::memcmp(&g[6][(size_t)i], &g6c[(size_t)i], 4) != 0) ++gpu_diffs;
+            }
+            if (!cuda_ok || gpu_diffs > 0) ok = false;
+        } else {
+            ok = false;
+        }
+        if (d_grps) cudaFree(d_grps);
+        if (d_s2p) cudaFree(d_s2p);
+        if (d_w2p) cudaFree(d_w2p);
+        if (d_s1p) cudaFree(d_s1p);
+        if (d_w1p) cudaFree(d_w1p);
+        if (d_tok) cudaFree(d_tok);
+        if (d_wt) cudaFree(d_wt);
+        if (d_acc) cudaFree(d_acc);
+        if (d_w2tmp) cudaFree(d_w2tmp);
+        if (d_inter) cudaFree(d_inter);
+        if (d_lat) cudaFree(d_lat);
+        if (d_exp) cudaFree(d_exp);
+        if (st) cudaStreamDestroy(st);
+    }
+
+    std::printf("[%s] CPU+GPU MXFP4 verify suffix invariance (10 experts, 8 thr, T=1..6 bit-exact): cpu_diffs=%d gpu_diffs=%d max_abs=%.3g\n",
+                ok ? "PASS/CHECK" : "FAIL", bit_diffs, gpu_diffs, max_abs);
+    return ok;
+}
+
+static bool test_nano_link_mixed_handshake() {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / ("nc_link_hs_" + std::to_string((long)getpid()));
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "main-tls", ec);
+    fs::create_directories(root / "worker-tls", ec);
+    fs::create_directories(root / "model", ec);
+
+    std::string fp_m, fp_w, err;
+    bool ok = strata::net::stage_keygen((root / "main-tls").string(), "unit-main", fp_m, err) &&
+              strata::net::stage_keygen((root / "worker-tls").string(), "unit-worker", fp_w, err);
+    if (ok) {
+        fs::copy_file(root / "main-tls/cert.pem", root / "worker-tls/peers/main.pem", fs::copy_options::overwrite_existing, ec);
+        fs::copy_file(root / "worker-tls/cert.pem", root / "main-tls/peers/worker.pem", fs::copy_options::overwrite_existing, ec);
+        ok &= !ec;
+    }
+    {
+        std::ofstream(root / "model/params.json")
+            << R"({"dim":3072,"n_layers":72,"head_dim":256,"hidden_dim":12288,"n_heads":16,"n_kv_heads":1,)"
+            << R"("vocab_size":262144,"max_position_embeddings":1048576,)"
+            << R"("hybrid_layer_pattern":"M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",)"
+            << R"("moe":{"num_experts":512,"num_experts_per_tok":10,"expert_hidden_dim":4096,"expert_latent_dim":768},)"
+            << R"("residual":{"wide_residual":{"num_residuals":3}}})";
+        std::ofstream(root / "model/tekken.json") << "{}";
+    }
+    NcConfig cfg;
+    ok &= parse_nc_config((root / "model/params.json").string(), cfg, err);
+
+    auto pick_port = []() -> int {
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return -1;
+        sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t len = sizeof(a);
+        int port = (::bind(fd, reinterpret_cast<sockaddr*>(&a), len) == 0 &&
+                    ::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len) == 0) ? ntohs(a.sin_port) : -1;
+        ::close(fd);
+        return port;
+    };
+
+    auto wait_listen = [](int port) -> bool {
+        char pat[32];
+        std::snprintf(pat, sizeof(pat), "0100007F:%04X ", port & 0xFFFF);
+        for (int i = 0; i < 500; ++i) {
+            std::ifstream f("/proc/net/tcp");
+            std::string line;
+            while (std::getline(f, line)) {
+                auto p = line.find(pat);
+                if (p != std::string::npos && line.find(" 0A ", p) != std::string::npos) return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    };
+
+    const char* old_tls = std::getenv("STRATA_STAGE_TLS");
+    std::string saved_tls = old_tls ? old_tls : "";
+    bool had_tls = (old_tls != nullptr);
+
+    struct Case { const char* name; bool w_low, m_low, m_mtp, m_lk, expect_ok; };
+    const Case cases[] = {
+        {"normal_base->low_worker",     true,  false, false, false, true},
+        {"normal_mtp->low_worker",      true,  false, true,  false, false},
+        {"normal_lookup->low_worker",   true,  false, false, true,  false},
+        {"normal_base->normal_worker",  false, false, false, false, true},
+        {"normal_mtp->normal_worker",   false, false, true,  false, true},
+        {"normal_lookup->normal_worker",false, false, false, true,  true},
+        {"low_base->normal_worker",     false, true,  false, false, true},
+        {"low_base->low_worker",        true,  true,  false, false, true},
+    };
+
+    int passed = 0;
+    for (const auto& tc : cases) {
+        const int port = pick_port();
+        if (port <= 0) { ok = false; break; }
+        SafetensorsDir st; st.dir = (root / "model").string();
+
+        auto wlink = std::make_shared<NanoLink>();
+        wlink->port = port; wlink->begin = 18; wlink->low_vram = tc.w_low;
+        NcEngineOpts wopts; wopts.nano = wlink; wopts.max_ctx = 12; wopts.max_chunk = 8;
+        setenv("STRATA_STAGE_TLS", (root / "worker-tls").c_str(), 1);
+        std::string werr, merr;
+        if (!wlink->configure(wopts, werr) || wopts.promote_thresh != 0 || !wlink->open(st, cfg, werr)) { ok = false; break; }
+
+        std::atomic<bool> stop{false};
+        NcEngine dummy_eng;
+        std::thread wt([&]() { wlink->serve(dummy_eng, &stop); });
+        const bool listening = wait_listen(port);
+
+        auto mlink = std::make_shared<NanoLink>();
+        mlink->remote = "127.0.0.1:" + std::to_string(port); mlink->split = 18; mlink->low_vram = tc.m_low;
+        NcEngineOpts mopts; mopts.nano = mlink; mopts.max_ctx = 12; mopts.max_chunk = 8;
+        mopts.load_mtp = tc.m_mtp; mopts.lookup_min_match = tc.m_lk ? 3 : 0;
+        setenv("STRATA_STAGE_TLS", (root / "main-tls").c_str(), 1);
+        bool connected = false;
+        if (listening && mlink->configure(mopts, merr) && mopts.promote_thresh == 0 && mlink->open(st, cfg, merr)) {
+            for (int attempt = 0; attempt < 40; ++attempt) {
+                merr.clear();
+                connected = mlink->connect(merr);
+                if (connected || merr.find("Connection refused") == std::string::npos) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            }
+        }
+        stop.store(true);
+        mlink.reset();
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd >= 0) {
+            sockaddr_in a{}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons((uint16_t)port);
+            (void)::connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a));
+            ::close(fd);
+        }
+        wt.join();
+        const bool case_ok = tc.expect_ok
+            ? connected
+            : (!connected && merr.find("compatible speculation") != std::string::npos);
+        if (case_ok) ++passed;
+        else { std::printf("  [MISMATCH] %s: listen=%d got=%d expect=%d err=%s\n", tc.name, int(listening), int(connected), int(tc.expect_ok), merr.c_str()); ok = false; }
+    }
+    if (had_tls) setenv("STRATA_STAGE_TLS", saved_tls.c_str(), 1); else unsetenv("STRATA_STAGE_TLS");
+    fs::remove_all(root, ec);
+    std::printf("[%s] Nano Link mixed low-vram TLS handshake (%d/8 cases): %s\n", ok ? "PASS/CHECK" : "FAIL", passed, ok ? "OK" : "FAIL");
+    return ok;
+}
+#endif
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -3204,6 +3524,10 @@ int main() {
     ok &= test_random_default_seed();
     ok &= test_ncx_tmax_clamp_11238();
     ok &= test_iq1s_codec_parity();
+#ifdef NEMOCHONK_LINK
+    ok &= test_cpu_mxfp4_verify_suffix_invariance();
+    ok &= test_nano_link_mixed_handshake();
+#endif
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

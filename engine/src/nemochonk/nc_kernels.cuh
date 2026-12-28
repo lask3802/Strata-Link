@@ -313,6 +313,38 @@ void nc_mxfp4_experts_gpu_grouped(
     int latent_dim, int inter_dim, float clamp_scale,
     cudaStream_t stream, bool use_tc = false);
 
+#ifdef NEMOCHONK_LINK
+// Deterministic, T=1..6 bit-identical GPU MXFP4 MoE paths for Nano Link verify windows
+// (shared block-sum-then-scale dot order + ordered non-atomic W2 reduction across experts).
+void nc_mxfp4_experts_gpu_batched_exact(
+    const __nv_bfloat16* latent_in,
+    const uint8_t* const* d_w1_ptrs,
+    const uint8_t* const* d_s1_ptrs,
+    const uint8_t* const* d_w2_ptrs,
+    const uint8_t* const* d_s2_ptrs,
+    const int32_t* d_tok_idx,
+    const float* d_weights,
+    __nv_bfloat16* inter_scratch,
+    float* w2_tmp,
+    float* latent_accum,
+    int n_tasks, int T, int latent_dim, int inter_dim, float clamp_scale,
+    cudaStream_t stream);
+
+void nc_mxfp4_experts_gpu_grouped_exact(
+    const __nv_bfloat16* latent_in,
+    const GpuExpertGroup* d_groups, int n_groups, int n_tasks,
+    const int32_t* d_group_tok_ids,
+    const float* d_group_weights,
+    __nv_bfloat16* inter_scratch,
+    float* w2_tmp,
+    float* latent_accum,
+    int T, int latent_dim, int inter_dim, float clamp_scale,
+    cudaStream_t stream,
+    bool use_tc = false,
+    const int32_t* d_tok_tasks = nullptr,
+    int K = 0);
+#endif
+
 void nc_kquant_experts_gpu_batched(
     NcQuantType w1_qt, NcQuantType w2_qt,
     const __nv_bfloat16* latent_in, int n_tokens,

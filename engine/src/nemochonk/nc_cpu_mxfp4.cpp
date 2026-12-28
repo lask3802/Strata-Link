@@ -200,14 +200,25 @@ static inline void mxfp4_gemv_4rows(
 static inline void mxfp4_row_multi_tok(
     bool use_avx2,
     const uint8_t* packed_row, const uint8_t* scale_row,
-    const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept {
+    const float* const* x_ptrs, int cnt, int K, float* out_m,
+    bool exact_block_order = false) noexcept {
 #if defined(NC_HAVE_AVX2_TU)
     if (use_avx2) {
-        nc_mxfp4_row_multi_tok_avx2_impl(packed_row, scale_row, x_ptrs, cnt, K, out_m);
+#ifdef NEMOCHONK_LINK
+        if (exact_block_order) {
+            nc_mxfp4_row_multi_tok_exact_avx2_impl(packed_row, scale_row, x_ptrs, cnt, K, out_m);
+        } else
+#else
+        (void)exact_block_order;
+#endif
+        {
+            nc_mxfp4_row_multi_tok_avx2_impl(packed_row, scale_row, x_ptrs, cnt, K, out_m);
+        }
         return;
     }
 #else
     (void)use_avx2;
+    (void)exact_block_order;
 #endif
     for (int m = 0; m < cnt; ++m) {
         out_m[m] = mxfp4_dot_f32_avx2(packed_row, scale_row, x_ptrs[m], K);
@@ -760,6 +771,12 @@ void CpuMxfp4Pool::worker_loop(int tid) {
 void CpuMxfp4Pool::run_single_range(int tid) {
     const int p = phase_.load(std::memory_order_relaxed);
     const int n_groups = cur_n_groups_;
+#ifdef NEMOCHONK_LINK
+    // Match single-token per-block accumulation on T<=6 verify windows so discarded draft rows never alter kept rows.
+    const bool exact_order = exact_multi_tok_ && cur_n_tokens_ <= 6;
+#else
+    const bool exact_order = false;
+#endif
     const int H = cur_latent_dim_;
     const int I = cur_inter_dim_;
     const size_t w1_pstride = static_cast<size_t>(H >> 1);
@@ -817,7 +834,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                             use_avx2_,
                             grp.w1_packed + static_cast<size_t>(r) * w1_pstride,
                             grp.w1_scale  + static_cast<size_t>(r) * w1_sstride,
-                            x_ptrs, cnt, H, om);
+                            x_ptrs, cnt, H, om, exact_order);
                         for (int m = 0; m < cnt; ++m) {
                             inter_buf_[static_cast<size_t>(ioff + m) * I + r] = clamped_relu2_scalar(om[m], cur_clamp_);
                         }
@@ -911,7 +928,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
         while (true) {
             int w;
 #ifdef NEMOCHONK_LINK
-            if (fixed_tiles_) {
+            if (fixed_tiles_ || exact_order) {
                 if (tid >= tiles_per_grp) break;
                 w = tile;
                 tile += num_threads_;
@@ -963,7 +980,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
                             use_avx2_,
                             grp.w2_packed + static_cast<size_t>(r) * w2_pstride,
                             grp.w2_scale  + static_cast<size_t>(r) * w2_sstride,
-                            x_ptrs, cnt, I, om);
+                            x_ptrs, cnt, I, om, exact_order);
                         for (int m = 0; m < cnt; ++m) {
                             my_out[static_cast<size_t>(grp.token_idx[m]) * H + r] += om[m] * grp.weight[m];
                         }

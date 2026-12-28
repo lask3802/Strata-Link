@@ -130,11 +130,19 @@ TLS 1.3. Both prompt chunks and single-token steps use the committed Prefill mes
 shards to compare a fingerprint of the actual model, tokenizer, parameters and effective vector. Match
 `--chunk`, `--ctx` and `--kv` too.
 
-This mode uses one GPU per process and memory-maps CPU experts with a fixed accumulation order.
-It disables expert promotion, CUDA graphs and prefix reuse. MTP, lookup drafting, elastic KV and images
-are unsupported here. `--link-low-vram` places large BF16 matrices including the output head in pinned
-system memory, trading PCIe bandwidth for VRAM. Omit it if the dense weights fit. The standalone CLI
-and the `--serve` token protocol use the same engine. The packed NCX runner is separate.
+This mode uses one GPU per process and memory-maps CPU experts (zero extra host RAM copy).
+When `--link-low-vram` is omitted, dense weights stay in VRAM and the remaining VRAM is automatically filled
+with hot MXFP4 expert slots. Nano Link disables dynamic expert promotion on both ends.
+To compare greedy output across modes, use the same initial `--expert-profile` and match the number of
+slots per trunk MoE layer. MTP needs extra memory, so check the slot count in the startup log.
+Use the same hardware and `--chunk` of at most 512. Lossless
+speculative decoding (`--mtp 1 --mtp-depth 2` and/or `--lookup 3`) runs on the main process and verifies `T <= 6`
+tokens across the worker via `StageMsg::Run` + one-way `StageMsg::Commit` with on-device GDP rollback; do not pass
+`--mtp` or `--lookup` to `--stage-worker`. `--link-low-vram` is the 8 GiB compatibility path: it places large
+BF16 matrices including the output head in pinned system memory, disables VRAM experts, CUDA graphs, and
+speculation, and fixes CPU reduction order. A normal main process without `--mtp`/`--lookup` can connect to a
+`--link-low-vram` worker as long as `--ctx`, `--chunk`, and `--kv` match on both sides. Elastic KV, prefix reuse, and images remain unsupported here. The
+standalone CLI and the `--serve` token protocol use the same engine. The packed NCX runner is separate.
 
 To compare real generated IDs and check that mismatched vectors are refused, choose a new scratch path
 on a Linux CUDA machine. The test runs two processes on the same GPU.

@@ -24,10 +24,11 @@ def check_options(engine, scratch, env):
     for port in ("1", "019741", "65535"):
         check(["--remote-stage", "127.0.0.1:" + port, "--layer-split", "1", "--serve"], 1, "params.json")
     check(["--stage-bind", "127.0.0.1", "--stage-worker", "1", "--stage-begin", "1"], 1, "params.json")
-    for role in (["--nano-link"], ["--stage-worker", "19741", "--stage-begin", "20"],
-                 ["--remote-stage", "127.0.0.1:19741", "--layer-split", "20"]):
-        for spec in (["--mtp", "1"], ["--lookup", "3"]):
-            check(role + spec + ["--serve"], 2, "no speculation")
+    for spec in (["--mtp", "1"], ["--lookup", "3"]):
+        check(["--stage-worker", "19741", "--stage-begin", "20"] + spec + ["--serve"], 2, "does not run speculation")
+        check(["--link-low-vram"] + spec + ["--serve"], 2, "does not support speculation")
+        check(["--link-low-vram", "--remote-stage", "127.0.0.1:19741", "--layer-split", "20"] + spec + ["--serve"],
+              2, "does not support speculation")
 
 
 def main():

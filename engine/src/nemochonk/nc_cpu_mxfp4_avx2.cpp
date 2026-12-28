@@ -204,6 +204,54 @@ void nc_mxfp4_row_multi_tok_avx2_impl(const uint8_t* packed_row, const uint8_t* 
 #endif
 }
 
+#ifdef NEMOCHONK_LINK
+// Multi-token MXFP4 row dot matching nc_mxfp4_dot_f32_avx2_impl / nc_mxfp4_gemv_4rows_avx2_impl
+// bit-for-bit (per-block sum then scale FMA) while still sharing weight loads and LUT decode across cnt tokens.
+void nc_mxfp4_row_multi_tok_exact_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
+                                            const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept {
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    const int n_blocks = K >> 5;
+    const __m128i lut_2x = _mm_setr_epi8(
+        0, 1, 2, 3, 4, 6, 8, 12,
+        0, -1, -2, -3, -4, -6, -8, -12);
+    const __m128i mask_lo = _mm_set1_epi8(0x0F);
+
+    __m256 acc[8];
+    for (int m = 0; m < cnt; ++m) acc[m] = _mm256_setzero_ps();
+
+    for (int b = 0; b < n_blocks; ++b) {
+        const uint8_t e = scale_row[b];
+        if (e == 0) continue;
+        const __m256 vs = _mm256_set1_ps(0.5f * e8m0_to_f32_avx2(e));
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(packed_row + (b << 4)));
+        const __m128i lo = _mm_shuffle_epi8(lut_2x, _mm_and_si128(raw, mask_lo));
+        const __m128i hi = _mm_shuffle_epi8(lut_2x, _mm_and_si128(_mm_srli_epi16(raw, 4), mask_lo));
+        const __m128i q0 = _mm_unpacklo_epi8(lo, hi);
+        const __m128i q1 = _mm_unpackhi_epi8(lo, hi);
+
+        const __m256 q0f = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q0));
+        const __m256 q1f = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q0, 8)));
+        const __m256 q2f = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q1));
+        const __m256 q3f = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q1, 8)));
+
+        const int off = b << 5;
+        for (int m = 0; m < cnt; ++m) {
+            const float* xb = x_ptrs[m] + off;
+            __m256 ba = _mm256_mul_ps(q0f, _mm256_loadu_ps(xb + 0));
+            ba = _mm256_fmadd_ps(q1f, _mm256_loadu_ps(xb + 8),  ba);
+            ba = _mm256_fmadd_ps(q2f, _mm256_loadu_ps(xb + 16), ba);
+            ba = _mm256_fmadd_ps(q3f, _mm256_loadu_ps(xb + 24), ba);
+            acc[m] = _mm256_fmadd_ps(ba, vs, acc[m]);
+        }
+    }
+    for (int m = 0; m < cnt; ++m) out_m[m] = hsum256_ps_avx2(acc[m]);
+#else
+    (void)packed_row; (void)scale_row; (void)x_ptrs; (void)K;
+    for (int m = 0; m < cnt; ++m) out_m[m] = 0.0f;
+#endif
+}
+#endif
+
 // ============================================================================
 // Fast AVX2+FMA+F16C K-Quant CPU Activation Quantizer & Multi-Token Row Dots
 // ============================================================================

@@ -80,7 +80,8 @@ public:
     CpuMxfp4Pool& operator=(const CpuMxfp4Pool&) = delete;
 
 #ifdef NEMOCHONK_LINK
-    void deterministic_tiles() { fixed_tiles_ = true; }
+    void deterministic_tiles() { fixed_tiles_ = true; exact_multi_tok_ = true; }
+    void exact_multi_tok() { exact_multi_tok_ = true; }
 #endif
     int num_threads() const { return num_threads_; }
 
@@ -107,6 +108,7 @@ private:
 
 #ifdef NEMOCHONK_LINK
     bool fixed_tiles_ = false;
+    bool exact_multi_tok_ = false;
 #endif
     int num_threads_ = 1;
     bool use_avx2_ = false;
@@ -170,6 +172,10 @@ void nc_mxfp4_gemv_4rows_avx2_impl(const uint8_t* packed_base, size_t packed_str
                                    const float* x, int K, float out4[4]) noexcept;
 void nc_mxfp4_row_multi_tok_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
                                       const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept;
+#ifdef NEMOCHONK_LINK
+void nc_mxfp4_row_multi_tok_exact_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
+                                            const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept;
+#endif
 
 void nc_quant_f32_to_q8_1_avx2_impl(const float* x, NcCpuActQ8_1* out, int K) noexcept;
 void nc_q4k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,

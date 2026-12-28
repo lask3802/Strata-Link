@@ -376,6 +376,10 @@ public:
     int cur_pos() const { return cur_pos_; }
     int max_ctx() const { return opts_.max_ctx; }
     int max_chunk() const { return opts_.max_chunk; }
+#ifdef NEMOCHONK_LINK
+    bool forward_tokens_verify_worker(const int* token_ids, int T, std::string& err);
+    bool rollback_gdp_state(int accepted, int new_pos, std::string& err);
+#endif
 
 private:
     bool step_mtp_impl(int last_token, int depth, const NcSamplingParams* sp, std::mt19937_64* rng,
