@@ -204,6 +204,7 @@ void nc_mxfp4_row_multi_tok_avx2_impl(const uint8_t* packed_row, const uint8_t* 
 #endif
 }
 
+#ifdef NEMOCHONK_LINK
 // Multi-token MXFP4 row dot matching nc_mxfp4_dot_f32_avx2_impl / nc_mxfp4_gemv_4rows_avx2_impl
 // bit-for-bit (per-block sum then scale FMA) while still sharing weight loads and LUT decode across cnt tokens.
 void nc_mxfp4_row_multi_tok_exact_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
@@ -249,6 +250,7 @@ void nc_mxfp4_row_multi_tok_exact_avx2_impl(const uint8_t* packed_row, const uin
     for (int m = 0; m < cnt; ++m) out_m[m] = 0.0f;
 #endif
 }
+#endif
 
 // ============================================================================
 // Fast AVX2+FMA+F16C K-Quant CPU Activation Quantizer & Multi-Token Row Dots

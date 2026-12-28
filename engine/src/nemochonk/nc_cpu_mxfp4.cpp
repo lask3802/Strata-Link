@@ -204,9 +204,14 @@ static inline void mxfp4_row_multi_tok(
     bool exact_block_order = false) noexcept {
 #if defined(NC_HAVE_AVX2_TU)
     if (use_avx2) {
+#ifdef NEMOCHONK_LINK
         if (exact_block_order) {
             nc_mxfp4_row_multi_tok_exact_avx2_impl(packed_row, scale_row, x_ptrs, cnt, K, out_m);
-        } else {
+        } else
+#else
+        (void)exact_block_order;
+#endif
+        {
             nc_mxfp4_row_multi_tok_avx2_impl(packed_row, scale_row, x_ptrs, cnt, K, out_m);
         }
         return;
@@ -923,7 +928,7 @@ void CpuMxfp4Pool::run_single_range(int tid) {
         while (true) {
             int w;
 #ifdef NEMOCHONK_LINK
-            if (fixed_tiles_) {
+            if (fixed_tiles_ || exact_order) {
                 if (tid >= tiles_per_grp) break;
                 w = tile;
                 tile += num_threads_;

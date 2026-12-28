@@ -3168,13 +3168,16 @@ static bool test_iq1s_codec_parity() {
 #ifdef NEMOCHONK_LINK
 static bool test_cpu_mxfp4_verify_suffix_invariance() {
     std::mt19937 rng(424242);
-    const int L = 768, I = 4096;
-    std::vector<uint8_t> w1p((size_t)I * (L / 2)), w1s((size_t)I * (L / 32));
-    std::vector<uint8_t> w2p((size_t)L * (I / 2)), w2s((size_t)L * (I / 32));
-    for (auto& b : w1p) b = (uint8_t)(rng() & 0xFF);
-    for (auto& b : w1s) b = (uint8_t)(122 + (rng() % 6));
-    for (auto& b : w2p) b = (uint8_t)(rng() & 0xFF);
-    for (auto& b : w2s) b = (uint8_t)(122 + (rng() % 6));
+    const int L = 768, I = 4096, NE = 10;
+    std::vector<std::vector<uint8_t>> w1p(NE), w1s(NE), w2p(NE), w2s(NE);
+    for (int e = 0; e < NE; ++e) {
+        w1p[e].resize((size_t)I * (L / 2)); w1s[e].resize((size_t)I * (L / 32));
+        w2p[e].resize((size_t)L * (I / 2)); w2s[e].resize((size_t)L * (I / 32));
+        for (auto& b : w1p[e]) b = (uint8_t)(rng() & 0xFF);
+        for (auto& b : w1s[e]) b = (uint8_t)(122 + (rng() % 6));
+        for (auto& b : w2p[e]) b = (uint8_t)(rng() & 0xFF);
+        for (auto& b : w2s[e]) b = (uint8_t)(122 + (rng() % 6));
+    }
     std::normal_distribution<float> nd(0.0f, 0.35f);
     std::vector<float> lat(6 * L), lat_mut(6 * L);
     for (int i = 0; i < 6 * L; ++i) lat[(size_t)i] = lat_mut[(size_t)i] = nd(rng);
@@ -3182,39 +3185,162 @@ static bool test_cpu_mxfp4_verify_suffix_invariance() {
 
     auto run_k = [&](CpuMxfp4Pool& p, const std::vector<float>& x, int T) {
         std::vector<float> out((size_t)T * L, 0.0f);
-        CpuExpertGroup g{};
-        g.fmt = ExpertFmt::MXFP4; g.count = T;
-        g.w1_packed = w1p.data(); g.w1_scale = w1s.data();
-        g.w2_packed = w2p.data(); g.w2_scale = w2s.data();
-        for (int t = 0; t < T; ++t) { g.token_idx[t] = t; g.weight[t] = 0.25f + 0.1f * (float)t; }
-        p.run_groups(&g, 1, x.data(), out.data(), T, L, I, 16.0f);
+        std::vector<CpuExpertGroup> gs(NE);
+        for (int e = 0; e < NE; ++e) {
+            auto& g = gs[e];
+            g.fmt = ExpertFmt::MXFP4; g.count = T;
+            g.w1_packed = w1p[e].data(); g.w1_scale = w1s[e].data();
+            g.w2_packed = w2p[e].data(); g.w2_scale = w2s[e].data();
+            for (int t = 0; t < T; ++t) { g.token_idx[t] = t; g.weight[t] = 0.055f + 0.01f * (float)e + 0.002f * (float)t; }
+        }
+        p.run_groups(gs.data(), NE, x.data(), out.data(), T, L, I, 16.0f);
         return out;
     };
 
-    CpuMxfp4Pool pool(4);
-    pool.deterministic_tiles();
-    const auto out_t1 = run_k(pool, lat, 1);
     bool ok = true;
     int bit_diffs = 0;
     float max_abs = 0.0f;
-    for (int T = 2; T <= 6; ++T) {
-        const auto out_tk = run_k(pool, lat, T);
-        for (int i = 0; i < L; ++i) {
-            if (std::memcmp(&out_t1[(size_t)i], &out_tk[(size_t)i], 4) != 0) {
-                ++bit_diffs; max_abs = std::max(max_abs, std::fabs(out_t1[(size_t)i] - out_tk[(size_t)i])); ok = false;
+    auto check_pool = [&](CpuMxfp4Pool& pool) {
+        const auto out_t1 = run_k(pool, lat, 1);
+        for (int T = 2; T <= 6; ++T) {
+            const auto out_tk = run_k(pool, lat, T);
+            for (int i = 0; i < L; ++i) {
+                if (std::memcmp(&out_t1[(size_t)i], &out_tk[(size_t)i], 4) != 0) {
+                    ++bit_diffs; max_abs = std::max(max_abs, std::fabs(out_t1[(size_t)i] - out_tk[(size_t)i])); ok = false;
+                }
             }
         }
-    }
-    const auto out_t2 = run_k(pool, lat, 2), out_t6a = run_k(pool, lat, 6), out_t6b = run_k(pool, lat_mut, 6);
-    ok &= (std::memcmp(out_t2.data(), out_t6a.data(), (size_t)2 * L * 4) == 0 &&
-           std::memcmp(out_t6a.data(), out_t6b.data(), (size_t)2 * L * 4) == 0);
-    // Live VRAM-cached Nano Link path (exact_multi_tok without deterministic_tiles).
-    CpuMxfp4Pool pool_live(1);
+        const auto out_t2 = run_k(pool, lat, 2), out_t6a = run_k(pool, lat, 6), out_t6b = run_k(pool, lat_mut, 6);
+        const auto out_t6c = run_k(pool, lat, 6);
+        ok &= (std::memcmp(out_t2.data(), out_t6a.data(), (size_t)2 * L * 4) == 0 &&
+               std::memcmp(out_t6a.data(), out_t6b.data(), (size_t)2 * L * 4) == 0 &&
+               std::memcmp(out_t6a.data(), out_t6c.data(), (size_t)6 * L * 4) == 0);
+    };
+
+    CpuMxfp4Pool pool_det(8);
+    pool_det.deterministic_tiles();
+    check_pool(pool_det);
+
+    // Live VRAM-cached Nano Link path (exact_multi_tok across 8 threads, 10 experts).
+    CpuMxfp4Pool pool_live(8);
     pool_live.exact_multi_tok();
-    const auto l1 = run_k(pool_live, lat, 1), l6 = run_k(pool_live, lat_mut, 6);
-    ok &= (std::memcmp(l1.data(), l6.data(), (size_t)L * 4) == 0);
-    std::printf("[%s] CPU MXFP4 verify suffix invariance (T=1..6 bit-exact): bit_diffs=%d max_abs=%.3g\n",
-                ok ? "PASS/CHECK" : "FAIL", bit_diffs, max_abs);
+    check_pool(pool_live);
+
+    // GPU MXFP4 exact T=1 batched vs T=2..6 grouped (10 experts, ordered non-atomic W2 reduce).
+    int gpu_diffs = 0;
+    {
+        std::vector<__nv_bfloat16> h_lat(6 * L), h_lat_mut(6 * L);
+        for (int i = 0; i < 6 * L; ++i) {
+            h_lat[(size_t)i] = __float2bfloat16(lat[(size_t)i]);
+            h_lat_mut[(size_t)i] = __float2bfloat16(lat_mut[(size_t)i]);
+        }
+        const size_t w1p_b = (size_t)I * (L / 2), w1s_b = (size_t)I * (L / 32);
+        const size_t w2p_b = (size_t)L * (I / 2), w2s_b = (size_t)L * (I / 32);
+        const size_t exp_b = w1p_b + w1s_b + w2p_b + w2s_b;
+        uint8_t* d_exp = nullptr;
+        __nv_bfloat16 *d_lat = nullptr, *d_inter = nullptr;
+        float *d_w2tmp = nullptr, *d_acc = nullptr, *d_wt = nullptr;
+        int32_t* d_tok = nullptr;
+        const uint8_t **d_w1p = nullptr, **d_s1p = nullptr, **d_w2p = nullptr, **d_s2p = nullptr;
+        GpuExpertGroup* d_grps = nullptr;
+        cudaStream_t st = nullptr;
+        bool alloc_ok =
+            cudaStreamCreate(&st) == cudaSuccess &&
+            cudaMalloc(&d_exp, (size_t)NE * exp_b) == cudaSuccess &&
+            cudaMalloc(&d_lat, (size_t)6 * L * sizeof(__nv_bfloat16)) == cudaSuccess &&
+            cudaMalloc(&d_inter, (size_t)6 * NE * I * sizeof(__nv_bfloat16)) == cudaSuccess &&
+            cudaMalloc(&d_w2tmp, (size_t)6 * NE * L * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_acc, (size_t)6 * L * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_wt, (size_t)6 * NE * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_tok, (size_t)6 * NE * sizeof(int32_t)) == cudaSuccess &&
+            cudaMalloc(&d_w1p, (size_t)NE * sizeof(void*)) == cudaSuccess &&
+            cudaMalloc(&d_s1p, (size_t)NE * sizeof(void*)) == cudaSuccess &&
+            cudaMalloc(&d_w2p, (size_t)NE * sizeof(void*)) == cudaSuccess &&
+            cudaMalloc(&d_s2p, (size_t)NE * sizeof(void*)) == cudaSuccess &&
+            cudaMalloc(&d_grps, (size_t)NE * sizeof(GpuExpertGroup)) == cudaSuccess;
+        if (alloc_ok) {
+            std::vector<const uint8_t*> hw1(NE), hs1(NE), hw2(NE), hs2(NE);
+            for (int e = 0; e < NE; ++e) {
+                uint8_t* base = d_exp + (size_t)e * exp_b;
+                hw1[e] = base; hs1[e] = base + w1p_b; hw2[e] = hs1[e] + w1s_b; hs2[e] = hw2[e] + w2p_b;
+                cudaMemcpy(base, w1p[e].data(), w1p_b, cudaMemcpyHostToDevice);
+                cudaMemcpy(base + w1p_b, w1s[e].data(), w1s_b, cudaMemcpyHostToDevice);
+                cudaMemcpy(base + w1p_b + w1s_b, w2p[e].data(), w2p_b, cudaMemcpyHostToDevice);
+                cudaMemcpy(base + w1p_b + w1s_b + w2p_b, w2s[e].data(), w2s_b, cudaMemcpyHostToDevice);
+            }
+            cudaMemcpy(d_w1p, hw1.data(), (size_t)NE * sizeof(void*), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_s1p, hs1.data(), (size_t)NE * sizeof(void*), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_w2p, hw2.data(), (size_t)NE * sizeof(void*), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_s2p, hs2.data(), (size_t)NE * sizeof(void*), cudaMemcpyHostToDevice);
+
+            auto run_gpu = [&](const std::vector<__nv_bfloat16>& x, int T) {
+                cudaMemcpy(d_lat, x.data(), (size_t)T * L * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+                cudaMemset(d_acc, 0, (size_t)T * L * sizeof(float));
+                std::vector<int32_t> htok((size_t)T * NE);
+                std::vector<float> hwt((size_t)T * NE);
+                if (T == 1) {
+                    for (int e = 0; e < NE; ++e) { htok[e] = 0; hwt[e] = 0.055f + 0.01f * (float)e; }
+                    cudaMemcpy(d_tok, htok.data(), (size_t)NE * sizeof(int32_t), cudaMemcpyHostToDevice);
+                    cudaMemcpy(d_wt, hwt.data(), (size_t)NE * sizeof(float), cudaMemcpyHostToDevice);
+                    nc_mxfp4_experts_gpu_batched_exact(d_lat, d_w1p, d_s1p, d_w2p, d_s2p, d_tok, d_wt,
+                                                       d_inter, d_w2tmp, d_acc, NE, 1, L, I, 16.0f, st);
+                } else {
+                    std::vector<GpuExpertGroup> hg(NE);
+                    int off = 0;
+                    for (int e = 0; e < NE; ++e) {
+                        hg[e] = {hw1[e], hs1[e], hw2[e], hs2[e], off, T};
+                        for (int t = 0; t < T; ++t) { htok[off + t] = t; hwt[off + t] = 0.055f + 0.01f * (float)e + 0.002f * (float)t; }
+                        off += T;
+                    }
+                    cudaMemcpy(d_grps, hg.data(), (size_t)NE * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice);
+                    cudaMemcpy(d_tok, htok.data(), (size_t)off * sizeof(int32_t), cudaMemcpyHostToDevice);
+                    cudaMemcpy(d_wt, hwt.data(), (size_t)off * sizeof(float), cudaMemcpyHostToDevice);
+                    nc_mxfp4_experts_gpu_grouped_exact(d_lat, d_grps, NE, off, d_tok, d_wt,
+                                                       d_inter, d_w2tmp, d_acc, T, L, I, 16.0f, st);
+                }
+                std::vector<float> out((size_t)T * L);
+                cudaStreamSynchronize(st);
+                cudaMemcpy(out.data(), d_acc, (size_t)T * L * sizeof(float), cudaMemcpyDeviceToHost);
+                return out;
+            };
+            const auto g1 = run_gpu(h_lat, 1);
+            const auto g2 = run_gpu(h_lat, 2);
+            const auto g6a = run_gpu(h_lat, 6);
+            const auto g6b = run_gpu(h_lat_mut, 6);
+            const auto g6c = run_gpu(h_lat, 6);
+            for (int i = 0; i < L; ++i) {
+                if (std::memcmp(&g1[i], &g2[i], 4) != 0) ++gpu_diffs;
+                if (std::memcmp(&g1[i], &g6a[i], 4) != 0) ++gpu_diffs;
+                if (std::memcmp(&g2[i], &g6b[i], 4) != 0) ++gpu_diffs;
+            }
+            for (int i = 0; i < 2 * L; ++i) {
+                if (std::memcmp(&g2[i], &g6a[i], 4) != 0) ++gpu_diffs;
+                if (std::memcmp(&g6a[i], &g6b[i], 4) != 0) ++gpu_diffs;
+            }
+            for (int i = 0; i < 6 * L; ++i) {
+                if (std::memcmp(&g6a[i], &g6c[i], 4) != 0) ++gpu_diffs;
+            }
+            if (gpu_diffs > 0) ok = false;
+        } else {
+            ok = false;
+        }
+        if (d_grps) cudaFree(d_grps);
+        if (d_s2p) cudaFree(d_s2p);
+        if (d_w2p) cudaFree(d_w2p);
+        if (d_s1p) cudaFree(d_s1p);
+        if (d_w1p) cudaFree(d_w1p);
+        if (d_tok) cudaFree(d_tok);
+        if (d_wt) cudaFree(d_wt);
+        if (d_acc) cudaFree(d_acc);
+        if (d_w2tmp) cudaFree(d_w2tmp);
+        if (d_inter) cudaFree(d_inter);
+        if (d_lat) cudaFree(d_lat);
+        if (d_exp) cudaFree(d_exp);
+        if (st) cudaStreamDestroy(st);
+    }
+
+    std::printf("[%s] CPU+GPU MXFP4 verify suffix invariance (10 experts, 8 thr, T=1..6 bit-exact): cpu_diffs=%d gpu_diffs=%d max_abs=%.3g\n",
+                ok ? "PASS/CHECK" : "FAIL", bit_diffs, gpu_diffs, max_abs);
     return ok;
 }
 
@@ -3258,6 +3384,21 @@ static bool test_nano_link_mixed_handshake() {
         return port;
     };
 
+    auto wait_listen = [](int port) -> bool {
+        char pat[32];
+        std::snprintf(pat, sizeof(pat), "0100007F:%04X ", port & 0xFFFF);
+        for (int i = 0; i < 500; ++i) {
+            std::ifstream f("/proc/net/tcp");
+            std::string line;
+            while (std::getline(f, line)) {
+                auto p = line.find(pat);
+                if (p != std::string::npos && line.find(" 0A ", p) != std::string::npos) return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    };
+
     const char* old_tls = std::getenv("STRATA_STAGE_TLS");
     std::string saved_tls = old_tls ? old_tls : "";
     bool had_tls = (old_tls != nullptr);
@@ -3290,7 +3431,7 @@ static bool test_nano_link_mixed_handshake() {
         std::atomic<bool> stop{false};
         NcEngine dummy_eng;
         std::thread wt([&]() { wlink->serve(dummy_eng, &stop); });
-        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        const bool listening = wait_listen(port);
 
         auto mlink = std::make_shared<NanoLink>();
         mlink->remote = "127.0.0.1:" + std::to_string(port); mlink->split = 18; mlink->low_vram = tc.m_low;
@@ -3298,12 +3439,11 @@ static bool test_nano_link_mixed_handshake() {
         mopts.load_mtp = tc.m_mtp; mopts.lookup_min_match = tc.m_lk ? 3 : 0;
         setenv("STRATA_STAGE_TLS", (root / "main-tls").c_str(), 1);
         bool connected = false;
-        if (mlink->configure(mopts, merr) && mlink->open(st, cfg, merr)) {
-            for (int attempt = 0; attempt < 20; ++attempt) {
+        if (listening && mlink->configure(mopts, merr) && mlink->open(st, cfg, merr)) {
+            for (int attempt = 0; attempt < 40; ++attempt) {
                 merr.clear();
                 connected = mlink->connect(merr);
-                if (connected || merr.find("mismatch") != std::string::npos || merr.find("compatible") != std::string::npos ||
-                    merr.find("refused") != std::string::npos || merr.find("closed") != std::string::npos) break;
+                if (connected || merr.find("Connection refused") == std::string::npos) break;
                 std::this_thread::sleep_for(std::chrono::milliseconds(25));
             }
         }
@@ -3316,8 +3456,11 @@ static bool test_nano_link_mixed_handshake() {
             ::close(fd);
         }
         wt.join();
-        if (connected == tc.expect_ok) ++passed;
-        else { std::printf("  [MISMATCH] %s: got=%d expect=%d err=%s\n", tc.name, int(connected), int(tc.expect_ok), merr.c_str()); ok = false; }
+        const bool case_ok = tc.expect_ok
+            ? connected
+            : (!connected && merr.find("compatible speculation") != std::string::npos);
+        if (case_ok) ++passed;
+        else { std::printf("  [MISMATCH] %s: listen=%d got=%d expect=%d err=%s\n", tc.name, int(listening), int(connected), int(tc.expect_ok), merr.c_str()); ok = false; }
     }
     if (had_tls) setenv("STRATA_STAGE_TLS", saved_tls.c_str(), 1); else unsetenv("STRATA_STAGE_TLS");
     fs::remove_all(root, ec);

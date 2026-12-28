@@ -172,8 +172,10 @@ void nc_mxfp4_gemv_4rows_avx2_impl(const uint8_t* packed_base, size_t packed_str
                                    const float* x, int K, float out4[4]) noexcept;
 void nc_mxfp4_row_multi_tok_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
                                       const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept;
+#ifdef NEMOCHONK_LINK
 void nc_mxfp4_row_multi_tok_exact_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
                                             const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept;
+#endif
 
 void nc_quant_f32_to_q8_1_avx2_impl(const float* x, NcCpuActQ8_1* out, int K) noexcept;
 void nc_q4k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,

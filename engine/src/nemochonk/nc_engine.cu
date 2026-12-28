@@ -447,6 +447,13 @@ struct GpuCtx {
     float*         d_latent_cpu_in = nullptr;
     __nv_bfloat16* d_latent_normed = nullptr;
     __nv_bfloat16* d_moe_inter = nullptr;
+#ifdef NEMOCHONK_LINK
+    float*         d_moe_w2_tmp = nullptr;
+    int            moe_w2_tmp_cap = 0;
+    int32_t*       d_moe_tok_tasks = nullptr;
+    int32_t*       h_moe_tok_tasks = nullptr;
+    int            moe_tok_tasks_max_t = 0;
+#endif
 
     const uint8_t** d_w1_ptrs = nullptr;
     const uint8_t** d_s1_ptrs = nullptr;
@@ -570,6 +577,11 @@ struct GpuCtx {
         free_host(h_groups);
         free_host(h_task_pkt);
         free_host(h_group_pkt);
+#ifdef NEMOCHONK_LINK
+        free_host(h_moe_tok_tasks);
+        d_moe_w2_tmp = nullptr; moe_w2_tmp_cap = 0;
+        d_moe_tok_tasks = nullptr; moe_tok_tasks_max_t = 0;
+#endif
         free_host(h_router_d2h);
         for (int i = 0; i < CPU_OUT_RING; ++i) {
             if (cpu_ring_ev[i]) { cudaEventDestroy(cpu_ring_ev[i]); cpu_ring_ev[i] = nullptr; }
@@ -2534,10 +2546,41 @@ struct NcEngine::Impl {
                 plan.peer_pkt_slot = pslot_pkt;
                 pp = peer.h_task_pkt + pslot_pkt;
             }
-            for (int k = 0; k < K; ++k) {
+#ifdef NEMOCHONK_LINK
+            // Match T>1 grouped ascending expert-ID reduction order on both GPU and CPU experts.
+            int ord_e[GpuTaskPacket::MAX_K];
+            float ord_w[GpuTaskPacket::MAX_K];
+            int ord_n = 0;
+            const bool sort_by_id = (nano != nullptr && K <= GpuTaskPacket::MAX_K);
+            if (sort_by_id) {
+                for (int k = 0; k < K; ++k) {
+                    int e = h_tids[k];
+                    if (e < 0 || e >= E) continue;
+                    float wt = h_twts[k];
+                    int j = ord_n++;
+                    while (j > 0 && ord_e[j - 1] > e) {
+                        ord_e[j] = ord_e[j - 1];
+                        ord_w[j] = ord_w[j - 1];
+                        --j;
+                    }
+                    ord_e[j] = e;
+                    ord_w[j] = wt;
+                }
+            }
+            const int loop_k = sort_by_id ? ord_n : K;
+#else
+            const int loop_k = K;
+#endif
+            for (int k = 0; k < loop_k; ++k) {
+#ifdef NEMOCHONK_LINK
+                int e = sort_by_id ? ord_e[k] : h_tids[k];
+                if (e < 0 || e >= E) continue;
+                float wt = sort_by_id ? ord_w[k] : h_twts[k];
+#else
                 int e = h_tids[k];
                 if (e < 0 || e >= E) continue;
                 float wt = h_twts[k];
+#endif
                 stats.total_expert_lookups++;
                 m.expert_hits[(size_t)e]++;
                 if ((size_t)e < m.profile_hits.size()) m.profile_hits[(size_t)e]++;
@@ -2801,6 +2844,21 @@ struct NcEngine::Impl {
                     cudaMemcpyAsync(g.d_groups, g.h_groups, (size_t)grp_cnt * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice, g.stream);
                     cudaMemcpyAsync(g.d_task_tok, g.h_task_tok, (size_t)tok_off * sizeof(int32_t), cudaMemcpyHostToDevice, g.stream);
                     cudaMemcpyAsync(g.d_task_wt, g.h_task_wt, (size_t)tok_off * sizeof(float), cudaMemcpyHostToDevice, g.stream);
+#ifdef NEMOCHONK_LINK
+                    if (nano != nullptr && g.h_moe_tok_tasks != nullptr && g.d_moe_tok_tasks != nullptr &&
+                        T <= g.moe_tok_tasks_max_t && tok_off <= g.moe_w2_tmp_cap) {
+                        std::fill_n(g.h_moe_tok_tasks, (size_t)T * (size_t)K, -1);
+                        std::vector<int> tcnt((size_t)T, 0);
+                        for (int i = 0; i < tok_off; ++i) {
+                            const int tk = g.h_task_tok[i];
+                            if (tk >= 0 && tk < T && tcnt[(size_t)tk] < K) {
+                                g.h_moe_tok_tasks[(size_t)tk * (size_t)K + (size_t)tcnt[(size_t)tk]++] = i;
+                            }
+                        }
+                        cudaMemcpyAsync(g.d_moe_tok_tasks, g.h_moe_tok_tasks,
+                                        (size_t)T * (size_t)K * sizeof(int32_t), cudaMemcpyHostToDevice, g.stream);
+                    }
+#endif
                     cudaEventRecord(g.ev_h2d_groups, g.stream);
                     g.h2d_groups_pending = true;
                 }
@@ -2974,6 +3032,24 @@ struct NcEngine::Impl {
                         g.d_moe_lat_q8, g.d_moe_glat_q8, g.d_moe_inter_q8, g.d_latent_accum,
                         L, I, cfg.clamp_scale, g.stream);
                 }
+#ifdef NEMOCHONK_LINK
+            } else if (nano != nullptr && g.d_moe_w2_tmp != nullptr && plan.n_gpu_tasks <= g.moe_w2_tmp_cap &&
+                       (!plan.use_grouped_gpu || plan.use_group_pkt ||
+                        (g.d_moe_tok_tasks != nullptr && T <= g.moe_tok_tasks_max_t))) {
+                if (!plan.use_grouped_gpu) {
+                    nc_mxfp4_experts_gpu_batched_exact(
+                        g.d_latent_in, dp_w1, dp_s1, dp_w2, dp_s2,
+                        dp_tk, dp_wt, g.d_moe_inter, g.d_moe_w2_tmp, g.d_latent_accum,
+                        plan.n_gpu_tasks, T, L, I, cfg.clamp_scale, g.stream);
+                } else {
+                    const bool use_tc = (T >= 32 && nc_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4);
+                    const int32_t* tok_tasks = plan.use_group_pkt ? nullptr : g.d_moe_tok_tasks;
+                    nc_mxfp4_experts_gpu_grouped_exact(
+                        g.d_latent_in, dg_grps, plan.n_gpu_groups, plan.n_gpu_tasks,
+                        dg_toks, dg_wts, g.d_moe_inter, g.d_moe_w2_tmp, g.d_latent_accum,
+                        T, L, I, cfg.clamp_scale, g.stream, use_tc, tok_tasks, tok_tasks ? cfg.num_experts_per_tok : 0);
+                }
+#endif
             } else if (!plan.use_grouped_gpu) {
                 nc_mxfp4_experts_gpu_batched(
                     g.d_latent_in, dp_w1, dp_s1, dp_w2, dp_s2,
@@ -3697,6 +3773,16 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(g.d_task_tok = g.dev_alloc<int32_t>((size_t)Tmax * K, err))) return false;
         if (!(g.d_task_wt  = g.dev_alloc<float>((size_t)Tmax * K, err))) return false;
         if (!(g.d_groups   = g.dev_alloc<GpuExpertGroup>((size_t)Tmax * K, err))) return false;
+#ifdef NEMOCHONK_LINK
+        if (opts.nano && !opts.nano->low_vram && opts.vram_experts_cap_gib != 0.0) {
+            const int det_max_t = std::min(Tmax, 512);
+            g.moe_w2_tmp_cap = std::max(GpuGroupPacket::MAX_TASKS, det_max_t * K);
+            g.moe_tok_tasks_max_t = std::max(GpuCtx::SINGLE_D2H_MAX_T, det_max_t);
+            if (!(g.d_moe_w2_tmp = g.dev_alloc<float>((size_t)g.moe_w2_tmp_cap * (size_t)L, err))) return false;
+            if (!(g.d_moe_tok_tasks = g.dev_alloc<int32_t>((size_t)g.moe_tok_tasks_max_t * (size_t)K, err))) return false;
+            NC_CUDA_CHECK(cudaMallocHost(&g.h_moe_tok_tasks, (size_t)g.moe_tok_tasks_max_t * (size_t)K * sizeof(int32_t)));
+        }
+#endif
         if (impl_->is_gguf) {
             const int max_act_k = std::max({2 * H, cfg_.hidden_dim, I, cfg_.n_heads * cfg_.head_dim, cfg_.gdp_o_dim()});
             if (!(g.d_act_q8       = g.dev_alloc<uint8_t>((size_t)6 * nc_act_img_col_bytes(max_act_k), err))) return false;
@@ -4346,9 +4432,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     impl_->cpu_pool = std::make_unique<CpuMxfp4Pool>(opts.cpu_threads);
 #ifdef NEMOCHONK_LINK
     if (opts.nano) {
-        impl_->cpu_pool->exact_multi_tok();
-        if (opts.nano->low_vram || opts.vram_experts_cap_gib == 0.0)
-            impl_->cpu_pool->deterministic_tiles();
+        impl_->cpu_pool->deterministic_tiles();
     }
 #endif
     if (opts.lookup_min_match > 0) {
