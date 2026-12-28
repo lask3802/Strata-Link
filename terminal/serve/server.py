@@ -423,7 +423,7 @@ from serve import responses as responses_api  # noqa: E402
 from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
 from serve import muse_vision
 from serve import images as images_api  # noqa: E402
-from serve.stages import StageMonitor  # noqa: E402
+from serve.stages import AgentSaid, LinkWorker, StageMonitor, remote_args  # noqa: E402
 
 
 # Opt-in "reasoning_soft_landing": true.  Whatever set the budget (the config, the request, POST /settings, or the
@@ -6008,6 +6008,7 @@ class Service:
         # a load was tried (or the server started) since after_unload last succeeded: what before_load takes (a remote
         # stage's worker) may be held with no engine here - a failed load, a crashed engine
         self.after_unload_owed = False
+        self.link_worker = None
         # (opt-in) "session_on_unload": an unload (POST /unload, the Monitor's Unload, the idle unload) saves the
         # conversation to slot_save_path first, and the next load restores it (restore_after_load)
         self.session_on_unload = False
@@ -6784,6 +6785,29 @@ class Service:
                   f"not starting it again for now. The last thing it said: {why or 'nothing'}", flush=True)
             raise EngineDied(self._crash_loop_text(len(times), why))
 
+    def _active_worker(self):
+        spawn = getattr(self.engine, "spawn", None)
+        if (self.link_worker and isinstance(spawn, tuple) and len(spawn) > 1
+                and remote_args(spawn[1])[0] == self.link_worker.address):
+            return self.link_worker
+        return None
+
+    def _worker_view(self):
+        spawn = getattr(self.engine, "spawn", None)
+        if not isinstance(spawn, tuple) or len(spawn) < 2 or not remote_args(spawn[1])[0]:
+            return {}
+        worker = self._active_worker()
+        return {"link_worker": worker.state if worker else "unmanaged"}
+
+    def _stop_worker(self, worker):
+        worker.state = "stopping"
+        try:
+            worker.command("stop")
+        except AgentSaid as e:
+            worker.state = "unconfirmed"
+            raise EngineStuck(f"Main unloaded. Link worker stop unconfirmed: {e}. Retry Unload.") from e
+        worker.state = "stopped"
+
     def ensure_loaded(self):
         """Start the engine if it is not running (unloaded, or it died - issue #27), after the before_load hook and
         the free-VRAM check.  The caller holds self.fifo."""
@@ -6863,6 +6887,30 @@ class Service:
             if hook_failed and not self.before_load_ignore_failure:
                 print(f"[strata] the before_load command failed ({hook_failed}), but {free} MiB of VRAM is free: "
                       "loading", flush=True)
+        worker = self._active_worker() if getattr(self, "link_worker", None) and not self.loaded() else None
+        if not worker:
+            return Service._load_engine(self, can_fo)
+        # A failed dual reload must not claim success after a silent switch to single.
+        if worker.state == "unconfirmed":
+            self._stop_worker(worker)
+        started = False
+        try:
+            worker.check_idle()
+            worker.state = "starting"
+            started = True  # even a lost response may have started the process
+            worker.command("start")
+            self._load_engine(can_fo, managed=True)
+            if not self.loaded():
+                raise EngineDied("Link main did not reach READY")
+            worker.state = "running"
+        except Exception as e:
+            if started and not self.loaded():
+                self._stop_worker(worker)
+            if isinstance(e, AgentSaid):
+                raise GpuBusy(f"Link worker start failed: {e}") from e
+            raise
+
+    def _load_engine(self, can_fo, managed=False):
         vision_started = False
         if self._vision_down():                         # first, as at a start: a GPU encoder takes its VRAM before
             print("[strata] starting the vision encoder ...", flush=True)   # the engine sizes its cache
@@ -6887,7 +6935,7 @@ class Service:
             else:
                 self.engine.restart()
         except Exception as e:
-            if isinstance(e, EngineDied) and can_fo:
+            if isinstance(e, EngineDied) and can_fo and not managed:
                 target = (self.topology_profiles or {}).get("failover_target", "single")
                 print(f"[strata] engine restart failed in topology {self.topology_mode!r} ({e}); "
                       f"failing over in-process to {target!r}", flush=True)
@@ -7166,9 +7214,18 @@ class Service:
         if not self.fifo.acquire(blocking=False):
             return "busy"
         try:
+            worker = self._active_worker()
             if not self.engine.alive():
-                self._release_orphan_encoder()                  # POST /unload gives the card back even when the engine already died (#4352)
+                self._release_orphan_encoder()
                 self._clear_prompt_caches()
+                if worker and (idle_for is None or worker.state != "stopped"):
+                    with self.status_lock:
+                        if self.switching or self.status.get("busy") or self.status.get("queued"):
+                            return "busy"
+                    if idle_for is not None and time.time() - (self.last_request_at or self.started_at) < idle_for:
+                        return "busy"
+                    self._pending_failover_reason = None
+                    self._stop_worker(worker)
                 self._run_owed_after_unload(idle_for)
                 return "not loaded"
             with self.status_lock:
@@ -7188,6 +7245,9 @@ class Service:
             self._clear_prompt_caches()
             print(f"[strata] model unloaded{f' after {idle_for:.0f} s idle' if idle_for else ''}; "
                   "the next request loads it again", flush=True)
+            if worker:
+                self._pending_failover_reason = None
+                self._stop_worker(worker)
             self.run_after_unload()                     # (still under the fifo: no load starts meanwhile)
             return "unloaded"
         finally:
@@ -7308,7 +7368,7 @@ class Service:
         sw = self.switching
         return {"enabled": True, "this": mc["this"], "models": [dict(m) for m in mc["models"]],
                 "loaded": self.loaded(), "switching": {"to": sw["to"], "since": sw["at"]} if sw else None,
-                "after_unload": self.after_unload_result}
+                "after_unload": self.after_unload_result, **self._worker_view()}
 
     def switch_model(self, target) -> tuple[int, dict]:
         """POST /model-control {"model": ID}: run the configured switch command with ID, detached - it stops this
@@ -7478,6 +7538,8 @@ class Service:
         else:
             raise RuntimeError("engine does not support in-process topology hot-swap")
         self.topology_mode = target
+        if self._active_worker():
+            self.link_worker.state = "running" if self.loaded() else "unknown"
         self.topology_reason = reason
         self.topology_changed_at = time.time()
         self._pending_failover_reason = None
@@ -7506,6 +7568,8 @@ class Service:
         try:
             if self.switching:
                 return 409, {"error": {"message": f"a model switch to {self.switching['to']} is under way"}}
+            if reason and reason.startswith(("watchdog_yield:", "watchdog_restore:")) and not self.loaded():
+                return 409, {"error": {"message": "watchdog cannot reload an unloaded model"}}
             if self.topology_mode == target and self.loaded():
                 return 200, {"status": "unchanged", **self.topology_view()}
             try:
@@ -7748,6 +7812,7 @@ class Service:
                 # #4636: prompt tokens the prefix cache already held for the running request (RESUME): the Context gauge's Cached share
                 "reused": int(getattr(self.engine, "reused", 0) or 0) if s.get("busy") else None,
                 "tok_s_window_s": RATE_WINDOW_S if state == "generating" or writing else None}
+        live.update(self._worker_view())
         if state == "reading" and progress:
             live["prompt_read"], live["prompt_total"] = progress
         par = int(getattr(self.engine, "batch", 0) or 0)
@@ -7792,6 +7857,7 @@ class Service:
         stages = self.stages.view(self.engine, ask=True) if workers else None
         if stages is not None:
             out["stages"] = stages
+            stages.update(self._worker_view())
         return out
 
     def prometheus(self) -> str:
@@ -11016,12 +11082,12 @@ def make_handler(svc: Service):
                 except EngineStuck as e:
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
-                self._json(409 if r == "busy" else 200, {"status": r})
+                self._json(409 if r == "busy" else 200, {"status": r, **svc._worker_view()})
                 return
             if path == "/load":                              # load now, e.g. ahead of a request
                 try:
                     svc.load()
-                    self._json(200, {"status": "loaded"})
+                    self._json(200, {"status": "loaded", **svc._worker_view()})
                 except (GpuBusy, EngineStarting) as e:
                     ra = getattr(e, "retry_after", None)
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}},
@@ -11080,7 +11146,7 @@ def make_handler(svc: Service):
                         finally:
                             svc.fifo.release()
                         result = "loaded"
-                    self._json(200, {"status": result, **svc.v1_status()})
+                    self._json(200, {"status": result, **svc.v1_status(), **svc._worker_view()})
                     return
                 if path == "/v1/vram":                       # #533: give VRAM back to other programs, or take it
                     if not self._own_page("the VRAM reserve can be changed"):
@@ -13202,8 +13268,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         return 2
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     if a.offline and (hub is not None or cfg.get("before_load") or a.before_load or cfg.get("after_unload")
-                      or cfg.get("model_control")):
-        ap.error("--offline requires MCP servers, before_load / after_unload commands and model_control to be "
+                      or cfg.get("model_control") or cfg.get("link_worker") is not None):
+        ap.error("--offline requires MCP servers, before_load / after_unload commands, link_worker and model_control to be "
                  "disabled in this profile")
     if a.offline:
         # The same decision, reported through the policy module so the two cannot drift: a profile
@@ -13216,7 +13282,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if blocked:
             ap.error("--offline cannot be strict for this profile: " + "; ".join(blocked))
     lazy = False
-    startup_topology = None
+    startup_topology = link_worker = None
     topology_extra_args = []
     if a.engine == "strata":
         if not cfg:
@@ -13224,6 +13290,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         cfg = vision_policy(apply_vision_defaults(with_component_engine(qwen4_kind.amd_main_cpu_reader(cfg))))          # (#5266: Read pictures off = no --vision and no reader, whatever the args say; AMD main route: the CPU reader, qwen4_kind.amd_main_cpu_reader)
         try:
             cfg, startup_topology = apply_topology_startup_config(cfg)
+            if cfg.get("link_worker") is not None:
+                link_worker = LinkWorker(cfg["link_worker"])
+                profiles = startup_topology["profiles"].values() if startup_topology else [cfg]
+                splits = [k for addr, k in (remote_args(p.get("args")) for p in profiles)
+                          if addr == link_worker.address]
+                if not splits or (link_worker.start and any(k != link_worker.start["begin"] for k in splits)):
+                    raise ValueError("link_worker must match --remote-stage and --layer-split")
         except (TypeError, ValueError) as e:
             raise SystemExit(f"[strata] config: {e}")
         exe = engine_exe_path(cfg)                      # once: the engine check below and every start use this path
@@ -13525,6 +13598,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         print("[strata] Host check off: any name reaches this server (allowed_hosts \"*\")" if "*" in svc.allowed_hosts
               else f"[strata] also answers to the host names {', '.join(svc.allowed_hosts)} (allowed_hosts)", flush=True)
     svc.api_monitor = a.api_monitor or cfg.get("api_monitor") is True
+    svc.link_worker = link_worker
     svc.stages.agents_cfg = cfg.get("stage_agents")     # opt-in: a remote stage's node agents (serve/stages.py)
     if svc.api_monitor:
         print("[strata] API request monitor on (/api-monitor): the last 100 requests' prompts and answers are kept in "
@@ -13561,6 +13635,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         svc.after_unload = after_unload_setting(cfg.get("after_unload"))
         svc.after_unload_owed = svc.after_unload is not None   # (the worker may already run, started with this server)
         svc.model_control = model_control_setting(cfg.get("model_control"))
+        if svc.link_worker and not svc.model_control:
+            svc.model_control = model_control_setting(
+                {"this": "current", "models": [{"id": "current", "label": svc.model}]})
         svc.topology_profiles = startup_topology if startup_topology is not None else topology_profiles_setting(cfg.get("topology_profiles"))
     except (TypeError, ValueError) as e:
         raise SystemExit(f"[strata] config: {e}")

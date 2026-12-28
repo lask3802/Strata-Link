@@ -287,6 +287,11 @@ def check_services(value) -> dict:
         t = s.get("timeout_s", SERVICE_TIMEOUT_S)
         if isinstance(t, bool) or not isinstance(t, (int, float)) or not 1 <= t <= SERVICE_TIMEOUT_MAX_S:
             raise ValueError(f"services.{name}.timeout_s must be 1..{SERVICE_TIMEOUT_MAX_S:g} s")
+        if "listen_port" in s:
+            port = s["listen_port"]
+            if "status" not in one or type(port) is not int or not 1 <= port <= 65535:
+                raise ValueError(f"services.{name}.listen_port needs a status command and a port in 1..65535")
+            one["listen_port"] = port
         one["timeout_s"] = float(t)
         out[name] = one
     return out
@@ -338,6 +343,14 @@ class Services:
                 text = out.read().decode("utf-8", errors="replace")
             body = {"ok": rc == 0, "name": name, "action": action, "rc": rc,
                     "seconds": round(time.perf_counter() - t0, 2), "output": tail(text, 40)}
+            # Passive check: a probe connection would take a turn on the engine's TLS listener.
+            if action == "status" and rc == 0 and "listen_port" in s and re.fullmatch(r"[1-9][0-9]{0,9}", text.strip()):
+                port = s["listen_port"]
+                try:
+                    sockets = subprocess.check_output(["ss", "-H", "-ltnp", f"sport = :{port}"], timeout=5)
+                    body["listening"] = port if f"pid={text.strip()},".encode() in sockets else 0
+                except (OSError, subprocess.SubprocessError) as e:
+                    body.update(ok=False, error=f"cannot check listening port: {e}")
             if err:
                 body["error"] = err
             sys.stderr.write(f"stage_node: service {name} {action}: rc {rc}{f' ({err})' if err else ''}\n")
@@ -542,7 +555,8 @@ class Workers:
 
     def _stop_procs(self, ports: list[int], *, force: bool = False) -> list[int]:
         with self.lock:
-            procs = [(p, self.procs.pop(p, None)) for p in ports]
+            # A second /stop or /info must still see a worker while it is exiting, even if wait times out.
+            procs = [(p, self.procs.get(p)) for p in ports]
         stopped = []
         for p, proc in procs:   # waited for outside the lock: /info answers meanwhile
             if proc is None or proc.poll() is not None:
@@ -558,6 +572,10 @@ class Workers:
                     proc.kill()
                     proc.wait(30)
             stopped.append(p)
+        with self.lock:
+            for p, proc in procs:
+                if proc is not None and self.procs.get(p) is proc and proc.poll() is not None:
+                    self.procs.pop(p)
         self.reset_clocks()
         return stopped
 

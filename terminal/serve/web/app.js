@@ -562,6 +562,9 @@ function modelButton(live) {
   if (state === "unloaded") {
     if (imageNow) return setModelButton(tr("model.loading", "Loading…"), tr("model.imageLoading", "An image is already loading the model"), true);
     if (pageBusy()) return setModelButton(tr("model.loading", "Loading…"), tr("model.replyLoading", "A reply is already loading the model"), true);
+    if (live.link_worker === "stopping") return setModelButton("Unloading…", "Stopping the Link worker.", true);
+    if (live.link_worker === "unconfirmed") return setModelButton("Retry worker unload",
+      "Main unloaded. The Link worker may still be using GPU memory.", metricsBusy);
     return setModelButton(tr("model.load", "Load"), tr("model.loadTitle", "Load now or send a message to load automatically."), false);
   }
   if (imageNow) return setModelButton(unload, tr("model.imageBusy", "An image is generating. It finishes on its own."), true);
@@ -569,13 +572,15 @@ function modelButton(live) {
   if (metricsBusy || pageBusy()) return setModelButton(unload, tr("model.stopFirst", "Stop the reply, then unload"), true);
   return setModelButton(unload, tr("model.unloadTitle", "Free GPU memory until your next message."), false);
 }
-$("unload-btn").onclick = async () => {
+$("unload-btn").onclick = () => changeModel(tab === "about" && lastMetrics?.live?.state === "unloaded"
+  && lastMetrics.live.link_worker === "unconfirmed");
+async function changeModel(retryWorkerStop = false) {
   // The Monitor's optional model card uses the same guarded action as About.
   const sourceTab = tab;
   if (sourceTab !== "about" && !(sourceTab === "monitor" && mc?.enabled)) return;
   if (modelOp || metricsFailures || !lastMetrics) return;
   const live = (lastMetrics && lastMetrics.live) || {};
-  const loading = live.state === "unloaded";
+  const loading = live.state === "unloaded" && !retryWorkerStop;
   const busyCopy = (sample, stillLoading) => stillLoading
     ? (imageLive(sample) ? tr("model.imageLoadingDot", "An image is already loading the model.") : tr("model.replyLoadingDot", "A reply is already loading the model."))
     : (imageLive(sample) ? tr("model.imageBusy", "An image is generating. It finishes on its own.") : tr("model.stopFirstDot", "Stop the reply, then unload."));
@@ -583,7 +588,8 @@ $("unload-btn").onclick = async () => {
     toast("warn", tr("model.busy", "Model is busy"), busyCopy(live, loading));
     return;
   }
-  if (!loading && !confirm(tr("model.confirmUnload", "Unload the model to free GPU memory? Your next message will load it again."))) return;
+  if (retryWorkerStop && !confirm("Retry stopping the Link worker?")) return;
+  if (!loading && !retryWorkerStop && !confirm(tr("model.confirmUnload", "Unload the model to free GPU memory? Your next message will load it again."))) return;
   // confirm() blocks the poll. Yield so a sample that arrived during the dialog is applied. A confirmed Unload stays an unload.
   if (!loading) {
     modelOp = "unload";
@@ -593,6 +599,7 @@ $("unload-btn").onclick = async () => {
   if (!lastMetrics || metricsFailures || tab !== sourceTab) { modelOp = null; refreshMetrics(); return; }
   const now = lastMetrics.live || {};
   const loadingNow = loading;
+  if (retryWorkerStop && now.state !== "unloaded") { modelOp = null; refreshMetrics(); return; }
   if (loadingNow ? pageBusy() : turnBlocksUnload(now)) {
     modelOp = null;
     if (lastMetrics) render(lastMetrics); else modelButton(now);
@@ -622,10 +629,13 @@ $("unload-btn").onclick = async () => {
       } else {
         toast("error", failTitle, msg);
       }
-    } else if (status === "unloaded" || status === "not loaded") {
+    } else if (r.ok && (status === "unloaded" || status === "not loaded")) {
       remember("unloaded");
+      if (lastMetrics && body.link_worker) lastMetrics.live.link_worker = body.link_worker;
       toast(status === "unloaded" ? "success" : "info",
             status === "unloaded" ? tr("model.unloaded", "Model unloaded") : tr("model.alreadyUnloaded", "Already unloaded"),
+            body.link_worker === "stopped" ? "Main and Link worker stopped." :
+            body.link_worker === "unmanaged" ? "Main only. Link worker release is unconfirmed." :
             tr("model.gpuFree", "Your next message will load the model again."));
     } else if (r.status === 409 || status === "busy") {
       const sample = lastMetrics?.live || {};
@@ -642,8 +652,9 @@ $("unload-btn").onclick = async () => {
     modelOp = null;
     if (lastMetrics) render(lastMetrics); else modelButton({});
     refreshMetrics();
+    if (tab === "monitor") loadModelControl();
   }
-};
+}
 
 // ------------------------------------------------------------------ Model card (the Monitor; opt-in "model_control")
 // GET model-control says which model this server runs and which others this port can serve instead. Unload and Load of
@@ -690,15 +701,30 @@ function renderModelCard() {
   $("mc-load").textContent = other ? "Switch and load" : "Load";
   const blocked = Boolean(switching) || Boolean(modelOp) || metricsFailures > 0 || imageLive(live) || !live.state;
   $("mc-load").disabled = blocked || (other ? turnBlocksUnload(live) : !unloaded || pageBusy());
-  $("mc-unload").disabled = blocked || unloaded || turnBlocksUnload(live);
+  const link = live.link_worker ?? mc.link_worker;
+  const retry = unloaded && (link === "unconfirmed" || link === "unknown" || link === "running");
+  $("mc-unload").textContent = retry ? "Retry worker unload" : "Unload";
+  $("mc-unload").disabled = blocked || (unloaded && !retry) || turnBlocksUnload(live);
   const notes = [];
   if (switching) notes.push("This server stops and the other model loads; the page reloads when it answers (a few minutes).");
   else if (other) notes.push(`${mcLabel(mc.this)} stops and ${mcLabel(sel.value)} loads in its place on this port.`);
+  if (link && !switching) {
+    const status = {stopped: "stopped · GPU memory released", unconfirmed: "stop unconfirmed · retry Unload",
+                    unmanaged: "release unconfirmed · worker control is not configured",
+                    starting: "starting…", stopping: "stopping…", unknown: unloaded ? "release unconfirmed" : "Unload stops both nodes", running: "started"};
+    const label = modelOp ? (modelOp === "load" ? "loading…" : "unloading…") : status[link];
+    notes.push("Link worker · " + (label || "unknown"));
+  }
+  $("mc-note").classList.toggle("mc-warning", link === "unconfirmed");
   if (mc.after_unload && mc.after_unload !== "ok") notes.push(`The last unload's after_unload command failed: ${mc.after_unload}.`);
   $("mc-note").textContent = notes.join(" ");
 }
 $("mc-model").onchange = renderModelCard;
-$("mc-unload").onclick = () => { if (!$("unload-btn").disabled && ((lastMetrics && lastMetrics.live) || {}).state !== "unloaded") $("unload-btn").click(); };
+$("mc-unload").onclick = () => {
+  if ($("unload-btn").disabled || $("mc-unload").disabled) return;
+  if (lastMetrics?.live?.state === "unloaded") changeModel(true);
+  else $("unload-btn").click();
+};
 $("mc-load").onclick = async () => {
   const target = $("mc-model").value;
   if (!mc || !target || tab !== "monitor" || metricsFailures || modelOp || mcSwitch || mc.switching) return;
@@ -800,10 +826,13 @@ function renderWorkers(s) {
   const ws = s.workers || [];
   const ms = (v) => (v == null ? "–" : `${fmt(v, 1)} ms`);
   const span = (l) => (l ? `${l[0]}–${l[1]}` : "–");
-  $("wk-body").innerHTML = ws.map((w) => {
-    const [cls, text, tip] = WK_STATE[w.state] || WK_STATE.unknown;
+  $("wk-body").innerHTML = ws.map((w, i) => {
+    const stopped = i === 0 && s.link_worker === "stopped";
+    const [cls, text, tip] = stopped ? ["", "Worker stopped"] :
+      i === 0 && s.link_worker === "unconfirmed" ? ["st-badge--error", "Stop unconfirmed"] :
+      w.state === "unloaded" ? ["", "Main unloaded"] : WK_STATE[w.state] || WK_STATE.unknown;
     const live = w.state === "connected";          // a link that is not up: its last times are not shown as current
-    const g = w.gpu || {};
+    const g = stopped ? {} : w.gpu || {};
     const name = g.name || w.host || w.address;
     const where = name === w.address ? "" : [w.address, g.name && w.host ? w.host : ""].filter(Boolean).join(" · ");
     const vram = g.vram_mib ? `${gb(g.used_mib * 1048576)} / ${gb(g.vram_mib * 1048576, 0)} GB` : "–";
@@ -1077,7 +1106,10 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   } else if (live.state === "unloaded") {
     label = "Unloaded";
     delete prog.dataset.tone;
-    detail = "Send a message or choose Load in About.";
+    const link = live.link_worker ?? mc?.link_worker;
+    if (link) label = "Main unloaded";
+    detail = link === "unconfirmed" ? "Link worker may still be using GPU memory." :
+      mc?.enabled ? "Choose Load or send a message to resume." : "Send a message or choose Load in About.";
   } else if (last) {
     delete prog.dataset.tone;
     detail = `last: ${fmt(last.output_tokens)} tokens${lastDecode != null ? ` at ${fmt(lastDecode, 1)} tok/s` : ""}`;

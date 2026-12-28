@@ -368,6 +368,18 @@ class MainReadsTheConfig(unittest.TestCase):
                 pass
         return got.get("svc")
 
+    def test_link_worker_config_and_offline_guard(self):
+        worker = {"agent": "https://node:7845", "address": "node:7842", "tls_dir": "tls",
+                  "start": {"port": 7842, "begin": 16}}
+        cfg = {"link_worker": worker, "args": ["--remote-stage", "node:7842", "--layer-split", "16"]}
+        svc = self.start(cfg)
+        self.assertEqual(svc._active_worker().port, 7842)
+        self.assertTrue(svc.model_control)
+        with self.assertRaises(SystemExit):
+            self.start(cfg, ["--offline"])
+        with self.assertRaises(SystemExit):
+            self.start({**cfg, "args": []})
+
     def test_the_keys_reach_the_service(self):
         svc = self.start({"after_unload": ["x", "down"], "after_unload_timeout_s": 42,
                           "model_control": {"this": "deepseek", "models": MODELS, "switch": ["s", "to"]}})
