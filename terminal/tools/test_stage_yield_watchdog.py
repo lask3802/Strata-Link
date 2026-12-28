@@ -11,6 +11,15 @@ import stage_yield_watchdog as wd  # noqa: E402
 
 
 class StageYieldWatchdogTests(unittest.TestCase):
+    def test_unloaded_server_stays_asleep_even_with_restore_or_yield_pending(self):
+        for mode in ("dual", "single"):
+            state = wd.WatchdogState(mode=mode, pending_yield=True, idle_since=0)
+            self.assertEqual(wd.step_once(
+                state, wd.WatchdogConfig(), 1000, get_topology=lambda: (200, {"mode": mode, "loaded": False}),
+                probe_gpu=self.fail, start_worker=self.fail, stop_worker=self.fail, set_topology=self.fail), "none")
+            self.assertFalse(state.pending_yield)
+            self.assertIsNone(state.idle_since)
+
     def test_yield_on_vram_spike_and_restore_after_cooldown(self):
         cfg = wd.WatchdogConfig(baseline_vram_mib=504, vram_spike_mib=200, sm_threshold_pct=1,
                                 min_free_mib=1200, cooldown_s=60.0)

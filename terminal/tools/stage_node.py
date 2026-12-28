@@ -542,7 +542,8 @@ class Workers:
 
     def _stop_procs(self, ports: list[int], *, force: bool = False) -> list[int]:
         with self.lock:
-            procs = [(p, self.procs.pop(p, None)) for p in ports]
+            # A second /stop or /info must still see a worker while it is exiting, even if wait times out.
+            procs = [(p, self.procs.get(p)) for p in ports]
         stopped = []
         for p, proc in procs:   # waited for outside the lock: /info answers meanwhile
             if proc is None or proc.poll() is not None:
@@ -558,6 +559,10 @@ class Workers:
                     proc.kill()
                     proc.wait(30)
             stopped.append(p)
+        with self.lock:
+            for p, proc in procs:
+                if proc is not None and self.procs.get(p) is proc and proc.poll() is not None:
+                    self.procs.pop(p)
         self.reset_clocks()
         return stopped
 

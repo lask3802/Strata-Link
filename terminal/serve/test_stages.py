@@ -20,13 +20,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from serve import stages
+from serve import stages, test_model_control as control
 from serve.frontend import ChatTemplate
-from serve.server import ByteTokenizer, MockEngine, Service, serve
+from serve.server import EngineDied, ByteTokenizer, MockEngine, Service, serve
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import stage_node as sn  # noqa: E402
-from test_stage_node import OPENSSL, make_keys  # noqa: E402
+from test_stage_node import FAKE_WORKER, OPENSSL, make_keys  # noqa: E402
 
 # the key folders (setUpModule): this PC's (the main process's) and the worker PC's, which accept each other's
 # certificate, and a stranger's, which accepts the worker PC's while the worker PC does not accept it
@@ -102,7 +102,7 @@ class FakeAgent:
     """tools/stage_node.py's handler on 127.0.0.1, over TLS with the worker PC's key (`keys`), with a worker log of
     our own (`log`, None: no worker started)."""
 
-    def __init__(self, log: str | None, running: bool = True, gpus=None, keys: str = "node"):
+    def __init__(self, log: str | None, running: bool = True, gpus=None, keys: str = "node", managed=False):
         if not KEYS:
             raise unittest.SkipTest("no openssl command to make the keys")
         self.dir = tempfile.TemporaryDirectory()
@@ -111,8 +111,9 @@ class FakeAgent:
                "_client_ctx": sn.tls_context(d, False)}
         self.workers = sn.Workers(cfg)
         self.running = running
-        self.workers.running = lambda: [7841] if self.running else []
-        self.workers.reap = lambda: None
+        if not managed:
+            self.workers.running = lambda: [7841] if self.running else []
+            self.workers.reap = lambda: None
         self.set_log(log)
         self.gpus = GPU if gpus is None else gpus
         # each agent its own GPUs: the module's gpu_info answers what the request's own handler set (one thread each)
@@ -141,8 +142,133 @@ class FakeAgent:
     def close(self) -> None:
         self.httpd.shutdown()
         self.httpd.server_close()
+        self.workers.close()
         self.patch.stop()
         self.dir.cleanup()
+
+
+class LinkLifecycle(control.Base):
+    """Real HTTP server and pinned HTTPS agent, with a CPU stand-in for the GPU process."""
+
+    def setUp(self):
+        super().setUp()
+        self.svc.model_control = {"this": "dual", "models": [{"id": "dual"}]}
+        self.engine.spawn = ("strata", ["--remote-stage", "localhost:7899", "--layer-split", "16"])
+        self.cfg = {"agent": "https://127.0.0.1:1", "address": "localhost:7899", "tls_dir": main_keys() or "unused",
+                    "start": {"port": 7899, "begin": 16}}
+        self.worker = self.svc.link_worker = stages.LinkWorker(self.cfg)
+
+    def test_dual_http_cycle(self):
+        agent = FakeAgent(None, managed=True)
+        self.addCleanup(agent.close)
+        self.worker.url = agent.url
+        workers = agent.workers
+        workers.cfg.update(exe="strata", pack="p", native="n", expert_profile="e", drop_cache=False)
+        real = sn.subprocess.Popen
+
+        def launch(args, **kw):
+            if args[0] == "strata":
+                args = [sys.executable, "-I", "-c", FAKE_WORKER, *args[1:]]
+            return real(args, **kw)
+
+        with mock.patch.object(sn.subprocess, "Popen", launch), mock.patch.object(sn, "LISTEN_POLL_S", 0.04):
+            self.assertTrue(workers.start(self.worker.start)["ok"])
+            first = workers.procs[7899]
+            with self.svc.fifo:
+                self.assertEqual(self.req("/unload", {})[0], 409)
+            self.assertIsNone(first.poll())
+            self.assertEqual(self.req("/unload", {})[2], {"status": "unloaded", "link_worker": "stopped"})
+            self.assertIsNotNone(first.poll())
+            self.assertFalse(self.engine.alive())
+            self.assertFalse(workers.reqs or workers.timers)
+            self.assertEqual(self.req("/model-control")[2]["link_worker"], "stopped")
+            self.assertEqual(self.req("/v1/unload", {})[2]["link_worker"], "stopped")
+            self.assertEqual(self.req("/load", {})[2], {"status": "loaded", "link_worker": "running"})
+            second = workers.procs[7899]
+            self.assertIsNone(second.poll())
+            self.assertTrue(self.engine.alive())
+            self.assertEqual(self.req("/load", {})[0], 200)
+            self.assertIs(workers.procs[7899], second)
+            self.assertEqual(self.req("/v1/unload", {})[0], 200)
+            self.assertIsNotNone(second.poll())
+            self.assertEqual(self.req("/v1/load", {})[2]["link_worker"], "running")
+
+    def test_offline_timeout_and_unconfirmed_stop_are_retryable(self):
+        with mock.patch.object(stages, "_opener", side_effect=[ConnectionRefusedError(), TimeoutError("timed out")]):
+            for path in ("/unload", "/v1/unload"):
+                code, _, body = self.req(path, {})
+                self.assertEqual(code, 503)
+                self.assertIn("unconfirmed", body["error"]["message"])
+                self.assertFalse(self.engine.alive())
+                self.assertEqual(self.req("/model-control")[2]["link_worker"], "unconfirmed")
+        with mock.patch.object(self.worker, "call", side_effect=[
+            {"stopped": []}, {"workers": [7899], "ports": {}},
+            {"stopped": []}, {"workers": [], "ports": {"7899": {"running": False, "supervised": True}}},
+            {"stopped": []}, {"workers": [], "ports": {}},
+        ]):
+            self.assertEqual(self.req("/unload", {})[0], 503)
+            self.assertEqual(self.req("/unload", {})[0], 503)
+            self.assertEqual(self.req("/unload", {})[2]["link_worker"], "stopped")
+
+    def test_nano_service_over_https(self):
+        script = f"from pathlib import Path; pid = Path({str(self.tmp / 'pid')!r}); "
+        cfg = sn.check_services({"nano": {
+            "start": [sys.executable, "-c", script + "pid.write_text('123')"],
+            "stop": [sys.executable, "-c", script + "pid.write_text('0')"],
+            "status": [sys.executable, "-c", script + "print(pid.read_text())"]}})
+        with mock.patch.object(sn, "Services", return_value=sn.Services({"_services": cfg})):
+            agent = FakeAgent(None)
+        self.addCleanup(agent.close)
+        self.svc.link_worker = stages.LinkWorker({**self.cfg, "agent": agent.url, "start": None, "service": "nano"})
+        self.assertEqual(self.req("/unload", {})[2]["link_worker"], "stopped")
+        self.assertEqual(self.req("/load", {})[2]["link_worker"], "running")
+
+    def test_watchdog_cannot_race_unload_and_restart_main(self):
+        self.svc.topology_profiles = {"profiles": {"single": {}, "dual": {}}}
+        self.svc.topology_mode = "dual"
+        self.engine.unload()
+        for mode, reason in (("single", "watchdog_yield: busy"), ("dual", "watchdog_restore: idle")):
+            self.assertEqual(self.req("/topology", {"mode": mode, "reason": reason})[0], 409)
+        self.assertFalse(self.engine.alive())
+
+    def test_named_nano_service_needs_main_pid_confirmation(self):
+        worker = self.svc.link_worker = stages.LinkWorker({**self.cfg, "start": None, "service": "nano"})
+        with mock.patch.object(worker, "call", side_effect=lambda path, body, timeout: {
+                **body, "rc": 0, "output": [next(pids)] if body["action"] == "status" else []}) as call:
+            pids = iter(["12", "0", "25"])
+            self.assertEqual(self.req("/unload", {})[0], 503)
+            self.assertEqual(self.req("/unload", {})[2]["link_worker"], "stopped")
+            self.assertEqual(self.req("/load", {})[2]["link_worker"], "running")
+            self.assertEqual([c.args[1]["action"] for c in call.call_args_list],
+                             ["stop", "status"] * 2 + ["start", "status"])
+
+    def test_main_failure_rolls_worker_back_and_busy_gpu_blocks_load(self):
+        self.engine.unload()
+        self.svc.topology_mode = "dual"
+        self.svc.topology_profiles = {"profiles": {"single": {}, "dual": {}}, "auto_failover": True}
+        self.worker.limit = 1650
+        with mock.patch.object(self.worker, "command") as command, mock.patch.object(self.worker, "call") as call:
+            call.return_value = {"gpus": GPU, "other_vram_mib": 1800, "other_sm_pct": 0}
+            self.assertEqual(self.req("/load", {})[0], 503)
+            command.assert_not_called()
+            call.return_value["other_vram_mib"] = 0
+            with mock.patch.object(self.engine, "restart", side_effect=EngineDied("no READY")):
+                self.assertEqual(self.req("/load", {})[0], 503)
+            self.assertEqual(command.call_args_list, [mock.call("start"), mock.call("stop")])
+            self.assertEqual(self.worker.state, "stopped")
+            self.assertEqual(self.svc.topology_failovers, 0)
+            self.assertEqual(self.chat()[0], 200)
+            command.assert_called_with("start")
+
+    def test_single_and_other_workers_are_never_targeted(self):
+        with mock.patch.object(self.worker, "command") as command:
+            for args in ([], ["--remote-stage", "localhost:7800"]):
+                self.engine.spawn = ("strata", args)
+                self.assertEqual(self.req("/unload", {})[0], 200)
+                self.assertEqual(self.req("/load", {})[0], 200)
+            command.assert_not_called()
+        with self.assertRaises(ValueError):
+            stages.LinkWorker({**self.cfg, "start": {"port": None, "begin": 16}})
 
 
 class FakeProc:

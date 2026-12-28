@@ -75,7 +75,12 @@ def step_once(state: WatchdogState, cfg: WatchdogConfig, now: float, *,
     # are detected and later promoted back to dual once co-tenant is idle (Opus #3 / RF-5).
     if get_topology is not None:
         tcode, tv = get_topology()
-        if tcode == 200 and isinstance(tv, dict) and tv.get("mode"):
+        if tcode != 200 or not isinstance(tv, dict) or tv.get("loaded") is False:
+            # Neither yielding nor restoring may wake an intentionally unloaded server.
+            state.pending_yield = False
+            state.idle_since = None
+            return "none"
+        if tv.get("mode"):
             srv_mode = str(tv["mode"])
             if srv_mode != state.mode:
                 state.mode = srv_mode

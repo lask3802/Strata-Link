@@ -516,7 +516,7 @@ python3 terminal/tools/stage_node.py node.json
   (DETAILS.md, "Sharing the GPU"). A command that leaves a daemon behind (`setsid nohup`) still returns: the output is
   read from a file, not a pipe. A daemon it starts runs in the agent's service, so restarting the agent's unit ends it.
 - **Giving the worker's VRAM back while the server is idle** (opt-in, for a worker that is one of those services):
-  an unload ends only the main process, so the server's hooks stop and start the worker with
+  without `link_worker`, the server can also stop and start the worker through hooks with
   `terminal/tools/stage_service.py`:
   ```json
   "idle_unload_s": 600,
@@ -811,6 +811,62 @@ window, a split that decodes as fast as without it, and ~32K-token prompts read 
 | two main processes take one worker from each other, requests failing on both | two main PCs (or two servers) point `--remote-stage` at the same worker: a worker serves one main process, and a second one waits until the first has been silent for `STRATA_REMOTE_TAKEOVER_S` (between its requests), then takes it over; so they take turns, and every request starts by connecting again |
 | decode slower than expected on Linux | look at `decode expert cache hit rate` on every PC; keep the adaptive tier on everywhere (do not set `--adapt-every 0`) |
 | numbers that move between runs | record the other load on every PC and repeat runs: the same configuration decoded a ~30K prompt's answer at 50.2 and 44.0 tok/s twenty minutes apart |
+
+## Monitor Load and Unload for a dedicated Link worker
+
+A main process disconnecting leaves the worker listening. Enable `link_worker` in the main server's run config
+only when that server owns the worker. This grants the server's clients control over that worker through the
+existing load and unload routes. Keep the API local or require an API key. `stage_agents` alone only reads metrics.
+Never point this at a shared worker. Use one controller per worker and remove any old start/stop hooks for it.
+
+For a Qwen4 worker run by `stage_node.py`, copy the working agent's **/start request body** into `start`.
+Match `address` exactly to `--remote-stage`, and `begin` to `--layer-split`. The HTTPS port is the agent's.
+Use the main PC's pinned TLS folder. Here is an example with a session folder already configured on the node.
+
+```json
+"link_worker": {
+  "address": "192.0.2.11:7842", "agent": "https://192.0.2.11:7845", "tls_dir": "/opt/strata/stage-tls",
+  "start": {"port": 7842, "begin": 16, "cache": "auto", "prefill": 8192, "session_dir": true},
+  "max_other_vram_mib": 1650
+}
+```
+
+The optional limit checks the agent's NVIDIA `/gpu` report before starting. Other processes must be at or
+below that many MiB and report zero SM use. Only the active profile pointing to this worker sends commands.
+A single-GPU fallback never starts or stops it through Load or Unload.
+
+For a NemoChonk Link worker started separately, give its existing launch command a persistent systemd unit
+that runs the worker in the foreground. Configure the node agent's `services` with blocking commands like these.
+The agent must have permission to manage the unit. Its status command must print only MainPID (zero when stopped).
+
+```json
+"services": {
+  "nano": {
+    "start": ["systemctl", "start", "nano-worker.service"],
+    "stop": ["systemctl", "stop", "nano-worker.service"],
+    "status": ["systemctl", "show", "--property=MainPID", "--value", "nano-worker.service"],
+    "timeout_s": 210
+  }
+}
+```
+
+Then use the service name in place of the Qwen4 start body on the main PC.
+
+```json
+"link_worker": {
+  "address": "192.0.2.11:19741", "agent": "https://192.0.2.11:7845",
+  "tls_dir": "/opt/strata/stage-tls", "service": "nano"
+}
+```
+
+Keep the existing worker-first boot order for an eager server, or start the server with `--lazy`. Update the
+agent and any yield watchdog along with the server. Monitor, `POST /unload`, `POST /v1/unload` and idle unload
+stop the main first, then wait for the worker to exit. The agent cancels pending restarts on that port.
+Confirmation comes from the stop reply plus `/info`, or the named service plus MainPID. This confirms process
+exit, not the amount of free memory on a shared GPU. A missing or failed confirmation gives HTTP 503.
+Retry Unload even if main is already down. Monitor shows the last control result. Load or the next message
+starts the worker before the main engine and cleans up the worker if the main fails to start.
+Remove `link_worker` to return to external control. Without it the server cannot confirm remote release.
 
 ## In-process topology hot-swap and co-tenant GPU yield (opt-in)
 

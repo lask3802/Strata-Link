@@ -414,6 +414,18 @@ class ClocksTest(unittest.TestCase):
         for p in self.patches:
             p.stop()
 
+    def test_unconfirmed_stop_keeps_the_worker_visible_to_a_retry(self):
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        proc.wait.side_effect = subprocess.TimeoutExpired("worker", 30)
+        self.w.procs[7841] = proc
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.w.stop(7841)
+        self.assertEqual(self.w.running(), [7841])
+        proc.wait.side_effect = lambda timeout: setattr(proc.poll, "return_value", 0)
+        self.assertEqual(self.w.stop(7841), [7841])
+        self.assertFalse(self.w.running())
+
     def test_lock_then_reset_when_none_runs(self):
         a, b = FakeProc(), FakeProc()
         self.w.procs.update({7841: a, 7842: b})

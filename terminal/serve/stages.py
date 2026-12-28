@@ -425,6 +425,90 @@ def agent_url(url: str) -> str:
     return "https://" + rest if sep and scheme.lower() in ("http", "https") else url
 
 
+class LinkWorker:
+    """One dedicated worker, explicitly assigned to this main. Calls run under the server's engine FIFO."""
+
+    def __init__(self, cfg):
+        if not isinstance(cfg, dict):
+            raise ValueError("link_worker must be an object")
+        self.address = cfg.get("address")
+        self.url = cfg.get("agent")
+        self.keys = cfg.get("tls_dir")
+        if not all(isinstance(x, str) and x for x in (self.address, self.url, self.keys)):
+            raise ValueError("link_worker needs address, agent and tls_dir")
+        u = urlsplit(self.url)
+        self.port = port_of(self.address)
+        if (not self.port or not 1 <= self.port <= 65535 or u.scheme != "https" or not u.hostname
+                or not u.port or u.username is not None or u.path or u.query or u.fragment):
+            raise ValueError("link_worker needs HOST:PORT and an https://HOST:PORT agent")
+        self.service = cfg.get("service")
+        self.start = cfg.get("start")
+        if self.service is not None:
+            if not isinstance(self.service, str) or not self.service or self.start is not None:
+                raise ValueError("link_worker needs either a named service or a start object")
+        elif (not isinstance(self.start, dict) or type(self.start.get("port")) is not int
+              or self.start["port"] != self.port or type(self.start.get("begin")) is not int):
+            raise ValueError("link_worker.start needs begin and the worker's exact port")
+        self.limit = cfg.get("max_other_vram_mib")
+        if self.limit is not None and (type(self.limit) is not int or self.limit < 0):
+            raise ValueError("link_worker.max_other_vram_mib must be a non-negative integer")
+        self.state = "unknown"
+
+    def call(self, path, body=None, timeout=15):
+        req = urllib.request.Request(self.url + path, data=json.dumps(body).encode() if body is not None else None,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with _opener(self.keys).open(req, timeout=timeout) as r:
+                reply = json.load(r)
+        except (OSError, ValueError, http.client.HTTPException, AgentSaid) as e:
+            raise AgentSaid(f"{path}: agent unavailable or invalid response ({e})") from None
+        if not isinstance(reply, dict) or reply.get("ok") is not True:
+            raise AgentSaid(f"{path}: agent did not confirm success")
+        return reply
+
+    def command(self, action):
+        if self.service:
+            def run(verb):
+                reply = self.call("/service", {"name": self.service, "action": verb}, timeout=240)
+                if reply.get("name") != self.service or reply.get("action") != verb or reply.get("rc") != 0:
+                    raise AgentSaid(f"service {verb} failed")
+                return reply.get("output")
+            run(action)
+            # node.json status prints systemd's MainPID. Do not trust a stop that only queued the job.
+            lines = run("status")
+            if (not isinstance(lines, list) or len(lines) != 1 or not re.fullmatch(r"[0-9]{1,10}", str(lines[0]))
+                    or (int(lines[0]) > 0) != (action == "start")):
+                raise AgentSaid(f"service {action} not confirmed by MainPID")
+            return
+        if action == "stop":
+            stopped = self.call("/stop", {"port": self.port}, timeout=225).get("stopped")
+            if stopped not in ([], [self.port]):
+                raise AgentSaid("invalid stop acknowledgement")
+        else:
+            if self.call("/start", self.start, timeout=600).get("port") != self.port:
+                raise AgentSaid("wrong worker started")
+        info = self.call("/info")
+        workers, ports = info.get("workers"), info.get("ports")
+        if not isinstance(workers, list) or any(type(p) is not int for p in workers) or not isinstance(ports, dict):
+            raise AgentSaid("missing worker status")
+        entry = ports.get(str(self.port), {})
+        if not isinstance(entry, dict) or (str(self.port) in ports and (
+                type(entry.get("running")) is not bool or type(entry.get("supervised")) is not bool)):
+            raise AgentSaid("invalid worker status")
+        if action == "stop":
+            if self.port in workers or entry.get("running") or entry.get("supervised") or entry.get("next_restart_at") is not None:
+                raise AgentSaid("worker still running or scheduled to restart")
+        elif self.port not in workers or entry.get("running") is not True:
+            raise AgentSaid("worker not running")
+
+    def check_idle(self):
+        if self.limit is not None:
+            gpu = self.call("/gpu")
+            if not gpu.get("gpus") or gpu.get("other_sm_pct") != 0 or not (
+                    type(gpu.get("other_vram_mib")) is int and 0 <= gpu["other_vram_mib"] <= self.limit):
+                raise AgentSaid("worker GPU busy or usage unknown")
+
+
 class Agent:
     """One node agent: its last /info and the facts of one worker's log, refreshed on a thread."""
 

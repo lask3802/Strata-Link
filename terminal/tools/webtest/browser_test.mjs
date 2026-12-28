@@ -229,6 +229,26 @@ for (const scenario of ["metrics first", "target after grace period", "external 
 }
 
 
+test("Monitor model card: retry an unconfirmed worker stop without loading main", async ({ browser, mock }) => {
+  mock.state.loaded = false;
+  mock.state.calls.length = 0;
+  mock.state.modelControl = { enabled: true, this: "dual", models: [{ id: "dual", label: "Dual" }], link_worker: "unconfirmed" };
+  const page = await openPage(browser, mock, { hash: "#monitor" });
+  try {
+    await page.waitForSelector("#mc-unload:not(:disabled)", { visible: true, timeout: 8000 });
+    assert.match(await page.$eval("#mc-note", el => el.textContent), /unconfirmed/);
+    mock.state.modelControl.link_worker = "stopped";
+    await page.click("#mc-unload");
+    await page.waitForFunction(() => document.querySelector("#mc-note").textContent.includes("released"));
+    assert.equal(posts(mock, "/unload"), 1);
+    assert.equal(posts(mock, "/load"), 0);
+    assert.equal(await page.$eval("#mc-unload", el => el.disabled), true);
+  } finally {
+    delete mock.state.modelControl;
+    await page.close();
+  }
+});
+
 test("Monitor model card: unload and reload on the Monitor tab", async ({ browser, mock }) => {
   mock.state.loaded = true;
   mock.state.calls.length = 0;
@@ -249,12 +269,12 @@ test("Monitor model card: unload and reload on the Monitor tab", async ({ browse
   }
 });
 
-test("load/unload: the header button unloads after a confirmation and loads again", async ({ browser, mock }) => {
+test("load/unload: the About button unloads after a confirmation and loads again", async ({ browser, mock }) => {
   mock.state.loaded = true; mock.state.calls.length = 0;
-  const page = await openPage(browser, mock);
+  const page = await openPage(browser, mock, { hash: "#about" });
   await waitBtn(page, "Unload");
   await page.click("#unload-btn");
-  assert.match(page.lastDialog, /Unload the model and free the GPU/);
+  assert.match(page.lastDialog, /Unload the model to free GPU memory/);
   await waitBtn(page, "Load");
   assert.equal(posts(mock, "/unload"), 1);
   assert.equal(await page.$eval("#pill-text", (e) => e.textContent), "Unloaded");
@@ -269,7 +289,7 @@ test("load/unload: the header button unloads after a confirmation and loads agai
 
 test("load/unload: declining the question changes nothing", async ({ browser, mock }) => {
   mock.state.loaded = true; mock.state.calls.length = 0;
-  const page = await openPage(browser, mock, { dialogs: "dismiss" });
+  const page = await openPage(browser, mock, { hash: "#about", dialogs: "dismiss" });
   await waitBtn(page, "Unload");
   await page.click("#unload-btn");
   await sleep(500);
@@ -285,7 +305,7 @@ test("load/unload: not while an answer is being written", async ({ browser, mock
   await say(page, "#hold please");
   await page.waitForFunction(() => busy !== null);
   assert.equal(await page.$eval("#unload-btn", (b) => b.disabled), true);
-  assert.match(await page.$eval("#unload-btn", (b) => b.title), /Stop the reply/);
+  assert.match(await page.$eval("#model-hint", (b) => b.textContent), /Stop the reply/);
   await page.click("#stop-btn");
   await idle(page);
   await page.waitForFunction(() => !document.getElementById("unload-btn").disabled, { timeout: 8000 });
@@ -302,16 +322,16 @@ test("load/unload: an unloaded model is loaded by a message and the button follo
   await page.close();
 });
 
-test("load/unload: the header fits a phone", async ({ browser, mock }) => {
+test("load/unload: the About controls fit a phone", async ({ browser, mock }) => {
   mock.state.loaded = true;
   for (const width of [320, 360, 390, 640]) {
-    const page = await openPage(browser, mock, { width, height: 700 });
+    const page = await openPage(browser, mock, { hash: "#about", width, height: 700 });
     await waitBtn(page, "Unload");
     const r = await page.evaluate(() => {
       const box = (id) => { const b = document.getElementById(id).getBoundingClientRect(); return [b.left, b.right]; };
-      return { unload: box("unload-btn"), theme: box("theme-btn"), scroll: document.documentElement.scrollWidth, width: innerWidth };
+      return { unload: box("unload-btn"), theme: box("appearance"), scroll: document.documentElement.scrollWidth, width: innerWidth };
     });
-    for (const [l, rt] of [r.unload, r.theme]) assert.ok(l >= 0 && rt <= r.width, `${width}px: ${JSON.stringify(r)}`);
+    for (const [l, rt] of [r.unload, r.theme]) assert.ok(l >= 0 && rt > l && rt <= r.width, `${width}px: ${JSON.stringify(r)}`);
     assert.ok(r.scroll <= r.width, `${width}px: the page scrolls sideways: ${JSON.stringify(r)}`);
     await page.close();
   }
