@@ -3192,6 +3192,73 @@ static void test_cpu_ffn_and_shared_kv_pool(const TempDir& tmp) {
                            "accumulate_y=true did not preserve FP32 pre-norm join sum");
             }
         }
+
+        // Verify NVFP4 per-tensor scale factors (gate/up/down) on CPU FFN slice (overwrite & accumulate_y)
+        {
+            const auto wg = make_valid_quant_bytes(40, H, FF, rng);
+            const auto wu = make_valid_quant_bytes(40, H, FF, rng);
+            const auto wd = make_valid_quant_bytes(40, FF, H, rng);
+            constexpr float kGs = 0.03125f, kUs = 0.0625f, kDs = 0.125f;
+
+            const auto wg_f = cpu_dequant_mat_all(40, wg, FF, H);
+            const auto wu_f = cpu_dequant_mat_all(40, wu, FF, H);
+            const auto wd_f = cpu_dequant_mat_all(40, wd, H, FF);
+            std::vector<double> act_oracle(T * FF, 0.0);
+            for (int t = 0; t < T; ++t) {
+                for (int j = 0; j < FF; ++j) {
+                    double rg = 0.0, ru = 0.0;
+                    for (int k = 0; k < H; ++k) {
+                        const double xv = h_x[t * H + k];
+                        rg += wg_f[j * H + k] * xv;
+                        ru += wu_f[j * H + k] * xv;
+                    }
+                    const double sg = rg * static_cast<double>(kGs);
+                    const double su = ru * static_cast<double>(kUs);
+                    act_oracle[t * FF + j] = (sg / (1.0 + std::exp(-sg))) * su;
+                }
+            }
+            std::vector<double> y_oracle(T * H, 0.0);
+            for (int t = 0; t < T; ++t) {
+                for (int n = 0; n < H; ++n) {
+                    double ref = 0.0;
+                    for (int j = 0; j < FF; ++j) ref += wd_f[n * FF + j] * act_oracle[t * FF + j];
+                    y_oracle[t * H + n] = ref * static_cast<double>(kDs);
+                }
+            }
+
+            for (CpuSimdLevel lv : levels) {
+                std::vector<float> act_s(T * FF), y_s(T * H), y_acc(T * H, 0.75f);
+                CpuFfnSliceParams ps{};
+                ps.x_f32 = h_x.data(); ps.T = T; ps.n_embd = H; ps.c_groups = C; ps.group_dim = GD;
+                ps.gate = {wg.data(), 40, H, FF, cpu_ffn_row_bytes(40, H), kGs};
+                ps.up   = {wu.data(), 40, H, FF, cpu_ffn_row_bytes(40, H), kUs};
+                ps.down = {wd.data(), 40, FF, H, cpu_ffn_row_bytes(40, FF), kDs};
+                ps.act_mid = act_s.data();
+                ps.y_cpu = y_s.data();
+                ps.simd_override = lv;
+                cpu_ffn_slice_worker(ps, 0, 1);
+                check_all_finite(y_s, "cpu_ffn NVFP4 scaled output");
+
+                double se = 0.0, sr = 0.0;
+                for (size_t i = 0; i < y_s.size(); ++i) {
+                    const double err = y_s[i] - y_oracle[i];
+                    se += err * err;
+                    sr += y_oracle[i] * y_oracle[i];
+                }
+                const double rel = (sr > 0.0) ? std::sqrt(se / sr) : std::sqrt(se);
+                CHECK_TRUE(rel <= 0.12,
+                           std::string("cpu_ffn NVFP4 scaled ") + cpu_ffn_simd_name(lv) +
+                               " vs FP64 oracle rel=" + std::to_string(rel));
+
+                ps.y_cpu = y_acc.data();
+                ps.accumulate_y = true;
+                cpu_ffn_slice_worker(ps, 0, 1);
+                for (size_t i = 0; i < y_s.size(); ++i) {
+                    CHECK_TRUE(std::fabs(y_acc[i] - (0.75f + y_s[i])) < 1e-4f,
+                               "cpu_ffn NVFP4 scaled accumulate_y mismatch");
+                }
+            }
+        }
     }
 
     // Part B: SharedKvPageCore CoW / eviction / deferred-release / OOM recovery invariants

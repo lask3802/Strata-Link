@@ -1889,10 +1889,9 @@ struct GlimmerEngine::Impl {
                 preq.sm_count = prop.multiProcessorCount;
                 preq.is_uma = (prop.integrated != 0);
             }
-            const uint64_t res_b = glimmer_vram_safety_reserve(static_cast<uint64_t>(total_b), prop.integrated != 0);
             uint64_t eff_total = std::min<uint64_t>(
                 static_cast<uint64_t>(total_b),
-                static_cast<uint64_t>(free_b) + res_b);
+                static_cast<uint64_t>(free_b));
             if (vram_cap_override_bytes > 0) {
                 eff_total = std::min<uint64_t>(eff_total, vram_cap_override_bytes);
             }
@@ -4035,6 +4034,7 @@ struct GlimmerEngine::Impl {
                 if (T <= 16 && w.kv_part_o != nullptr && tc16_bm_mode == 0 && w.sm_count >= 128 &&
                     tc16::launch_tc16_wide_splitk(qt, mat.d_ptr, w.q8_1, y_f32, w.kv_part_o, w.kv_part_o_floats,
                                                   K, N, T, w.sm_count, w.stream)) {
+                    maybe_apply_nvfp4_scale(w, mat, y_f32, T);
                     return;
                 }
                 const int eff_bm = (tc16_bm_mode != 0)
@@ -4165,7 +4165,9 @@ struct GlimmerEngine::Impl {
         if (use_sm86_fast_prefill && w.sm_major == 8 && w.sm_minor == 6 &&
             T >= 16 && T <= 16384 && (K & 7) == 0 && (N & 3) == 0 && w.lt_ws != nullptr) {
             const bool want_i8 = flags.sm86_int8_prefill && (K <= 8192);
-            const bool want_f16 = !want_i8;
+            // Unscaled NVFP4 (qtype=40 with per-tensor scale != 1) reaches ~2688 per weight and overflows
+            // CUBLAS_COMPUTE_16F (max 65504) before post-GEMM rescaling; fall through to 4b BF16/FP32-accum.
+            const bool want_f16 = !want_i8 && !(qt == 40 && nvfp4_s != 1.0f);
             if (want_i8) {
                 auto* x_i8 = reinterpret_cast<int8_t*>(w.x_f16);
                 auto* s_x  = reinterpret_cast<float*>(w.lt_ws);
@@ -5011,9 +5013,9 @@ struct GlimmerEngine::Impl {
         p.n_embd = H;
         p.c_groups = hf.n_cpu_groups;
         p.group_dim = HostFfnLayer::kGroupSize;
-        p.gate = {hf.gate.data(), hf.gate_qtype, H, hf.cpu_ff, hf.gate_row_stride};
-        p.up   = {hf.up.data(),   hf.up_qtype,   H, hf.cpu_ff, hf.up_row_stride};
-        p.down = {hf.down.data(), hf.down_qtype, hf.cpu_ff, H, hf.down_row_stride};
+        p.gate = {hf.gate.data(), hf.gate_qtype, H, hf.cpu_ff, hf.gate_row_stride, hf.gate_scale};
+        p.up   = {hf.up.data(),   hf.up_qtype,   H, hf.cpu_ff, hf.up_row_stride,   hf.up_scale};
+        p.down = {hf.down.data(), hf.down_qtype, hf.cpu_ff, H, hf.down_row_stride, hf.down_scale};
         p.act_mid = w.cpu_ffn_act_mid.data();
         p.y_cpu   = w.h_ffn_y[slot].get();
         p.accumulate_y = false;

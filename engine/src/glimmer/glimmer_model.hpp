@@ -113,6 +113,9 @@ struct HostFfnLayer {
     size_t gate_row_stride = 0; // bytes per intermediate channel in gate (n_embd cols)
     size_t up_row_stride = 0;   // bytes per intermediate channel in up (n_embd cols)
     size_t down_row_stride = 0; // bytes per output row in down (cpu_ff cols)
+    float gate_scale = 1.0f;    // optional per-tensor FP32 scale for qtype == 40 (NVFP4)
+    float up_scale = 1.0f;
+    float down_scale = 1.0f;
     std::vector<uint8_t> gate;  // [cpu_ff, n_embd] packed
     std::vector<uint8_t> up;    // [cpu_ff, n_embd] packed
     std::vector<uint8_t> down;  // [n_embd, cpu_ff] packed
@@ -502,6 +505,9 @@ public:
         hf.gate_row_stride = g_row;
         hf.up_row_stride = u_row;
         hf.down_row_stride = d_cpu_row;
+        hf.gate_scale = (g_ti->qtype == 40) ? probe_nvfp4_scale(gm, g_name) : 1.0f;
+        hf.up_scale   = (u_ti->qtype == 40) ? probe_nvfp4_scale(gm, u_name) : 1.0f;
+        hf.down_scale = (d_ti->qtype == 40) ? probe_nvfp4_scale(gm, d_name) : 1.0f;
 
         // Read CPU slices directly into host_ffn buffers.
         hf.gate.resize(static_cast<size_t>(cpu_ff) * g_row);
