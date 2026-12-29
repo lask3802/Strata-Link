@@ -3,6 +3,11 @@
 #include "glimmer_engine.hpp"
 #include "glimmer_gguf.hpp"
 #include "glimmer_protocol.hpp"
+#ifdef STRATA_GLIMMER_LINK
+#include "glimmer_link.hpp"
+#include <atomic>
+#include <csignal>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -1523,8 +1528,15 @@ void print_usage() {
               << "  strata-glimmer --version\n"
               << "  strata-glimmer --info MODEL.gguf [--kv]\n"
               << "  strata-glimmer --export-tokenizer MODEL.gguf DIR\n"
+#ifdef STRATA_GLIMMER_LINK
+              << "  strata-glimmer --stage-keygen DIR [NAME]\n"
+#endif
               << "  strata-glimmer --model MODEL.gguf [--draft DRAFT.gguf] [--mmproj PATH]\n"
               << "                 [--gpus 1|2] [--capacity|--ctx N] [--split-layer N]\n"
+#ifdef STRATA_GLIMMER_LINK
+              << "                 [--remote-stage HOST:PORT --layer-split K]\n"
+              << "                 [--stage-worker PORT --stage-begin K [--stage-bind IP]]\n"
+#endif
               << "                 [--kv auto|fp16|q8_0|q5_0|q4_0|q4_1|nvfp4]\n"
               << "                 [--kv-swa auto|fp16|q8_0] [--elastic 0|1] [--kv-init N]\n"
               << "                 [--parallel|--batch N] [--prefill-chunk N]\n"
@@ -1564,12 +1576,63 @@ int main(int argc, char** argv) {
         std::string ids_arg;
         SampleOptions cli_opts;
         std::vector<std::string> unknown_args;
+#ifdef STRATA_GLIMMER_LINK
+        bool stage_bind_given = false;
+#endif
 
         for (int i = 1; i < argc; ++i) {
             const std::string a = argv[i];
             if (a == "--version") {
                 std::printf("strata-glimmer %s (muse-glimmer)\n", kStrataGlimmerVersion);
                 return 0;
+#ifdef STRATA_GLIMMER_LINK
+            } else if (a == "--stage-keygen") {
+                if (i + 1 >= argc || i + 3 < argc) {
+                    std::cerr << "Usage: strata-glimmer --stage-keygen DIR [NAME]\n";
+                    return 2;
+                }
+                const std::string dir = argv[i + 1];
+                const std::string name = (i + 2 < argc) ? argv[i + 2] : strata::net::stage_host_name();
+                std::string fp, err;
+                if (!strata::net::stage_keygen(dir, name, fp, err)) {
+                    std::cerr << err << "\n";
+                    return 1;
+                }
+                std::puts(fp.c_str());
+                return 0;
+            } else if (a == "--remote-stage" || a == "--stage-worker" || a == "--stage-bind" ||
+                       a == "--layer-split" || a == "--stage-begin") {
+                if (i + 1 >= argc) {
+                    std::cerr << a << " requires a value\n";
+                    return 2;
+                }
+                const std::string v = argv[++i];
+                if (!opts.link) opts.link = std::make_shared<GlimmerLink>();
+                auto& lk = *opts.link;
+                if (a == "--remote-stage") {
+                    const auto sep = v.rfind(':');
+                    const std::string svc = (sep == std::string::npos) ? std::string{} : v.substr(sep + 1);
+                    int p = 0;
+                    if (sep == std::string::npos || sep == 0 || svc.empty() ||
+                        !parse_strict_int(svc, p) || p < 1 || p > 65535) {
+                        std::cerr << "Expected --remote-stage HOST:PORT (1..65535)\n";
+                        return 2;
+                    }
+                    lk.remote = v;
+                } else if (a == "--stage-bind") {
+                    stage_bind_given = true;
+                    lk.bind = v;
+                } else {
+                    int n = 0;
+                    if (!parse_strict_int(v, n) || n <= 0) {
+                        std::cerr << "Invalid " << a << " value: " << v << "\n";
+                        return 2;
+                    }
+                    if (a == "--layer-split") lk.split = n;
+                    else if (a == "--stage-begin") lk.begin = n;
+                    else lk.port = n;
+                }
+#endif
             } else if (a == "--info" && i + 1 < argc) {
                 info_mode = true;
                 info_path = argv[++i];
@@ -1740,6 +1803,12 @@ int main(int argc, char** argv) {
             print_usage();
             return 2;
         }
+#ifdef STRATA_GLIMMER_LINK
+        if (stage_bind_given && (!opts.link || !opts.link->worker())) {
+            std::cerr << "--stage-bind requires --stage-worker\n";
+            return 2;
+        }
+#endif
         if (bench_batch > 0 && opts.parallel_slots < bench_batch) {
             opts.parallel_slots = bench_batch;
         }
@@ -1758,6 +1827,16 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "rank %d device bytes %zu (%.2f GiB)\n",
                          d, engine.device_bytes(d), engine.device_bytes(d) / (1024.0 * 1024.0 * 1024.0));
         }
+
+#ifdef STRATA_GLIMMER_LINK
+        if (opts.link && opts.link->worker()) {
+            static std::atomic<bool> g_stop{false};
+            auto on_sig = [](int) { g_stop.store(true); };
+            std::signal(SIGINT, on_sig);
+            std::signal(SIGTERM, on_sig);
+            return opts.link->serve(engine, &g_stop);
+        }
+#endif
 
         if (!jobs_path.empty()) {
             return run_jobs_mode(engine, jobs_path, jobs_out_dir);

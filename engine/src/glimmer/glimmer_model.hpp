@@ -152,6 +152,10 @@ struct GlimmerLoadOptions {
     int cpu_ffn_groups[52] = {};    // per-layer FFN intermediate groups (x256) kept on CPU before upload
     bool pack_q4k_sm70 = true;      // GLIMMER_PACK_Q4K (read in GlimmerEngine::Impl init list)
     bool tiles70_sm70 = true;       // GLIMMER_TILES70 (read in GlimmerEngine::Impl init list)
+    int layer_begin = 0;            // First layer loaded by this process (0 for full/main)
+    int layer_end = 0;              // Exclusive end layer loaded (0 = cfg.n_layers)
+    bool load_embed = true;         // False for remote stage worker (no host embedding table)
+    bool load_head = true;          // False for remote stage worker (no output_norm / output_weight)
 };
 
 struct CudaError : std::runtime_error {
@@ -212,6 +216,10 @@ public:
 
     int num_gpus = 1;
     int split_layer = 52; // layers [0..split_layer) on GPU 0, [split_layer..n_layers) on GPU 1
+    int layer_begin = 0;
+    int layer_end = 52;
+    bool has_embed = true;
+    bool has_head = true;
     size_t vram_bytes[2] = {0, 0};
 
     ~GlimmerModelData() { free_all(); }
@@ -735,8 +743,11 @@ public:
             for (int i = 0; i < cfg.n_layers; ++i) cfg.sw_pattern[i] = (i % 4 != 3) ? 1 : 0;
         }
 
-        // Load token_embd into host RAM (saves ~740 MiB VRAM on 16 GiB GPUs)
-        {
+        has_embed = opts.load_embed;
+        has_head = opts.load_head;
+
+        // Load token_embd into host RAM (saves ~740 MiB VRAM on 16 GiB GPUs; skipped on remote stage worker)
+        if (opts.load_embed) {
             const GgufTensorInfo* ti = nullptr;
             read_gguf_tensor_bytes(gm, "token_embd.weight", tok_embd.data, &ti);
             if (ti->dims.size() < 2) {
@@ -767,6 +778,20 @@ public:
             convert_to_f32(static_cast<uint32_t>(tok_embd.qtype), tok_embd.data.data(),
                            probe_row.data(), tok_embd.n_embd);
             cfg.vocab_size = tok_embd.vocab_size;
+        } else {
+            if (const auto* ti = gm.find_tensor("token_embd.weight"); ti && ti->dims.size() >= 2 &&
+                ti->dims[1] > 0 && ti->dims[1] <= static_cast<uint64_t>(INT32_MAX)) {
+                cfg.vocab_size = static_cast<int>(ti->dims[1]);
+            } else {
+                cfg.vocab_size = gm.get_i32("muse-glimmer.vocab_size", cfg.vocab_size);
+            }
+        }
+
+        layer_begin = std::clamp(opts.layer_begin, 0, cfg.n_layers);
+        layer_end = (opts.layer_end > 0) ? std::clamp(opts.layer_end, layer_begin, cfg.n_layers) : cfg.n_layers;
+        if (layer_begin >= layer_end) {
+            throw std::runtime_error("Invalid layer range [" + std::to_string(layer_begin) + ", " +
+                                     std::to_string(layer_end) + ")");
         }
 
         if (num_gpus == 1) {
@@ -789,10 +814,13 @@ public:
         const int tail_dev = (num_gpus == 1) ? 0 : 1;
 
         layers.resize(static_cast<size_t>(cfg.n_layers));
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            layers[l].device = -1;
+        }
         const int q_dim = cfg.n_head * cfg.head_dim;
         const int kv_dim = cfg.n_kv * cfg.head_dim;
         const size_t max_pack_elems = static_cast<size_t>(cfg.n_ff) * static_cast<size_t>(cfg.n_embd);
-        for (int l = 0; l < cfg.n_layers; ++l) {
+        for (int l = layer_begin; l < layer_end; ++l) {
             const int dev = (l < split_layer) ? 0 : 1;
             auto& lw = layers[l];
             lw.device = dev;
@@ -815,12 +843,15 @@ public:
             load_ffn_sliced(gm, l, dev, cfg.n_embd, cfg.n_ff, cpu_grp, lw);
         }
 
-        output_norm = load_vec(gm, "output_norm.weight", tail_dev);
-        const char* out_name = gm.find_tensor("output.weight") ? "output.weight" : "token_embd.weight";
-        output_weight = load_mat(gm, out_name, tail_dev, cfg.n_embd, cfg.vocab_size, true, max_pack_elems,
-                                 opts.pack_q4k_sm70, opts.tiles70_sm70);
+        if (opts.load_head) {
+            output_norm = load_vec(gm, "output_norm.weight", tail_dev);
+            const char* out_name = gm.find_tensor("output.weight") ? "output.weight" : "token_embd.weight";
+            output_weight = load_mat(gm, out_name, tail_dev, cfg.n_embd, cfg.vocab_size, true, max_pack_elems,
+                                     opts.pack_q4k_sm70, opts.tiles70_sm70);
+        }
 
         if (!draft_gguf.empty()) {
+            const char* out_name = gm.find_tensor("output.weight") ? "output.weight" : "token_embd.weight";
             const int chosen_draft_dev = pick_draft_device(draft_gguf, gm, tail_dev, opts.host_selector);
             if (chosen_draft_dev != tail_dev) {
                 output_weight_draft = load_mat(gm, out_name, chosen_draft_dev, cfg.n_embd, cfg.vocab_size,

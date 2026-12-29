@@ -235,6 +235,7 @@ if(APPLE)
 endif()
 
 option(STRATA_GLIMMER_AVX2 "Enable AVX2/FMA compile flag for glimmer_vision.cpp on MSVC x86-64" OFF)
+option(GLIMMER_LINK "Enable Muse-Glimmer Strata-Link (Linux CUDA, TLS 1.3)" OFF)
 
 set(_glimmer_cpu_ffn_srcs
   glimmer_cpu_ffn_base.cpp
@@ -436,11 +437,26 @@ if(UNIX AND NOT APPLE)
   list(APPEND _glimmer_libs ${CMAKE_DL_LIBS})
 endif()
 
+set(_glimmer_link_srcs)
+if(GLIMMER_LINK)
+  if(STRATA_ENABLE_HIP OR STRATA_ENABLE_SYCL OR APPLE OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "GLIMMER_LINK requires Linux CUDA")
+  endif()
+  find_package(OpenSSL 1.1.1 REQUIRED)
+  list(APPEND _glimmer_link_srcs
+    glimmer_link.cpp
+    ${_glimmer_engine_root}/src/net/stage_link.cpp
+    ${_glimmer_engine_root}/src/net/stage_tls.cpp
+  )
+  list(APPEND _glimmer_libs OpenSSL::SSL OpenSSL::Crypto)
+endif()
+
 add_executable(strata-glimmer
   glimmer_main.cpp
   glimmer_vision.cpp
   ${_glimmer_gpu_srcs}
   ${_glimmer_cpu_ffn_srcs}
+  ${_glimmer_link_srcs}
 )
 if(COMMAND strata_utf8_manifest)
   strata_utf8_manifest(strata-glimmer)
@@ -458,6 +474,9 @@ if(_glimmer_standalone)
 endif()
 target_include_directories(strata-glimmer PRIVATE ${_glimmer_includes})
 target_compile_definitions(strata-glimmer PRIVATE GLIMMER_VERSION="${GLIMMER_VERSION}")
+if(GLIMMER_LINK)
+  target_compile_definitions(strata-glimmer PRIVATE STRATA_GLIMMER_LINK=1 STRATA_HAVE_OPENSSL=1)
+endif()
 if(STRATA_ENABLE_HIP)
   target_compile_definitions(strata-glimmer PRIVATE
     STRATA_GLIMMER_HIP=1
