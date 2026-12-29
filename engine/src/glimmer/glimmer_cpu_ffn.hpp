@@ -100,6 +100,7 @@ struct CpuMatrixView {
     int n_in = 0;
     int n_out = 0;
     size_t row_bytes = 0;
+    float scale = 1.0f; // optional per-tensor FP32 scale (e.g. NVFP4 qtype == 40)
 };
 
 // Callback barrier invoked between (gate/up + SiLU) and down phases in multi-worker calls.

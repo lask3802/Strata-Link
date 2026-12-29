@@ -10,6 +10,10 @@
 
 namespace strata::glimmer {
 
+#ifdef STRATA_GLIMMER_LINK
+struct GlimmerLink;
+#endif
+
 struct SampleOptions {
     float temperature = 0.0f;
     int top_k = 0;
@@ -87,6 +91,9 @@ struct GlimmerEngineOptions {
     int image_cache_disk_mib = 2048;
     int image_cache_disk_days = 30;
     std::string kv_spill_dir;               // Optional NVMe directory for Tier-2 KV spill / persistent snapshots
+#ifdef STRATA_GLIMMER_LINK
+    std::shared_ptr<GlimmerLink> link;      // Optional Linux CUDA mTLS 1.3 remote-stage layer split
+#endif
 };
 
 struct BatchSlotStep {
@@ -156,6 +163,12 @@ public:
 
     // Invalidate cached prompt prefix.
     void invalidate_cache();
+
+#ifdef STRATA_GLIMMER_LINK
+    // Remote-stage worker forward pass over owned layers [layer_begin, n_layers).
+    bool forward_worker_stage(const float* in_rows, float* out_rows, int T, int pos0, int skip, std::string& err);
+    void reset_worker_state();
+#endif
 
 #if !defined(STRATA_GLIMMER_SYCL)
     // Match longest cached prefix against expanded text/multimodal token IDs.
