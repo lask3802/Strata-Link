@@ -1895,7 +1895,10 @@ struct GlimmerEngine::Impl {
             if (vram_cap_override_bytes > 0) {
                 eff_total = std::min<uint64_t>(eff_total, vram_cap_override_bytes);
             }
-            preq.vram_bytes[d] = (eff_total > 0) ? eff_total : static_cast<uint64_t>(total_b);
+            if (eff_total == 0) {
+                throw std::runtime_error("No free VRAM on CUDA device " + std::to_string(d));
+            }
+            preq.vram_bytes[d] = eff_total;
         }
 
         // Auto-enable pre-Ampere (Turing / Volta / Pascal) optimal paths out of the box (zero env vars).
@@ -4034,6 +4037,7 @@ struct GlimmerEngine::Impl {
                 if (T <= 16 && w.kv_part_o != nullptr && tc16_bm_mode == 0 && w.sm_count >= 128 &&
                     tc16::launch_tc16_wide_splitk(qt, mat.d_ptr, w.q8_1, y_f32, w.kv_part_o, w.kv_part_o_floats,
                                                   K, N, T, w.sm_count, w.stream)) {
+                    // Defensive guard only: launch_tc16_wide_splitk does not currently dispatch qtype=40 (NVFP4).
                     maybe_apply_nvfp4_scale(w, mat, y_f32, T);
                     return;
                 }
