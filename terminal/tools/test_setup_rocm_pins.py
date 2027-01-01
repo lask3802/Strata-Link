@@ -187,8 +187,11 @@ class RocmCompiler(unittest.TestCase):
 
     def test_no_compiler_names_the_old_place(self):
         root = self.layout()
-        self.assertEqual(setup.rocm_clang(root), root / "llvm" / "bin" / "clang++")
-        self.assertFalse(setup.rocm_clang(root).exists())
+        for win, name in ((False, "clang++"), (True, "clang++.exe")):
+            with self.subTest(win=win), mock.patch.object(setup, "WIN", win):
+                compiler = setup.rocm_clang(root)
+                self.assertEqual(compiler, root / "llvm" / "bin" / name)
+                self.assertFalse(compiler.exists())
 
     def test_no_build_line_hard_codes_llvm_bin(self):
         text = (ROOT / "setup.py").read_text(encoding="utf-8")

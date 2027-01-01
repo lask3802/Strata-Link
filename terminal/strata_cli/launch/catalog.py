@@ -687,13 +687,17 @@ class Catalog:
             base = Path(self.data_dir())
         except Exception:                                  # noqa: BLE001
             base = None
+        # A refresh can cover hundreds of builds. Read the family tags once, and refresh them on the next pass.
+        families = None
         for r in rows:
             if r.installed or r.verdict in (NO, DISK) or (own is not None and (r.family, r.model) == tuple(own)):
                 continue
             got = 0.0
             if base is not None:
                 try:
-                    folder = self.model_folder(base, r.family, r.model)
+                    if families is None:
+                        families = _merge_families(self, self.tables()[1])
+                    folder = self.model_folder_trace(base, r.family, r.model, families)["folder"]
                     if r.family == "hy4-flash":
                         from strata_control import hy4_family, hy4_gguf
                         gguf_build = hy4_gguf.canonical(r.model)
@@ -828,17 +832,18 @@ class Catalog:
         only in case is found (#3996). When none exists yet it is setup's own name, because that is where the download will go."""
         return self.model_folder_trace(base, family, model)["folder"]
 
-    def model_folder_trace(self, base: Path, family: str, model: str) -> dict:
+    def model_folder_trace(self, base: Path, family: str, model: str, all_families: dict | None = None) -> dict:
         """model_folder's lookup with its steps (#4887, `strata models explain`): {"folder", "rule", "tried": [{"path", "rule", "exists"}]}. rule: "exact" (setup's
         spelling), "lower" (the run-config tag), "case" (a folder that differs only in letter case) or "fallback" (none is there: setup's spelling, where a download goes)."""
-        _m, families, _c, _s = self.tables()
-        all_families = _merge_families(self, families)
+        if all_families is None:
+            all_families = _merge_families(self, self.tables()[1])
         models = Path(base) / "models"
         if all_families.get(family, {}).get("hy4") or all_families.get(family, {}).get("inkling") or all_families.get(family, {}).get("ling32") or all_families.get(family, {}).get("qwen4"):
             fam_dir = models / family
             return {"folder": fam_dir, "rule": "exact" if fam_dir.is_dir() else "fallback", "tried": [{"path": fam_dir, "rule": "exact", "exists": fam_dir.is_dir()}]}
-        own = models / (all_families[family].get("tag", "") + model)
-        lower = models / self.tag_of(family, model)
+        name = all_families[family].get("tag", "") + model
+        own = models / name
+        lower = models / name.lower()
         tried = []
         for candidate, rule in ((own, "exact"), (lower, "lower")):
             if any(t["path"] == candidate for t in tried):

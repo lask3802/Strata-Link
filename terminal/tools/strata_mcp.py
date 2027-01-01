@@ -639,6 +639,17 @@ class Strata:
             return s.MODELS, {**s.FAMILIES, **self.own_families()}, list(s.CONTEXTS), "setup.py"
         return FALLBACK_MODELS, FALLBACK_FAMILIES, FALLBACK_CONTEXTS, "built-in table (setup.py not importable)"
 
+    def install_tables(self, hw: dict | None = None, hy4_local=None):
+        """Keep the install schema and plan limited to families offered on the target computer."""
+        models, families, contexts, source = self.tables()
+        if "hy4-flash" in families:
+            sizes = self.hy4_install_sizes(hw, hy4_local)
+            if sizes:
+                families["hy4-flash"]["install_sizes"] = sizes
+            else:
+                del families["hy4-flash"]
+        return models, families, contexts, source
+
     def own_families(self) -> dict:
         """setup.py's OWN_PATH_FAMILIES (Qwen3.6-35B-A3B): families with an engine path of their own.  They are not in FAMILIES
         (whose entries are Flash-Next files with packs), so the model list used to leave them out and the app's Qwen3.6 page
@@ -648,9 +659,9 @@ class Strata:
         for f, d in (getattr(s, "OWN_PATH_FAMILIES", None) or {}).items():
             out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"),
                       "vision": bool(d.get("vision", True)), "own_path": True, **({"feed": True} if d.get("feed") else {})}
-        if self.hy4_visible() or self.hy4_gguf_visible():   # Tencent Hy4-Flash (setup.py HY4_FAMILIES): the `.strata` builds (listed once there is a source or the files are here) and AngelSlim's GGUF builds (on an NVIDIA computer)
-            for f, d in (getattr(s, "HY4_FAMILIES", None) or {}).items():
-                out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"), "vision": True, "own_path": True, "hy4": True}
+        # Keep the metadata even on a CPU host. model_table filters each build using its supplied hardware and installed configs.
+        for f, d in (getattr(s, "HY4_FAMILIES", None) or {}).items():
+            out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"), "vision": True, "own_path": True, "hy4": True}
         if self.inkling_visible():                      # Thinking Machines Inkling-2-Mini (setup.py INKLING_FAMILIES): its own engine program (strata-inkling)
             for f, d in (getattr(s, "INKLING_FAMILIES", None) or {}).items():
                 out[f] = {"title": d["title"], "about": d.get("about"), "tag": d["tag"], "license": d.get("license"), "vision": True, "own_path": True, "inkling": True}
@@ -716,6 +727,49 @@ class Strata:
         except Exception:                               # noqa: BLE001 - the list never fails on this
             return False
 
+    def hy4_local_files(self, target: Path | None = None) -> tuple[dict, dict[str, Path]]:
+        """Keep the files in each folder together. An explicit data_dir limits the search to that folder."""
+        data = target or self.data_dir()
+        bases = [data / "models", data / "Models"]
+        if target is None:
+            bases.extend(self._candidate_models_dirs())
+        else:
+            # The desktop passes a custom models folder as both the library and the data root.
+            library = (os.environ.get("STRATA_MODELS_DIR") or "").strip()
+            if library and norm(target) == norm(library):
+                bases.append(target)
+        return self._hy4_files_by_base(bases)
+
+    def _hy4_files_by_base(self, bases) -> tuple[dict, dict[str, Path]]:
+        """Return usable files by folder and the first resume folder for each unfinished file."""
+        from strata_control import hy4_family
+        local, resume = {}, {}
+        for base in dict.fromkeys(bases):
+            files = hy4_family.local_files(base / hy4_family.FAMILY)
+            # A pinned size alone is not enough for a partial download. A setup finish mark wins.
+            ready = {}
+            for name, p in files.items():
+                if p.with_name(p.name + ".part").exists() and not self.setup_module().done(p):
+                    resume.setdefault(name, base)
+                else:
+                    ready[name] = p
+            if ready:
+                local[base] = ready
+        return local, resume
+
+    @staticmethod
+    def hy4_build_base(local, model, vision, preferred=None):
+        """Choose one complete legacy set. If none is complete, resume from the first primary as before."""
+        from strata_control import hy4_family
+        required = set(hy4_family.files_of(model, vision))
+        if preferred in local and required.issubset(local[preferred]):
+            return preferred
+        for base, files in local.items():
+            if required.issubset(files):
+                return base
+        primary = hy4_family.build_file(model)
+        return next((base for base, files in local.items() if primary in files), None)
+
     def hy4_visible(self) -> bool:
         """Is Hy4-Flash in the model list: a download source is configured (strata_control/hy4_family.py), or its files are already in the data folder's models folder
         (or STRATA_HY4_SHOW=1, for the tests).  The owner decides where the public files are published; until then nothing is offered to download."""
@@ -723,27 +777,35 @@ class Strata:
             from strata_control import hy4_family
             if os.environ.get("STRATA_HY4_SHOW") == "1" or hy4_family.sources():
                 return True
-            return any(hy4_family.local_files(base / hy4_family.FAMILY) for base in self._candidate_models_dirs())
+            local, _ = self.hy4_local_files()
+            return bool(local)
         except Exception:                               # noqa: BLE001 - the list never fails on this
             return False
 
     def hy4_gguf_visible(self, hw: dict | None = None) -> bool:
-        """Are AngelSlim's Hy4.1-Flash GGUF builds offered on this computer: supported across ALL 4 GPU vendors
-        (NVIDIA CUDA, AMD HIP, Apple Metal, Intel SYCL)."""
-        try:
-            if os.environ.get("STRATA_HY4_GGUF_SHOW") == "1":
-                return True
-            from strata_control import hy4_gguf
-            if hw is not None:
-                if hw.get("mac"):
-                    return True
-                ev = str(hw.get("engine_vendor") or "").lower()
-                if ev:
-                    return ev in hy4_gguf.SUPPORTED_VENDORS
-                return any(str(g.get("vendor") or "").lower() in hy4_gguf.SUPPORTED_VENDORS for g in (hw.get("gpus") or []))
-            return hy4_gguf.runs_here()
-        except Exception:                               # noqa: BLE001 - the list never fails on this
-            return False
+        """Use the same usable cards as setup, including unified memory with zero dedicated VRAM."""
+        from strata_control import hy4_gguf
+        if hw is None:
+            hw = self.hardware()
+        return any(str(g.get("vendor") or hw.get("engine_vendor") or "").lower() in hy4_gguf.SUPPORTED_VENDORS
+                   and (g.get("uma") or g.get("unified_gb") or float(g.get("vram_gb") or 0) > 0)
+                   for g in self.engine_gpus(hw))
+
+    def hy4_install_sizes(self, hw: dict | None, local=None) -> list[str]:
+        """An installed config keeps its row, but cannot enable a download or supply a missing GPU."""
+        family = (getattr(self.setup_module(), "HY4_FAMILIES", None) or {}).get("hy4-flash")
+        if not family or not self.hy4_gguf_visible(hw):
+            return []
+        from strata_control import hy4_family
+        sizes = list(family["models"])
+        legacy = family.get("legacy_models", {})
+        if os.environ.get("STRATA_HY4_SHOW") == "1" or hy4_family.sources():
+            sizes.extend(legacy)
+        else:
+            if local is None:
+                local, _ = self.hy4_local_files()
+            sizes.extend(m for m in legacy if any(hy4_family.build_file(m) in files for files in local.values()))
+        return sizes
 
     def inkling_visible(self) -> bool:
         try:
@@ -754,15 +816,20 @@ class Strata:
         except Exception:                               # noqa: BLE001
             return False
 
-    def own_size_names(self) -> list:
+    def own_size_names(self, hy4_sizes=None) -> list:
         """The size names of the families that have an engine path of their own (Qwen3.6, Hy4.1-Flash, Inkling-2-Mini, Muse-Glimmer): the install tool accepts them as `model`."""
+        return list(self.own_size_families(hy4_sizes))
+
+    def own_size_families(self, hy4_sizes=None) -> dict:
+        """All known owners by size, independent of which files or sources are currently available."""
         s = self.setup_module()
-        names = []
+        names = {}
         for table in ("OWN_PATH_FAMILIES", "HY4_FAMILIES", "INKLING_FAMILIES", "LING32_FAMILIES", "NEMOCHONK_FAMILIES", "QWEN4_FAMILIES", "GLIMMER_FAMILIES", "DSV41_FAMILIES"):
-            for fam in (getattr(s, table, None) or {}).values():
-                for n in s.sizes_of_family(fam):
-                    if n not in names:
-                        names.append(n)
+            for family, fam in (getattr(s, table, None) or {}).items():
+                # Shared names (Q4_K_M, SQ-96) can still be valid for a different family.
+                sizes = hy4_sizes if table == "HY4_FAMILIES" and hy4_sizes is not None else s.sizes_of_family(fam)
+                for n in sizes:
+                    names.setdefault(n, []).append(family)
         return names
 
     def hy4_fit_row(self, build, ram, usable, vision: bool = True) -> dict | None:
@@ -1469,15 +1536,12 @@ class Strata:
             return None, None
         if d.get("hy4"):
             from strata_control import hy4_family
-            for base in (bases if bases is not None else self._candidate_models_dirs()):
-                folder = base / hy4_family.FAMILY
-                if not folder.is_dir():
-                    continue
-                have = hy4_family.local_files(folder)
-                if hy4_family.build_file(model) in have:
-                    rem = sum((hy4_family.size_of(n) or 0) for n in hy4_family.files_of(model, True) if n not in have)
-                    return base, round(rem / 1e9, 1)
-            return None, None
+            local, _ = self._hy4_files_by_base(bases if bases is not None else self._candidate_models_dirs())
+            base = self.hy4_build_base(local, model, True)
+            if base is None:
+                return None, None
+            rem = sum((hy4_family.size_of(n) or 0) for n in hy4_family.files_of(model, True) if n not in local[base])
+            return base, round(rem / 1e9, 1)
         for base in (bases if bases is not None else self._candidate_models_dirs()):
             if not base.is_dir():
                 continue
@@ -2247,8 +2311,8 @@ class Strata:
             if sizes:
                 out.append({"family": family, "title": fd["title"], "about": fd.get("about"), "experimental": False,
                             "images": any(x["images"] for x in sizes), "sizes": sizes})
-        strata_builds, gguf_builds = self.hy4_visible(), self.hy4_gguf_visible(hw)
-        if strata_builds or gguf_builds:
+        hy4_sizes = self.hy4_install_sizes(hw)
+        if hy4_sizes or any(tag.startswith("hy4-flash-") for tag in have):
             usable = self.engine_gpus(hw) or ([{"unified_gb": ram}] if ram else [])
             for f, fd in (getattr(S, "HY4_FAMILIES", None) or {}).items():
                 sizes = []
@@ -2256,19 +2320,19 @@ class Strata:
                     from strata_control import hy4_gguf
                     is_gguf = hy4_gguf.is_build(m)
                     tag = (fd.get("tag", "") + m).lower()
-                    if (is_gguf and not gguf_builds and tag not in have) or (not is_gguf and not strata_builds):
-                        continue                        # the GGUF builds: only on an NVIDIA computer (or while installed); the `.strata` builds: only with a source or files here
+                    if m not in hy4_sizes and tag not in have:
+                        continue
                     d = self.hy4_size(f, m)
                     if not d:
                         continue
-                    hy4 = self.hy4_fit_row(m, ram if ram else None, usable)
+                    hy4 = self.hy4_fit_row(m, ram if ram else None, usable) if self.hy4_gguf_visible(hw) else None
                     verdict = None if hy4 is None else ("may run slower" if hy4["mode"] in ("cross_tier_ssd", "near_resident_ssd") and is_gguf else "may run slower" if hy4["mode"] == "cross_tier_ssd" else "fits")
                     on_disk, rem_gb = (False, None) if tag in have else self._local_build_status(S, f, m, d, fd)
                     sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"],
                                   **({"hy4": hy4} if hy4 else {}),
                                   **({"format": d["format"]} if d.get("format") else {}),
                                   **({"label": hy4_gguf.BUILDS[m]["label"]} if is_gguf else {}),
-                                  **({"offered": False} if d.get("offered") is False else {}),
+                                  **({"offered": False} if m not in hy4_sizes or d.get("offered") is False else {}),
                                   **({"files_on_disk": True, "remaining_download_gb": rem_gb} if on_disk else {}),
                                   "experimental": False, "images": True,
                                   "ram_needed_gb": d["ram_gb"], "experts_gb": d.get("arena_gb"), "mem_total": False,
@@ -2540,6 +2604,7 @@ class Strata:
         from strata_control import fit_label
         card_room = fit_label.card_room_gb(usable)
         have = {c.stem[len("strata-"):] for c in self.configs()}
+        hy4_sizes = self.hy4_install_sizes(hw)
         q4_offered = None                                # Qwen4: the builds this PC's engine package can run (the .strata tiers where it holds their program: `strata` on cuda / sycl / metal, `strata-q4-lite` on hip); None = all
         if ram is not None and usable:
             try:
@@ -2559,9 +2624,10 @@ class Strata:
                 own = self.own_size(f, m)
                 d = own or models[m]
                 tag = (fd.get("tag", "") + m).lower()
-                if own and own.get("hy4"):              # Hy4.1-Flash GGUF runs on all 4 GPU vendors; legacy Hy4.0 .strata stays visible read-only when installed or on disk
-                    if (own.get("gguf") and not self.hy4_gguf_visible(hw) and tag not in have) or (not own.get("gguf") and not self.hy4_visible() and tag not in have):
+                if d.get("hy4") and m not in hy4_sizes:
+                    if tag not in have and (d.get("gguf") or os.environ.get("STRATA_HY4_SHOW") != "1"):
                         continue
+                    d = {**d, "offered": False}
                 # the model's files without the lookup table's file (download size minus the table) against the card's memory plus the RAM: "fits" or "may run slower"
                 # (strata_control/fit_label.py, the owner's one rule)
                 memory_gb = round(float(d["ram_gb"]) if d.get("mem_total") else float(d.get("arena_gb") or d["ram_gb"]) + 1.0, 1)      # the placement estimate (experts + dense)
@@ -2597,7 +2663,7 @@ class Strata:
                     verdict = None if ling is None else ("may run slower" if ling["mode"] == "cross_tier_ssd" else "fits")
                 elif d.get("hy4"):                              # Tencent Hy4-Flash: the author's rank-cut rule (strata_control/hy4_fit.py), not the weights-against-RAM rule; the Engram shard is read from the SSD
                     memory_gb, fit_gb = d["footprint_gb"], d["footprint_gb"]
-                    hy4 = self.hy4_fit_row(m, ram, usable)
+                    hy4 = self.hy4_fit_row(m, ram, usable) if self.hy4_gguf_visible(hw) else None
                     verdict = None if hy4 is None else ("may run slower" if hy4["mode"] == "cross_tier_ssd" or (hy4.get("gguf") and hy4["fit"]["level"] == "tight") else "fits")
                 elif d.get("inkling"):                        # Thinking Machines Inkling-2-Mini (strata_control/inkling_fit.py)
                     memory_gb, fit_gb = d["footprint_gb"], d["footprint_gb"]
@@ -3451,7 +3517,7 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
                                        "UD-Q6_K_XL, Q8_0): every expert in RAM where they fit, else part of them read "
                                        "from the SSD"},
              "model": {"type": "string", "enum": list(models),
-                       "description": "the size (quantization): see strata_models"},
+                       "description": "the size (quantization): see strata_models. Specify family for a size shared by several families."},
              "context": {"type": "integer", "minimum": 1024, "maximum": 2097152, "examples": contexts,
                          "description": "context length in tokens (more needs more VRAM). Any whole number works, "
                                         "for example one typed into a model's run config by hand; the usual sizes are "
@@ -3565,12 +3631,16 @@ class Tools:
     def __init__(self, strata: Strata):
         self.s = strata
 
-    def defs(self) -> list:
-        models, families, contexts = self.s.tables()[:3]
-        return tool_defs({**{name: {} for name in self.s.own_size_names() if name not in models}, **models}, families, contexts)
+    def defs(self, *, for_call=False) -> list:
+        # Advertise installable builds. Validate incoming names against known builds, then let
+        # install_plan check the pair on current hardware and explain a missing GPU or source.
+        models, families, contexts, _ = self.s.tables() if for_call else self.s.install_tables()
+        hy4_sizes = None if for_call else families.get("hy4-flash", {}).get("install_sizes", [])
+        names = self.s.own_size_names(hy4_sizes)
+        return tool_defs({**{name: {} for name in names if name not in models}, **models}, families, contexts)
 
     def call(self, name: str, args) -> dict:
-        defs = {d["name"]: d for d in self.defs()}
+        defs = {d["name"]: d for d in self.defs(for_call=True)}
         if name not in defs:
             raise KeyError(name)
         args = check_schema(defs[name]["inputSchema"], args)
@@ -3824,14 +3894,34 @@ class Tools:
 
     def install_plan(self, family, model, context, vision, kv, gpu, gpus, backend, low_ram, port, data_dir, gguf_dir=None, drafter=None, mtp=None, custom_label=None, tier=None, ple=None, effort=None, loop=None, gguf_files=None, prepared_beside=None):
         s = self.s
-        models, families, contexts, _src = s.tables()
         context_asked = context is not None
         if gpu is not None and gpus is not None:
             raise ToolError("give gpu (one card) or gpus (several), not both")
         if sys.version_info < (3, 10) or (WIN and sys.maxsize <= 2**32):
             raise ToolError("this Python is too old or 32-bit: Strata's setup needs 64-bit Python 3.10+; run "
                             + ("START-HERE.bat" if WIN else "./setup.sh") + " once instead (it installs Python)")
+        target = self.check_data_dir(data_dir) if data_dir else s.data_dir()
         hw = s.hardware()
+        hy4 = s.hy4_size("hy4-flash", model) if family in (None, "hy4-flash") and model else None
+        hy4_local = None
+        if hy4 and not hy4.get("gguf"):
+            hy4_local, hy4_resume = s.hy4_local_files(target if data_dir else None)
+        models, families, contexts, _src = s.install_tables(hw, hy4_local)
+        hy4_sizes = families.get("hy4-flash", {}).get("install_sizes", [])
+        if (family == "hy4-flash" or hy4) and not hy4_sizes:
+            raise ToolError("Hy4-Flash requires a usable GPU. For a different family with the same size, specify family.")
+        if family is None and model is not None:
+            # A source or file can disappear between preview and confirmation. Never infer a
+            # different family just because it is now the only installable owner of this name.
+            owners = s.own_size_families().get(model, [])
+            if model in models:
+                owners.extend(models[model].get("families", ("qwen", "swift")))
+            if len(set(owners)) > 1:
+                raise ToolError(f"{model} is shared by several families; specify family ({', '.join(owners)})")
+
+        def install_sizes(f):
+            return hy4_sizes if f == "hy4-flash" else s.sizes_of(models, f)
+
         s.note_qwen4_backend(hw)
         rec = s.recommend(hw)
         if model is None and family is None:
@@ -3840,15 +3930,21 @@ class Tools:
             family, model = rec["family"], rec["model"]
             context = context or rec["context"]
         elif model is None:
-            sizes = s.sizes_of(models, family)
+            sizes = install_sizes(family)
+            if not sizes:
+                raise ToolError(f"no installable sizes for family {family}")
             model = rec["model"] if rec.get("family") == family else ("IQ3_XXS" if "IQ3_XXS" in sizes and
                                                                      hw.get("ram_gb", 0) >= 60 else sizes[0])
         elif family is None:
-            fams = [f for f in families if model in s.sizes_of(models, f)]
-            family = "qwen" if "qwen" in fams else fams[0]
+            fams = [f for f in families if model in install_sizes(f)]
+            if not fams:
+                raise ToolError(f"no family offers {model} for installation on this computer")
+            family = fams[0]
         if family not in families:
             raise ToolError(f"unknown family {family}; the families: {', '.join(families)}")
-        sizes = s.sizes_of(models, family)
+        sizes = install_sizes(family)
+        if family == "hy4-flash" and model not in sizes and s.hy4_size(family, model):
+            raise ToolError(f"Hy4-Flash {model} needs a legacy source or matching local files")
         if model not in sizes and s.own_size(family, model) is None:
             raise ToolError(f"{families[family]['title']} has no {model}; its sizes: {', '.join(sizes)}")
         md = s.own_size(family, model) or models[model]   # Qwen3.6-35B-A3B: its sizes are not in setup's MODELS
@@ -3902,7 +3998,6 @@ class Tools:
             # the reader (strata_control/vision_reader.py: the CPU under 24 GB, the GPU from 24 GB, every make of card; a Mac reads on its GPU).
             can_read = md.get("vision", families[family].get("vision")) is not False
             vision = "yes" if can_read else "no"
-        target = self.check_data_dir(data_dir) if data_dir else s.data_dir()
         tag = (families[family].get("tag", "") + model)
         have_dir = target / "models" / tag
         ready_dir = ready_pack_dir(target, md)                 # a ready-made pack (NVFP4): setup keeps it under <owner>--<repo>, not under the family tag (#4892)
@@ -3936,6 +4031,8 @@ class Tools:
                 vision = "no"                  # pictures stay off on an Arc for GGUF families (strata_cli/launch/adopt.py)
                 if not gguf_dir and not intel_app.model_files_in(have_dir, family, families[family]) and not intel_app.can_download(family, model, families[family]):
                     raise ToolError(intel_app.NO_DOWNLOAD)
+        legacy_base = None
+        here = None
         if md.get("hy4") and md.get("gguf"):                    # AngelSlim Hy4.1-Flash GGUF: deduplicated Shard 2 + Shard 1 + companions in <models>/hy4-flash
             from strata_control import hy4_gguf
             hy4_dir = next((d / hy4_gguf.FAMILY for d in (target / "models", target / "Models") if (d / hy4_gguf.FAMILY).is_dir()), target / "models" / hy4_gguf.FAMILY)
@@ -3944,9 +4041,19 @@ class Tools:
             md = {**md, "download_gb": 0.0 if gguf_dir else round(sum((hy4_gguf.size_of(n) or 0) / 1e9 for n in hy4_gguf.files_of(model, vision != "no", dfly=dfly_req) if n not in have_files), 1)}
         elif md.get("hy4"):                                     # Hy4-Flash: the files are in <models>/hy4-flash (the build, the shared Engram shard); the disk need is what is not there yet
             from strata_control import hy4_family
-            hy4_dir = next((d / hy4_family.FAMILY for d in (target / "models", target / "Models") if (d / hy4_family.FAMILY).is_dir()), target / "models" / hy4_family.FAMILY)
-            have_files = hy4_family.local_files(hy4_dir)
-            md = {**md, "download_gb": round(sum(hy4_family.size_of(n) / 1e9 for n in hy4_family.files_of(model, vision != "no") if n not in have_files), 1)}
+            if hy4_local is None:
+                hy4_local, hy4_resume = s.hy4_local_files(target if data_dir else None)
+            # Only fall back to a partial primary after complete sets and usable primaries.
+            legacy_base = (s.hy4_build_base(hy4_local, model, vision != "no", preferred=target)
+                           or hy4_resume.get(hy4_family.build_file(model)) or target / "models")
+            have_dir = legacy_base / hy4_family.FAMILY
+            have_files = hy4_local.get(legacy_base, {})
+            missing = [n for n in hy4_family.files_of(model, vision != "no") if n not in have_files]
+            if missing and not md["offered"] and not gguf_dir:
+                raise ToolError(f"Hy4-Flash {model} needs a legacy source or local files: {', '.join(missing)}")
+            md = {**md, "download_gb": round(sum(hy4_family.size_of(n) / 1e9 for n in missing), 1)}
+            if not gguf_dir and not arc:
+                here = {"complete": not missing, "left_gb": md["download_gb"]}
         elif md.get("glimmer"):
             from strata_control import glimmer_family
             if gguf_dir:
@@ -3990,7 +4097,10 @@ class Tools:
         # the models folder that already holds this build's files when it is not <data>/models: setup takes it as --models-dir, so nothing is fetched twice (every family: one rule, `models_base`)
         found_base, found_rem = (None, None)
         if not gguf_dir:
-            if md.get("qwen4"):
+            if legacy_base is not None:
+                if legacy_base != target / "models":
+                    found_base = legacy_base
+            elif md.get("qwen4"):
                 found_base = s.qwen4_models_base(target)
             else:
                 found_base, found_rem = s.models_base_found(s.setup_module(), family, model, md, families[family], target)
@@ -4014,7 +4124,7 @@ class Tools:
         args += ["--vision", vision or "no"]
         if family in ("qwen", "coder"):
             args += ["--experimental-speed-projection", "off"]
-        own = bool(s.own_families().get(family))
+        own = bool(families[family].get("own_path"))
         for flag, v in (("--kv", kv), ("--gpu", gpu), ("--gpus", gpus), ("--low-ram", low_ram), ("--port", port),
                         ("--data-dir", str(target) if data_dir else None),
                         ("--models-dir", str(qwen4_base) if qwen4_base else None)):
@@ -4108,8 +4218,7 @@ class Tools:
                 row = s.inkling_fit_row(model, ram, s.engine_gpus(hw))
                 fit = None if row is None else ("may run slower" if row["mode"] == "cross_tier_ssd" else "fits")
         installed = (s.root / f"strata-{(run_id or tag).lower()}.json").exists()      # a custom build has its own run config
-        here = None                                   # the page's "already on this computer": the files whole, by the pinned sizes (a local folder: not asked)
-        if not gguf_dir and not arc and s.setup_module() is not None:
+        if here is None and not gguf_dir and not arc and s.setup_module() is not None:
             try:
                 here = files_here(s.setup_module(), family, model, target / "models", vision in ("yes", "gpu", "cpu"), backend=s.qwen4_backend(s.engine_gpus(hw)) if md.get("qwen4") else None)
             except Exception:                           # noqa: BLE001 - a hint for the page: never break the plan

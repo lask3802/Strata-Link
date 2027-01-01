@@ -64,6 +64,17 @@ class N1OwnFilesNeedNoDownload(unittest.TestCase):
     def test_without_own_files_the_row_is_marked_as_before(self):
         self.assertEqual(self.rows(30.0)[("qwen", "IQ3_S")].verdict, "disk")
 
+    def test_disk_refresh_reads_the_family_table_once_per_pass(self):
+        with Home():
+            hw = {**HW_12, "disk_free_gb": 30.0}
+            cat = catalog(hw)
+            rows = cat.rows(hw)
+            with mock.patch.object(cat, "tables", wraps=cat.tables) as tables:
+                cat.apply_disk(rows, hw)
+                self.assertEqual(tables.call_count, 1)
+                cat.apply_disk(rows, hw)
+                self.assertEqual(tables.call_count, 2)
+
     def test_the_marks_come_off_again_when_the_choice_changes(self):
         with Home():
             cat = catalog({**HW_12, "disk_free_gb": 30.0})

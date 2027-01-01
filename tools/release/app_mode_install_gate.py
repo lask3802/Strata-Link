@@ -77,7 +77,8 @@ PROFILES = {
     "nvidia-24gb": {"ram_gb": 64.0, "gpus": [{"index": 0, "name": "RTX 4090", "vram_gb": 24.0, "usable": True, "vendor": "nvidia", "arch": "89"}], "cpu": {"avx2": True}},
     "nvidia-8gb": {"ram_gb": 32.0, "gpus": [{"index": 0, "name": "RTX 3060 Ti", "vram_gb": 8.0, "usable": True, "vendor": "nvidia", "arch": "86"}], "cpu": {"avx2": True}},
     "amd-16gb": {"ram_gb": 64.0, "gpus": [{"index": 0, "name": "RX 7800 XT", "vram_gb": 16.0, "usable": True, "vendor": "amd", "arch": "gfx1101"}], "cpu": {"avx2": True}},
-    "mac-64gb": {"ram_gb": 64.0, "mac": True, "gpus": [], "cpu": {}},
+    "mac-64gb": {"ram_gb": 64.0, "mac": {"chip": "Apple M4 Max", "macos": "27.3", "unified_gb": 64.0}, "cpu": {},
+                 "gpus": [{"index": 0, "name": "Apple M4 Max", "vendor": "apple", "vram_gb": 0.0, "unified_gb": 64.0, "usable": True, "arch": "apple-gpu"}]},
     # an Intel Arc card (the SYCL engine: Ling-3.2-Air, Inkling-2-Mini and the Qwen3.8-Flash-Next IQ1_M / IQ2_XS / IQ3_S sizes; where the route is not offered the plan says so in plain words, see LEGIT_PLAN_REFUSALS)
     "intel-arc-16gb": {"ram_gb": 64.0, "gpus": [{"index": 0, "name": "Intel(R) Arc(TM) A770 Graphics", "vram_gb": 16.0, "usable": True, "vendor": "intel", "arch": "alchemist"}], "cpu": {"avx2": True}},
 }
@@ -323,7 +324,7 @@ def setup_parses(S, args: list) -> str | None:
 
 def stage_plans(S, root: Path) -> None:
     import strata_mcp as M
-    from strata_control import engine_component, qwen4_family
+    from strata_control import engine_component, nemochonk_family, qwen4_family
     refusals_seen: dict = {}
     planned: set = set()
     failed: dict = {}
@@ -332,12 +333,15 @@ def stage_plans(S, root: Path) -> None:
         with tempfile.TemporaryDirectory(prefix="gate-plan-") as tmp:
             s = M.Strata(Path(tmp), root)
             t = M.Tools(s)
-            # The Hy4 GGUF catalog also probes the backend independently of
-            # Strata.hardware(). Use the simulated card for both probes.
+            # The hardware, engine and platform probes must describe the same machine.
             backend = "metal" if hw.get("mac") else {"nvidia": "cuda", "amd": "hip", "intel": "sycl"}[hw["gpus"][0]["vendor"]]
-            with (mock.patch.object(s, "hardware", return_value=hw),
+            with (contextlib.ExitStack() as profile, mock.patch.object(s, "hardware", return_value=hw),
                   mock.patch.object(engine_component, "detect_backend", lambda: (backend, "app-mode profile")),
                   mock.patch.object(s, "disk_free", return_value=5000.0), contextlib.redirect_stdout(io.StringIO())):
+                if hw.get("mac"):
+                    # Keep the real shipped-backend and minimum macOS checks on non-Mac CI hosts.
+                    profile.enter_context(mock.patch.object(nemochonk_family, "platform_key", return_value="macos-arm64"))
+                    profile.enter_context(mock.patch.object(nemochonk_family, "macos_major", return_value=int(hw["mac"]["macos"].split(".")[0])))
                 models, families, contexts, _src = s.tables()
                 schema = next(d for d in t.defs() if d["name"] == "strata_install")["inputSchema"]
                 for family in families:
